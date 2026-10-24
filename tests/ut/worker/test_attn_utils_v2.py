@@ -2255,9 +2255,19 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
 
 
 @pytest.mark.parametrize("hybrid_backing", [False, True])
-@pytest.mark.parametrize("dtype,scale_dim", [(torch.int8, 1), (torch.bfloat16, 0)])
+@pytest.mark.parametrize(
+    "dtype,scale_dim,scale_dtype,dcp_size",
+    [
+        (torch.int8, 1, torch.float16, 1),
+        (torch.bfloat16, 0, torch.float16, 1),
+        (torch.float8_e4m3fn, 1, torch.float32, 1),
+        (torch.float8_e4m3fn, 1, torch.float32, 8),
+    ],
+)
 @pytest.mark.parametrize("kernel_parts", [1, 2])
-def test_sfa_indexer_allocates_and_reshapes_scale_views(monkeypatch, hybrid_backing, dtype, scale_dim, kernel_parts):
+def test_sfa_indexer_allocates_and_reshapes_scale_views(
+    monkeypatch, hybrid_backing, dtype, scale_dim, scale_dtype, dcp_size, kernel_parts
+):
     layer_name = "model.layers.0.self_attn.indexer.k_cache"
     spec = AscendSFAIndexerCacheSpec(
         block_size=256,
@@ -2265,8 +2275,8 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(monkeypatch, hybrid_back
         head_size=4,
         dtype=dtype,
         scale_dim=scale_dim,
-        scale_dtype=torch.float16,
-        sfa_dcp_replicated_indexer_size=1,
+        scale_dtype=scale_dtype,
+        sfa_dcp_replicated_indexer_size=dcp_size,
     )
     num_blocks = 2
     kv_cache_config = KVCacheConfig(
@@ -2327,7 +2337,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(monkeypatch, hybrid_back
     parts = caches[layer_name]
     indexer_k = parts[0]
     assert indexer_k.shape == (
-        num_blocks * kernel_parts,
+        num_blocks * kernel_parts * dcp_size,
         spec.block_size // kernel_parts,
         spec.num_kv_heads,
         spec.head_size,
@@ -2337,7 +2347,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(monkeypatch, hybrid_back
     if scale_dim:
         indexer_scale = parts[1]
         assert indexer_scale.shape == (
-            num_blocks * kernel_parts,
+            num_blocks * kernel_parts * dcp_size,
             spec.block_size // kernel_parts,
             spec.num_kv_heads,
             spec.scale_dim,
@@ -2346,7 +2356,38 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(monkeypatch, hybrid_back
     if hybrid_backing:
         assert indexer_k.data_ptr() == raw[layer_name].data_ptr()
         if scale_dim:
-            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + raw_k.numel()
+            key_page_bytes = raw_k.numel() // (num_blocks * kernel_parts * dcp_size)
+            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + key_page_bytes
+            assert parts[1].dtype == scale_dtype
+            row_bytes = spec.page_size_bytes // (spec.block_size * dcp_size)
+            main = raw[layer_name].view(num_blocks, spec.block_size * dcp_size, 1, row_bytes)
+            main_spec = AscendMLAAttentionSpec(
+                block_size=spec.block_size * dcp_size, num_kv_heads=1, head_size=row_bytes, dtype=torch.int8
+            )
+            zeroer = AscendV2KVBlockZeroer(
+                torch.device("cpu"),
+                attn_groups_iter=[
+                    AttentionGroup(backend, [layer_name], spec, 0),
+                    AttentionGroup(backend, ["main"], main_spec, 1),
+                ],
+                kernel_block_sizes=[spec.block_size // kernel_parts, main_spec.block_size],
+                static_forward_context={
+                    layer_name: SimpleNamespace(kv_cache=parts),
+                    "main": SimpleNamespace(kv_cache=(main,)),
+                },
+                num_blocks=num_blocks,
+            )
+            # Use the real zeroer's address table and verify that recycling
+            # scheduler block 1 never clears the neighboring live block 0.
+            backing = raw[layer_name]
+            backing.fill_(23)
+            for component in zeroer._zeroers:
+                addresses, strides, spans, *_ = component._meta
+                for address, stride, span in zip(addresses.tolist(), strides.tolist(), spans.tolist()):
+                    offset = address - backing.data_ptr() + stride * 4
+                    backing[offset : offset + span * 4].zero_()
+            assert torch.all(backing[: spec.page_size_bytes] == 23)
+            assert torch.all(backing[spec.page_size_bytes :] == 0)
 
 
 @pytest.mark.parametrize("indexer_dtype,indexer_scale_dim", [(torch.bfloat16, 0), (torch.int8, 1)])
