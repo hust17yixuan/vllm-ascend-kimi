@@ -5260,7 +5260,24 @@ class NPUModelRunner(GPUModelRunner):
                             cache_size_aligned = layer_size + alignment
                             tensor = torch.zeros(cache_size_aligned, dtype=torch.int8, device=self.device)
                             tensor = self._align_memory(tensor, alignment)[: layer_size]
-                        kv_cache_raw_tensors[layer_name_inner] = tensor
+                        spec = layer_kv_cache_spec[layer_name_inner]
+                        if isinstance(spec, AscendSFAIndexerCacheSpec):
+                            # Hybrid allocation uses one backing per layer;
+                            # the shared SFA reshape contract expects K/scale
+                            # byte regions, including for an unquantized K.
+                            k_bytes = (
+                                kv_cache_config.num_blocks
+                                * spec.sfa_dcp_replicated_indexer_size
+                                * spec.block_size
+                                * spec.num_kv_heads
+                                * spec.head_size
+                                * get_dtype_size(spec.dtype)
+                            )
+                            kv_cache_raw_tensors[layer_name_inner] = (
+                                (tensor[:k_bytes], tensor[k_bytes:]) if spec.scale_dim else (tensor,)
+                            )
+                        else:
+                            kv_cache_raw_tensors[layer_name_inner] = tensor
 
                 elif use_compressed_cache and layer_name not in kv_cache_raw_tensors:
                     if self.vllm_config.kv_transfer_config is None:

@@ -1092,7 +1092,13 @@ class AscendConfig:
         model_architectures = getattr(vllm_config.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         is_kimi_k3 = any(
-            architecture in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
+            architecture
+            in (
+                "KimiK3ForCausalLM",
+                "KimiLinearForCausalLM",
+                "KimiK3ForConditionalGeneration",
+                "KimiK31ForConditionalGeneration",
+            )
             for architecture in model_architectures
         )
         hf_text_config = vllm_config.model_config.hf_text_config
