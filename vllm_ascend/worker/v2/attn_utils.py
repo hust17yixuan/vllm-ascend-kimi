@@ -164,8 +164,25 @@ def unwrap_mamba_kv_cache_groups(kv_cache_config: KVCacheConfig) -> KVCacheConfi
     return replace(kv_cache_config, kv_cache_groups=groups)
 
 
-def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec]) -> None:
+def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
+    if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
+        sparse_specs = {
+            name: spec
+            for name, spec in kv_cache_specs.items()
+            if isinstance(spec, (AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec))
+        }
+        # Latent KV and indexer keys have different bytes per token. A common
+        # multiple grows their logical blocks without padding MLA token rows.
+        page_quantum = math.lcm(*(spec.real_page_size_bytes for spec in sparse_specs.values()))
+        page_size = math.ceil(max(minimum_page_size, page_quantum) / page_quantum) * page_quantum
+        for name, spec in sparse_specs.items():
+            kv_cache_specs[name] = replace(
+                spec,
+                block_size=spec.block_size * (page_size // spec.real_page_size_bytes),
+                page_size_padded=None,
+            )
+        return
     # MLA and compressed-cache subclasses manage their own storage layouts.
     attention_specs = {
         name: spec for name, spec in kv_cache_specs.items() if type(spec) in (FullAttentionSpec, SlidingWindowSpec)
@@ -339,7 +356,9 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             continue
 
     if mamba_specs:
-        _align_hybrid_attention_page_sizes(kv_cache_spec)
+        _align_hybrid_attention_page_sizes(
+            kv_cache_spec, minimum_page_size=max(spec.page_size_bytes for spec in mamba_specs.values())
+        )
         common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
         for layer_name in attention_layer_names:
             spec = kv_cache_spec[layer_name]
@@ -1633,6 +1652,20 @@ def _reshape_kv_cache_v2(
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
                 assert kv_cache_config is not None
                 raw_cache = kv_cache_raw_tensors[layer_name]
+                if isinstance(raw_cache, torch.Tensor):
+                    # Hybrid descriptors expose a layer view of the shared
+                    # backing. Preserve that allocation while exposing the
+                    # same component-major K/scale protocol as standalone SFA.
+                    raw_blocks = raw_cache.numel() // group_spec.page_size_bytes
+                    k_bytes = (
+                        raw_blocks
+                        * group_spec.sfa_dcp_replicated_indexer_size
+                        * group_spec.block_size
+                        * group_spec.num_kv_heads
+                        * group_spec.head_size
+                        * get_dtype_size(group_spec.dtype)
+                    )
+                    raw_cache = (raw_cache[:k_bytes], raw_cache[k_bytes:]) if group_spec.scale_dim else (raw_cache,)
                 assert isinstance(raw_cache, tuple)
 
                 if group_spec.scale_dim:
@@ -1647,9 +1680,16 @@ def _reshape_kv_cache_v2(
                 num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
                 assert num_blocks >= kv_cache_config.num_blocks
 
+                assert group_spec.block_size % kernel_block_size == 0
+                kernel_blocks = (
+                    num_blocks
+                    * group_spec.sfa_dcp_replicated_indexer_size
+                    * (group_spec.block_size // kernel_block_size)
+                )
+
                 kv_cache_shape = group.backend.get_kv_cache_shape(
-                    num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
-                    group_spec.block_size,
+                    kernel_blocks,
+                    kernel_block_size,
                     group_spec.num_kv_heads,
                     group_spec.head_size,
                 )
@@ -1659,8 +1699,8 @@ def _reshape_kv_cache_v2(
                     kv_caches[layer_name] = (indexer_k_cache,)
                 else:
                     indexer_scale_cache_shape = group.backend.get_kv_cache_shape(
-                        num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
-                        group_spec.block_size,
+                        kernel_blocks,
+                        kernel_block_size,
                         group_spec.num_kv_heads,
                         group_spec.scale_dim,
                     )

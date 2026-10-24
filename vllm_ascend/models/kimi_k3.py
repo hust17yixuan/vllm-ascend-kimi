@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -39,6 +40,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.kimi_k25_vit import (
     KimiK25MultiModalProjector,
@@ -554,6 +556,10 @@ class AscendKimiMLAAttention(UpstreamKimiMLAAttention):
     def kv_cache(self):
         return self._attention_layer.kv_cache
 
+    @kv_cache.setter
+    def kv_cache(self, value):
+        self._attention_layer.kv_cache = value
+
     @property
     def kv_cache_dtype(self):
         return self._attention_layer.kv_cache_dtype
@@ -570,6 +576,40 @@ class AscendKimiMLAAttention(UpstreamKimiMLAAttention):
         return self.mla_attn(positions, hidden_states)
 
 
+class AscendKimiDSAAttention(AscendKimiMLAAttention):
+    """Kimi projections and output gate on the shared GLM/DeepSeek SFA stack."""
+
+    def __init__(self, config, vllm_config: VllmConfig, prefix: str, topk_indices_buffer) -> None:
+        # This constructor is patched by Ascend: it builds the same indexer,
+        # cache layers, MLA wrapper, and sparse backend used by GLM DSA.
+        DeepseekV2MLAAttention.__init__(
+            self,
+            vllm_config=vllm_config,
+            config=copy(config),
+            hidden_size=config.hidden_size,
+            num_heads=config.num_attention_heads,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            v_head_dim=config.v_head_dim,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            max_position_embeddings=config.max_position_embeddings,
+            cache_config=vllm_config.cache_config,
+            quant_config=vllm_config.quant_config,
+            prefix=prefix,
+            topk_indices_buffer=topk_indices_buffer,
+        )
+        if config.mla_use_output_gate:
+            self.g_proj = ColumnParallelLinear(
+                config.hidden_size,
+                config.num_attention_heads * config.v_head_dim,
+                bias=False,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{prefix}.g_proj",
+            )
+            self.impl.g_proj = self.g_proj
+
+
 class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
     """Upstream Kimi decoder structure with Ascend attention backends."""
 
@@ -579,6 +619,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         vllm_config: VllmConfig,
         prefix: str = "",
         use_sequence_parallel: bool = False,
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         """Select KDA or no-RoPE MLA and configure the layer residual path."""
         nn.Module.__init__(self)
@@ -596,6 +637,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
                 vllm_config,
                 prefix=f"{prefix}.self_attn",
             )
+        elif getattr(config, "dsa_config", None) is not None and config.is_dsa_layer(layer_idx):
+            self.self_attn = AscendKimiDSAAttention(config, vllm_config, f"{prefix}.self_attn", topk_indices_buffer)
         else:
             qk_nope_head_dim = config.qk_nope_head_dim
             qk_rope_head_dim = config.qk_rope_head_dim
@@ -847,6 +890,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         "f_a_proj",
         "g_proj",
     ]
+    packed_modules_mapping["wk_weights_proj"] = ["wk", "weights_proj"]
     # Legacy Qwen3 GQA DSpark checkpoints consume the materialized input
     # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
     # prefix-sum stream used by upstream vLLM, so keep that as the default.
@@ -889,12 +933,24 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        topk_indices_buffer = (
+            torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                config.index_topk,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            if getattr(config, "dsa_config", None) is not None
+            else None
+        )
+
         def get_layer(prefix: str):
             return AscendKimiDecoderLayer(
                 config,
                 vllm_config,
                 prefix,
                 use_sequence_parallel=self.use_sequence_parallel,
+                topk_indices_buffer=topk_indices_buffer,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -965,6 +1021,8 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         """Reuse upstream loading with Ascend KDA gates and EPLB replicas."""
         params_dict = dict(self.named_parameters())
         gate_mapping = (
+            (".indexer.wk.", ".indexer.wk_weights_proj.", 0),
+            (".indexer.weights_proj.", ".indexer.wk_weights_proj.", 1),
             (".b_proj.weight", ".fused_bfg_proj.weight", 0),
             (".f_a_proj.weight", ".fused_bfg_proj.f_a_weight", None),
             (".f_b_proj.weight", ".fused_bfg_proj.f_b_weight", None),
