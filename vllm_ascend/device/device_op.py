@@ -545,6 +545,20 @@ class BaseDeviceAdaptor:
             torch.float8_e5m2,
         )
         if use_kv_quant_sparse_attention:
+            num_kv_heads = kv.shape[2]
+            query_group_size = ql_nope.shape[1] // num_kv_heads
+            padded_group_size = query_group_size
+            if kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                # Ascend950 FP8 SFA supports these groups, whereas Kimi uses
+                # 12 locally and 96 after DCP gathering. Pad each KV group
+                # independently and trim before the existing DCP LSE merge.
+                supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
+                padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
+                if padded_group_size != query_group_size:
+                    padding = (0, 0, 0, padded_group_size - query_group_size)
+                    ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
+                    if q_pe is not None:
+                        q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -557,6 +571,21 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
             )
+            if padded_group_size != query_group_size:
+                output = result[0] if isinstance(result, tuple) else result
+                output = (
+                    output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
+                    .flatten(1, 2)
+                    .contiguous()
+                )
+                if isinstance(result, tuple):
+                    _, softmax_max, softmax_sum = result
+                    if return_lse:
+                        softmax_max = softmax_max[..., :query_group_size].contiguous()
+                        softmax_sum = softmax_sum[..., :query_group_size].contiguous()
+                    result = (output, softmax_max, softmax_sum)
+                else:
+                    result = output
         else:
             key_rope = kv_cache[1]
             num_kv_heads = kv.shape[2]

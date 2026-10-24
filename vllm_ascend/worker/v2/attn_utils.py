@@ -1652,6 +1652,7 @@ def _reshape_kv_cache_v2(
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
                 assert kv_cache_config is not None
                 raw_cache = kv_cache_raw_tensors[layer_name]
+                combined_indexer_cache = raw_cache if isinstance(raw_cache, torch.Tensor) else None
                 if isinstance(raw_cache, torch.Tensor):
                     # Hybrid descriptors expose a layer view of the shared
                     # backing. Preserve that allocation while exposing the
@@ -1694,7 +1695,18 @@ def _reshape_kv_cache_v2(
                     group_spec.head_size,
                 )
 
-                indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
+                kernel_page_bytes = group_spec.page_size_bytes // (
+                    group_spec.sfa_dcp_replicated_indexer_size * (group_spec.block_size // kernel_block_size)
+                )
+                if combined_indexer_cache is not None and group_spec.scale_dim:
+                    # Keep each kernel block's K and scales in the same page.
+                    # Global K/scale planes disagree with overlaying attention
+                    # groups about where a scheduler block begins and ends.
+                    indexer_k_cache = make_page_strided_cache_view(
+                        combined_indexer_cache, kv_cache_shape, group_spec.dtype, kernel_page_bytes
+                    )
+                else:
+                    indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
                 if raw_scale_tensor is None:
                     kv_caches[layer_name] = (indexer_k_cache,)
                 else:
@@ -1706,7 +1718,24 @@ def _reshape_kv_cache_v2(
                     )
                     if group_spec.cache_sparse_li_c4:
                         indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], group_spec.scale_dim // 2, 2)
-                    indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(indexer_scale_cache_shape)
+                    if combined_indexer_cache is not None:
+                        key_bytes = (
+                            kernel_block_size
+                            * group_spec.num_kv_heads
+                            * group_spec.head_size
+                            * get_dtype_size(group_spec.dtype)
+                        )
+                        indexer_scale_cache = make_page_strided_cache_view(
+                            combined_indexer_cache,
+                            indexer_scale_cache_shape,
+                            group_spec.scale_dtype,
+                            kernel_page_bytes,
+                            offset_bytes=key_bytes,
+                        )
+                    else:
+                        indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(
+                            indexer_scale_cache_shape
+                        )
                     kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
 
                 continue

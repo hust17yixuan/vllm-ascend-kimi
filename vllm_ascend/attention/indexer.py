@@ -260,6 +260,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale.to(self.c8_k_scale_cache_dtype)
 
+    @staticmethod
+    def _write_cache_tensor(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
+        if cache.is_contiguous():
+            DeviceOperator.scatter_cache(cache.view(-1, *updates.shape[1:]), slots.view(-1, 1), updates)
+        else:
+            # A hybrid page contains K and scales, so flattening its component
+            # views would either fail or copy the write destination. Address the
+            # block/token axes explicitly to retain the original shared storage.
+            slots = slots.view(-1)
+            indices = torch.stack((slots // cache.shape[1], slots % cache.shape[1]), dim=-1)
+            DeviceOperator.scatter_cache(cache, indices, updates.view(-1, *cache.shape[2:]))
+
     def write_cache(
         self,
         k_li: torch.Tensor,
@@ -280,10 +292,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
             indexer_k_cache = indexer_k_cache.view(torch.uint8)
             k_li = k_li.view(torch.uint8)
-        DeviceOperator.scatter_cache(
-            indexer_k_cache.view(-1, k_li.shape[-1]),
-            slot_mapping.view(-1, 1),
+        self._write_cache_tensor(
+            indexer_k_cache,
             k_li.view(-1, k_li.shape[-1]),
+            slot_mapping,
         )
         if self.enable_sparse_li_quant:
             assert k_li_scale is not None
@@ -294,10 +306,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if indexer_scale_cache.dtype == torch.float8_e8m0fnu:
                 indexer_scale_cache = indexer_scale_cache.view(torch.uint8)
                 k_li_scale = k_li_scale.view(torch.uint8)
-            DeviceOperator.scatter_cache(
-                indexer_scale_cache.view(-1, *scale_per_token),
-                slot_mapping.view(-1, 1),
+            self._write_cache_tensor(
+                indexer_scale_cache,
                 k_li_scale.view(-1, *scale_per_token),
+                slot_mapping,
             )
 
     def forward_k(

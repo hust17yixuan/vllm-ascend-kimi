@@ -67,6 +67,58 @@ def test_sparse_attention_query_group_padding_preserves_outputs(group_size, num_
         assert actual.is_contiguous()
 
 
+@pytest.mark.parametrize("group_size", [8, 12, 48, 64, 96, 128])
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+@pytest.mark.parametrize("return_lse,native_tensor", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("rope_dim", [0, 2])
+def test_fp8_sparse_attention_padding_preserves_attention_and_lse(
+    group_size, num_kv_heads, return_lse, native_tensor, rope_dim
+):
+    generator = torch.Generator().manual_seed(42)
+    tokens, kv_tokens, dim = 2, 3, 4
+    query = torch.randn(tokens, num_kv_heads * group_size, dim, generator=generator)
+    query_rope = torch.randn(tokens, num_kv_heads * group_size, rope_dim, generator=generator)
+    key = torch.randn(1, kv_tokens, num_kv_heads, dim, generator=generator).to(torch.float8_e4m3fn)
+    key_rope = torch.randn(kv_tokens, num_kv_heads, rope_dim, generator=generator)
+    topk = torch.arange(kv_tokens, dtype=torch.int32).view(1, 1, -1).expand(tokens, 1, -1)
+    table = torch.zeros(1, 1, dtype=torch.int32)
+
+    def reference(q, q_rope):
+        grouped = q.unflatten(1, (num_kv_heads, -1))
+        scores = torch.einsum("tkhd,skd->tkhs", grouped, key[0].float())
+        scores += torch.einsum("tkhd,skd->tkhs", q_rope.unflatten(1, (num_kv_heads, -1)), key_rope)
+        scores *= 0.5
+        maximum = scores.amax(-1)
+        total = torch.exp(scores - maximum.unsqueeze(-1)).sum(-1)
+        output = torch.einsum("tkhs,skd->tkhd", scores.softmax(-1), key[0].float()).flatten(1, 2)
+        return output, maximum.permute(1, 0, 2).contiguous(), total.permute(1, 0, 2).contiguous()
+
+    def native_op(impl, q, q_rope, kv, block_table, indices, *lengths, **kwargs):
+        assert q.shape[1] // num_kv_heads in (1, 2, 4, 8, 16, 32, 48, 64, 128)
+        assert kv is key and block_table is table and indices is topk
+        output, maximum, total = reference(q, q_rope)
+        if native_tensor:
+            return output
+        return (output, maximum, total) if return_lse else (output, torch.empty(0), torch.empty(0))
+
+    expected = reference(query, query_rope)
+    with mock.patch.object(BaseDeviceAdaptor, "_execute_kv_quant_sparse_flash_attention_vllm", side_effect=native_op):
+        actual = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(scale=0.5),
+            query,
+            query_rope,
+            (key,),
+            topk,
+            SimpleNamespace(block_table=table),
+            torch.tensor([tokens]),
+            torch.tensor([kv_tokens]),
+            return_lse=return_lse,
+        )
+    for output, reference_output in zip(actual if return_lse else (actual,), expected):
+        torch.testing.assert_close(output, reference_output)
+        assert output.is_contiguous()
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
