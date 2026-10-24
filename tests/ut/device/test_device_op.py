@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -7,6 +8,63 @@ import torch
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+
+@pytest.mark.parametrize("group_size", [12, 64, 65, 96, 128])
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_sparse_attention_query_group_padding_preserves_outputs(group_size, num_kv_heads, return_lse, use_rope):
+    tokens, kv_tokens, head_dim = 2, 3, 4
+    query = torch.randn(tokens, num_kv_heads * group_size, head_dim)
+    query_rope = torch.randn(tokens, num_kv_heads * group_size, 2) if use_rope else None
+    key = torch.randn(1, kv_tokens, num_kv_heads, head_dim)
+    key_rope = torch.randn(1, kv_tokens, num_kv_heads, 2) if use_rope else None
+    block_table = torch.zeros(1, 1, dtype=torch.int32)
+    topk = torch.arange(kv_tokens, dtype=torch.int32).view(1, 1, -1).expand(tokens, 1, -1)
+    lengths = torch.tensor([tokens], dtype=torch.int32)
+    scale = 0.5
+
+    def reference(q, q_rope):
+        grouped = q.unflatten(1, (num_kv_heads, -1))
+        scores = torch.einsum("tkhd,skd->tkhs", grouped, key[0])
+        if q_rope is not None:
+            scores += torch.einsum("tkhd,skd->tkhs", q_rope.unflatten(1, (num_kv_heads, -1)), key_rope[0])
+        scores *= scale
+        maximum = scores.amax(dim=-1)
+        total = torch.exp(scores - maximum.unsqueeze(-1)).sum(dim=-1)
+        output = torch.einsum("tkhs,skd->tkhd", scores.softmax(dim=-1), key[0]).flatten(1, 2)
+        return output, maximum.permute(1, 0, 2).contiguous(), total.permute(1, 0, 2).contiguous()
+
+    def native_op(**kwargs):
+        groups = kwargs["query"].shape[1] // num_kv_heads
+        assert groups <= 64 or groups == 128
+        assert kwargs["key"] is key and kwargs["value"] is key
+        assert kwargs["key_rope"] is key_rope and kwargs["sparse_indices"] is topk
+        output, maximum, total = reference(kwargs["query"], kwargs["query_rope"])
+        return (output, maximum, total) if kwargs["return_softmax_lse"] else (output, torch.empty(0), torch.empty(0))
+
+    expected = reference(query, query_rope)
+    with mock.patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", create=True, side_effect=native_op) as op:
+        actual = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(scale=scale),
+            query,
+            query_rope,
+            (key, key_rope),
+            topk,
+            SimpleNamespace(block_table=block_table),
+            lengths,
+            torch.tensor([kv_tokens], dtype=torch.int32),
+            return_lse=return_lse,
+        )
+    op.assert_called_once()
+    if return_lse:
+        for output, reference_output in zip(actual, expected):
+            torch.testing.assert_close(output, reference_output)
+            assert output.is_contiguous()
+    else:
+        torch.testing.assert_close(actual, expected[0])
+        assert actual.is_contiguous()
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
