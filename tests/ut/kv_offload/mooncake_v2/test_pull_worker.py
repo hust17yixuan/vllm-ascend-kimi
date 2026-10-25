@@ -444,6 +444,51 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
     assert result == [(3, [10], [20])]
 
 
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize("computed", [0, 1536])
+def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, computed):
+    thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank)
+    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
+    result = thread._compute_group_block_ids(
+        request_id="request",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=1536,
+        remote_block_size=1536,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=list(range(20, 28)),
+        local_num_prompt_tokens=12289,
+        remote_num_prompt_tokens=12288,
+        num_computed_tokens=computed,
+        local_block_size_scale=12,
+        remote_block_size_scale=12,
+        spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
+        selection_index=0,
+        remote_indexer_replication_size=1,
+    )
+    tokens = [t for t in range(computed, 12288, 128) if (t // 768) % 8 == rank]
+    expected_local, expected_remote = [], []
+    for token in tokens:
+        local = (token // 6144) * 768 + token % 768
+        expected_local.append(10 * 12 + local // 128)
+        expected_remote.append((20 + token // 1536) * 12 + (token % 1536) // 128)
+    assert result == ([(0, expected_local, expected_remote)] if tokens else [])
+
+
+def test_explicit_sharded_handshake_does_not_confuse_12_kernel_blocks_with_replicas():
+    thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3)
+    remote = replace(make_pp_metadata(block_size_scales=[[12]]), indexer_replication_sizes=[1])
+    get_groups = MagicMock(return_value=[[0]])
+    thread._get_attention_remote_tp_rank_groups = get_groups
+    thread._get_layer_remote_tp_rank_groups(
+        0, 0, make_sfa_indexer_spec(replication_size=1), remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=1
+    )
+    assert get_groups.call_args.kwargs["local_dcp_size"] == 8
+    assert get_groups.call_args.kwargs["remote_dcp_size"] == 1
+
+
 @pytest.mark.parametrize(
     (
         "local_dcp_size",

@@ -167,21 +167,8 @@ def unwrap_mamba_kv_cache_groups(kv_cache_config: KVCacheConfig) -> KVCacheConfi
 def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
     if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
-        sparse_specs = {
-            name: spec
-            for name, spec in kv_cache_specs.items()
-            if isinstance(spec, (AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec))
-        }
-        # Latent KV and indexer keys have different bytes per token. A common
-        # multiple grows their logical blocks without padding MLA token rows.
-        page_quantum = math.lcm(*(spec.real_page_size_bytes for spec in sparse_specs.values()))
-        page_size = math.ceil(max(minimum_page_size, page_quantum) / page_quantum) * page_quantum
-        for name, spec in sparse_specs.items():
-            kv_cache_specs[name] = replace(
-                spec,
-                block_size=spec.block_size * (page_size // spec.real_page_size_bytes),
-                page_size_padded=None,
-            )
+        # Paired SFA has two physical page classes. Row byte ratios must never
+        # change the logical token ownership or checkpoint granularity.
         return
     # MLA and compressed-cache subclasses manage their own storage layouts.
     attention_specs = {
@@ -224,9 +211,11 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     mamba_specs: dict[str, MambaSpec] = {}
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
+
     sfa_dcp_replicated_indexer_size = (
         vllm_config.parallel_config.decode_context_parallel_size
-        if enable_sfa_dcp_replicated_indexer(vllm_config)
+        if enable_sfa_dcp_replicated_indexer(vllm_config) and not enable_sfa_dcp_sharded_indexer(vllm_config)
         else 1
     )
     enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
@@ -356,6 +345,12 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             continue
 
     if mamba_specs:
+        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
+            from vllm_ascend.core.paired_sfa_cache import align_paired_sfa_cache
+
+            kv_cache_spec.update(mamba_specs)
+            align_paired_sfa_cache(kv_cache_spec)
+            return kv_cache_spec
         _align_hybrid_attention_page_sizes(
             kv_cache_spec, minimum_page_size=max(spec.page_size_bytes for spec in mamba_specs.values())
         )
@@ -1178,7 +1173,8 @@ def _allocate_kv_cache(
     # once here; allocating tensor.size for every descriptor duplicates the
     # full cache pool and can OOM before the second tensor is initialized.
     hybrid_backing: torch.Tensor | None = None
-    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next:
+    is_paired_sfa = any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in layer_kv_cache_spec.values())
+    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next and not is_paired_sfa:
         tensor_sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
         if len(tensor_sizes) != 1:
             raise ValueError("Hybrid KV cache tensors must share one backing allocation.")
