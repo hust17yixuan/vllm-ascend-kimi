@@ -55,6 +55,7 @@ from vllm_ascend.utils import (
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_force_tmajor_restore,
     enable_sfa_dcp_replicated_indexer,
+    enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
 )
 from vllm_ascend.weight_switch import (
@@ -1208,7 +1209,9 @@ class AscendSFADCPMetadataBuilder(
         )
         kv_gather_block_ids = None
         kv_gather_block_table = None
-        if num_prefills > 0 or metadata.pcp_has_global_prefill:
+        if (num_prefills > 0 or metadata.pcp_has_global_prefill) and not enable_sfa_dcp_sharded_indexer(
+            self.vllm_config
+        ):
             kv_gather_block_ids, kv_gather_block_table = self._build_compact_kv_gather_metadata(
                 dcp_block_table,
                 global_dcp_block_table=global_dcp_block_table,
@@ -1436,6 +1439,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # internally, so keep DCP on the native path where we pass the DCP
         # slot mapping explicitly.
         self.enable_mlapo = False
+        self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
         self._dcp_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
         if self._dcp_interleave_size <= 0:
             raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {self._dcp_interleave_size}")
@@ -1748,7 +1752,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # Prefill/mixed batches gather compact KV after its cache write instead.
         # Keeping Q local avoids a full query all-gather and the subsequent LSE
         # output merge in the all-KV attention path.
-        if self._has_prefill(attn_metadata):
+        if self._has_prefill(attn_metadata) and not self._sharded_indexer:
             return
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         attn_metadata.dcp_context.gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
@@ -1793,7 +1797,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         )
         # Prefill DCP gathers referenced blocks after the current layer writes
         # its SFA KV cache and before indexer/top-k work begins.
-        if kv_cache is not None:
+        if kv_cache is not None and not self._sharded_indexer:
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
         return result
 
@@ -1892,7 +1896,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
             )
-        if self._has_prefill(attn_metadata):
+        if self._has_prefill(attn_metadata) and not self._sharded_indexer:
             gather_context = dcp_context.gather_context
             dcp_context.gather_context = None
             if gather_context is None:
@@ -1961,7 +1965,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             actual_seq_lengths_query,
             dcp_context.seq_lens,
             block_table=dcp_context.block_table,
-            # The replicated-view indexer already applies the causal visibility rule.
+            # The indexer already applies global causal visibility, including
+            # distributed local candidates on the sharded-indexer path.
             # After DCP remaps topk indices to local KV positions, local KV
             # length no longer shares the same coordinate system as global
             # query length, so SFA must not apply its right-down causal crop.
