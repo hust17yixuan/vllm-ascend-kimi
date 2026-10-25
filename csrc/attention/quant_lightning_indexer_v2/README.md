@@ -76,3 +76,34 @@
 |----------|----------|------|
 | PyTorch API | - | 通过[torch.ops.cann_ops_transformer.quant_lightning_indexer](../../torch_extension/cann_ops_transformer/docs/zh/quant_lightning_indexer.md)接口调用QuantLightningIndexerV2算子。 |
 | aclnn API | [test_aclnn_quant_lightning_indexer_v2](examples/test_aclnn_quant_lightning_indexer_v2.cpp) | 通过[aclnnQuantLightningIndexerV2](docs/aclnnQuantLightningIndexerV2.md)两段式接口调用QuantLightningIndexerV2算子。 |
+
+## DCP 本地候选入口（Ascend 950 C8）
+
+`torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates` 使用现有 QLI
+Cube/Vector 计算和 BF16 派生比较键，输出本地 INT32 索引以及 FP32 传输格式的比较值，
+形状均为 `[T, 1, K]`。FP32 转换保留比较值，不将算子的排序精度改称 FP32。
+比较键保留现有 `CAST_ROUND` 中点规则（远离零舍入），与 PyTorch BF16 的 RNE 不同。
+Query `[T, H, 128]` 和 key `[blocks, block_size, 1, 128]` 为 FP8 E4M3；
+weights、query/key descale 为 FP32。每个 rank 必须使用完整相同的 H 个 indexer heads。
+
+`local_visible_lengths[T,1]` 是每个 query 因果可见的本地前缀长度。对于 DCP 大小 R、
+rank r、interleave c 和全局可见长度 n，调用方计算：
+
+```text
+local_visible = (n // (R*c))*c + clamp(n % (R*c) - r*c, 0, c)
+global_id = (local_id // c)*(R*c) + r*c + local_id % c
+```
+
+新入口在 Top-K 前限制 score 前缀，不能先选出未来 token 再过滤。它使用私有
+`return_value=2` 模式，将已有 `output_idx_offset` 输入槽解释为上述本地可见长度；
+该模式要求 `mask_mode=0`、`cmp_ratio=1`、`quant_mode=1`，与旧入口的索引偏移语义隔离。
+长度被裁剪至 `[0, seqused_k]`；零长度、未使用的 TND padding 行返回 `(-1, -inf)`。
+长度参与设备端执行，支持图重放时改变可见范围。
+
+Key 和 scale 的 leading-axis stride 分别显式传入 native tiling，支持 128 个 key
+与 128 个 FP32 scale 共用一个 16896 字节页，不复制历史 KV 为连续张量。
+每个 rank 保留完整本地 K 个候选，框架只交换候选并按比较值和全局 token ID 合并。
+不能将本地 K 除以 R。相同分数采用较小 token ID 优先的边界选择。
+
+回归测试：`tests/ut/ops/test_quant_lightning_indexer_local_candidates.py`，覆盖零 KV、
+因果边界、未来高分、长序列分核合并、并列分数、非连续页、变长请求以及 NPUGraph 重放。

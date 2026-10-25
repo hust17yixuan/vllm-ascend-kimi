@@ -164,6 +164,9 @@ struct ConstInfo {
     bool isAccumSeqS2 = false;        // 是否累加模式
     bool isLDOpen = false;
     bool returnValue = false;
+    // Private local-candidate mode: outputIdxOffset carries local visible
+    // prefix lengths, never an index offset. Keep this separate from bool.
+    bool useLocalVisibleLengths = false;
 };
 
 struct LdSplitCoreInfo {

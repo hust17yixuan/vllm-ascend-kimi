@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <limits>
+
 namespace vllm_ascend::qli_v2 {
 constexpr int SIZE = 8;
 constexpr int DIM_0 = 0;
@@ -19,6 +21,59 @@ inline at::Tensor valid_tensor(const c10::optional<at::Tensor>& value, const at:
     return value.has_value() ? *value : at::empty({0}, at::TensorOptions().dtype(at::kInt).device(device));
 }
 constexpr int64_t QLI_V2_METADATA_SIZE = 1024;
+constexpr int64_t QLI_LOCAL_CANDIDATES_MODE = 2;
+
+// This entry keeps the legacy public QLI ABI intact. The private native mode
+// interprets output_idx_offset as a per-query local visible PREFIX length.
+// Returned values preserve QLI's BF16-derived comparison keys; conversion to
+// FP32 is lossless transport, not a change to FP32 score selection.
+std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
+    const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
+    const at::Tensor &queryDequantScale, const at::Tensor &keyDequantScale,
+    const at::Tensor &cuSeqlensQ, const at::Tensor &sequsedK,
+    const at::Tensor &blockTable, const at::Tensor &localVisibleLengths,
+    const at::Tensor &metadata, int64_t topk)
+{
+    TORCH_CHECK(query.dim() == 3 && query.size(2) == 128, "Local QLI requires TND head_dim=128");
+    TORCH_CHECK(key.dim() == 4 && key.size(2) == 1 && key.size(3) == 128,
+                "Local QLI requires PA_BBND key [blocks, block_size, 1, 128]");
+    TORCH_CHECK(query.scalar_type() == at::kFloat8_e4m3fn && key.scalar_type() == at::kFloat8_e4m3fn,
+                "Local QLI requires FP8 E4M3 query/key");
+    TORCH_CHECK(weights.scalar_type() == at::kFloat && queryDequantScale.scalar_type() == at::kFloat &&
+                    keyDequantScale.scalar_type() == at::kFloat,
+                "Local QLI requires FP32 weights and dequant scales");
+    TORCH_CHECK(localVisibleLengths.scalar_type() == at::kInt && localVisibleLengths.dim() == 2 &&
+                    localVisibleLengths.size(0) == query.size(0) && localVisibleLengths.size(1) == 1,
+                "local_visible_lengths must be INT32 [T,1]");
+    TORCH_CHECK(localVisibleLengths.is_contiguous() && query.is_contiguous() && weights.is_contiguous(),
+                "Local QLI query, weights and visible lengths must be contiguous");
+    TORCH_CHECK(topk > 0 && topk <= 8192, "Local QLI topk must be in [1,8192]");
+    // TND graph buffers may contain storage rows beyond cu_seqlens_q[-1].
+    // Define those unused fixed-K rows without touching any KV history.
+    at::Tensor indices = at::full({query.size(0), 1, topk}, -1, query.options().dtype(at::kInt));
+    at::Tensor values = at::full({query.size(0), 1, topk}, -std::numeric_limits<float>::infinity(),
+                               query.options().dtype(at::kBFloat16));
+    at::Tensor unused = at::empty({0}, query.options().dtype(at::kInt));
+    if (query.device().is_meta()) return {indices, values.to(at::kFloat)};
+    char layoutQ[] = "TND";
+    char layoutK[] = "PA_BBND";
+    constexpr int64_t dynamicMaxSeqLen = -1;
+    constexpr int64_t quantMode = 1;
+    constexpr int64_t maskMode = 0;
+    constexpr int64_t cmpRatio = 1;
+    constexpr int64_t candidateMode = 3;
+    constexpr int64_t candidateTopkBlocks = 2048;
+    constexpr int64_t candidateBlockSize = 8;
+    int64_t keyStride0 = key.stride(0);
+    int64_t keyScaleStride0 = keyDequantScale.stride(0);
+    c10::optional<at::Tensor> none = c10::nullopt;
+    EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, queryDequantScale,
+              keyDequantScale, cuSeqlensQ, none, none, sequsedK, none, blockTable, localVisibleLengths,
+              metadata, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
+              QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
+              keyStride0, keyScaleStride0, indices, values, unused);
+    return {indices, values.to(at::kFloat)};
+}
 
 at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, int64_t headDim, int64_t topk,
                                          int64_t quantMode, const c10::optional<at::Tensor> &cuSeqlensQ,

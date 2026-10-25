@@ -337,7 +337,12 @@ class MooncakePullRecvingThread(threading.Thread):
             fixed_total_num_kv_heads = 1
         elif isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1
-            or any(scale > 1 for scale in remote_metadata.block_size_scales[remote_layer_index])
+            or (
+                remote_metadata.indexer_replication_sizes[remote_layer_index] > 1
+                if remote_metadata.indexer_replication_sizes is not None
+                else remote_dcp_size > 1
+                and any(scale > 1 for scale in remote_metadata.block_size_scales[remote_layer_index])
+            )
         ):
             # A replicated SFA indexer stores the complete sequence on every
             # DCP rank, so keep the original effective-DCP1 path.
@@ -690,6 +695,11 @@ class MooncakePullRecvingThread(threading.Thread):
                         spec,
                         selection_index,
                         local_dcp_size,
+                        (
+                            remote_metadata.indexer_replication_sizes[remote_layer_index]
+                            if remote_metadata.indexer_replication_sizes is not None
+                            else 1
+                        ),
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -738,13 +748,14 @@ class MooncakePullRecvingThread(threading.Thread):
         spec: KVCacheSpec,
         selection_index: int,
         local_dcp_size: int | None = None,
+        remote_indexer_replication_size: int = 1,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
             local_dcp_size = self.dcp_size
         local_dcp_rank = self.dcp_rank if local_dcp_size > 1 else 0
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
-            local_block_size_scale > 1 or remote_block_size_scale > 1
+            spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1)
