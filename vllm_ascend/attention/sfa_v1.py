@@ -829,6 +829,9 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
+        self.enable_kimi_smla = getattr(ascend_config, "enable_kimi_smla", False) is True
+        if self.enable_kimi_smla and (self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64):
+            raise ValueError("enable_kimi_smla requires kv_lora_rank=512 and qk_rope_head_dim=64")
         self.is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(self.vllm_config)
         # SFA absorbs kv_b_proj (and, for KV consumers on PROLOG_V3, the fused
         # qkv/q projections) and disposes the source parameters. A disposed

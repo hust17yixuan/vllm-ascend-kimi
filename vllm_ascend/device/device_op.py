@@ -551,6 +551,27 @@ class BaseDeviceAdaptor:
             block_table = attn_metadata.block_table
         kv = kv_cache[0]
 
+        if getattr(sfa_impl, "enable_kimi_smla", False) is True:
+            if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+                raise ValueError("enable_kimi_smla is only supported on A5")
+            if not HAS_TRITON:
+                raise RuntimeError("enable_kimi_smla requires Ascend Triton")
+            from vllm_ascend.ops.triton.kimi_sparse_mla import kimi_sparse_mla
+
+            if q_pe is None or ql_nope.shape[-1] != 512 or q_pe.shape[-1] != 64:
+                raise ValueError("enable_kimi_smla requires 512 content and 64 RoPE query dimensions")
+            result = kimi_sparse_mla(
+                torch.cat((ql_nope, q_pe), dim=-1),
+                kv,
+                topk_indices,
+                block_table,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                scale=sfa_impl.scale,
+                sparse_mode=sparse_mode,
+            )
+            return result if return_lse else result[0]
+
         # The kv-quant sparse attention op only accepts packed quantized KV.
         # Do not route by the feature flag alone: tests and fallback paths may
         # pass a normal BF16/FP16 KV cache even when the mocked impl exposes a

@@ -10,6 +10,77 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
+@pytest.mark.parametrize("heads", [12, 96])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_kimi_smla_dispatch_preserves_cache_and_skips_padding(heads, return_lse):
+    query = torch.randn(3, heads, 512, dtype=torch.bfloat16)
+    rope = torch.randn(3, heads, 64, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 128, 1, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    table = torch.tensor([[1, 0]], dtype=torch.int32)
+    indices = torch.zeros(3, 1, 17, dtype=torch.int32)
+    ends = torch.tensor([3], dtype=torch.int32)
+    lengths = torch.tensor([200], dtype=torch.int32)
+    expected = (torch.empty(3, heads, 512), torch.empty(1, 3, heads), torch.empty(1, 3, heads))
+    candidate = mock.Mock(return_value=expected)
+    module = SimpleNamespace(kimi_sparse_mla=candidate)
+    with (
+        mock.patch.dict("sys.modules", {"vllm_ascend.ops.triton.kimi_sparse_mla": module}),
+        mock.patch("vllm_ascend.device.device_op.HAS_TRITON", True),
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch("vllm_ascend.device.device_op.F.pad", side_effect=AssertionError("unexpected head padding")),
+        mock.patch.object(
+            BaseDeviceAdaptor,
+            "_execute_kv_quant_sparse_flash_attention_vllm",
+            side_effect=AssertionError("unexpected SFA fallback"),
+        ),
+    ):
+        result = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(enable_kimi_smla=True, scale=0.07),
+            query,
+            rope,
+            (cache,),
+            indices,
+            SimpleNamespace(block_table=torch.zeros_like(table)),
+            ends,
+            lengths,
+            block_table=table,
+            sparse_mode=0,
+            return_lse=return_lse,
+        )
+    assert result is (expected if return_lse else expected[0])
+    candidate.assert_called_once()
+    args = candidate.call_args.args
+    assert args[0].shape == (3, heads, 576)
+    torch.testing.assert_close(args[0][..., :512], query)
+    torch.testing.assert_close(args[0][..., 512:], rope)
+    for actual, original in zip(args[1:], (cache, indices, table, ends, lengths)):
+        assert actual is original
+    assert candidate.call_args.kwargs == {"scale": 0.07, "sparse_mode": 0}
+
+
+def test_kimi_smla_rejects_non_a5_without_fallback():
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        pytest.raises(ValueError, match="only supported on A5"),
+    ):
+        BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(enable_kimi_smla=True),
+            None,
+            None,
+            (None,),
+            None,
+            SimpleNamespace(block_table=None),
+            None,
+            None,
+        )
+
+
 @pytest.mark.parametrize("group_size", [12, 64, 65, 96, 128])
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
 @pytest.mark.parametrize("return_lse", [False, True])

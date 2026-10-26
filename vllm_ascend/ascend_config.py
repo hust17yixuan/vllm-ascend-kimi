@@ -637,6 +637,8 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    # Experimental independent Triton sparse MLA; keeps the Kimi C8 cache ABI.
+    enable_kimi_smla: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -926,6 +928,16 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        self.enable_kimi_smla = validate_additional_config_bool(
+            (vc.additional_config or {}).get("enable_kimi_smla", False), "additional_config.enable_kimi_smla"
+        )
+        if self.enable_kimi_smla and (cache_dtype != "fp8" or not use_sparse_sfa):
+            raise ValueError("enable_kimi_smla requires sparse attention with FP8 KV cache")
+        if (
+            self.enable_kimi_smla
+            and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            raise ValueError("enable_kimi_smla is only supported on A5")
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
