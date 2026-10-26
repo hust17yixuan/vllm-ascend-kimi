@@ -36,6 +36,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
+    get_or_register_attention_buffer,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
@@ -424,6 +425,8 @@ class AscendSFAMetadata:
     pcp_slot_mapping: torch.Tensor | None = None
     pcp_prolog_local_slots: torch.Tensor | None = None
     pcp_prolog_global_slots: torch.Tensor | None = None
+    # Shared, graph-stable current KV. PROLOG never sees owner/padding -1 slots.
+    prolog_v3_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
     # The dimension of the attention heads
@@ -538,6 +541,42 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             )
         self.reorder_batch_threshold = self.decode_threshold
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        self.prolog_v3_workspace = self._prepare_prolog_v3_workspace(layer_names)
+
+    def _prepare_prolog_v3_workspace(self, layer_names: list[str]) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Share one bounded packed writer across sequential layers in a cache group."""
+        if self.kv_cache_spec.dtype != torch.float8_e4m3fn:
+            return None
+        config = self.vllm_config
+        layers = config.compilation_config.static_forward_context
+        prolog_layers = [
+            name
+            for name in layer_names
+            if layers[name].impl._use_parallel_prolog_v3()
+            and layers[name].impl._fused_preprocess_type() == PreprocessType.PROLOG_V3
+        ]
+        if not prolog_layers:
+            return None
+        capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
+        capacity = max([config.scheduler_config.max_num_batched_tokens, *capture_sizes])
+        block_size = self.kernel_block_size
+        cache = get_or_register_attention_buffer(
+            config,
+            prolog_layers,
+            "_sfa_prolog_v3_current_kv",
+            lambda: torch.empty(
+                (cdiv(capacity, block_size), block_size, self.kv_cache_spec.num_kv_heads, self.kv_cache_spec.head_size),
+                dtype=self.kv_cache_spec.dtype,
+                device=self.device,
+            ),
+        )
+        slots = get_or_register_attention_buffer(
+            config,
+            prolog_layers,
+            "_sfa_prolog_v3_current_slots",
+            lambda: torch.arange(cache.shape[0] * block_size, dtype=torch.int64, device=self.device),
+        )
+        return cache, slots
 
     def _prepare_parallel_metadata(
         self,
@@ -700,6 +739,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             seq_lens_cpu=seq_lens_cpu,
             slot_mapping=slot_mapping,
             pcp_slot_mapping=pcp_slot_mapping,
+            prolog_v3_workspace=getattr(self, "prolog_v3_workspace", None),
             pcp_has_global_prefill=bool(pcp_context is not None and pcp_context.global_batch.is_prefilling_np.any()),
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
@@ -1027,15 +1067,14 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
-        # serving, PD KV producers and KV consumers). ``enable_dsa_cp`` is the
-        # prefill/P-node route selector: it routes to AscendSFADSACPImpl,
-        # which unconditionally disables fused preprocessing, so the two are
-        # mutually exclusive by construction. The C8 switches only select the
-        # KV cache layout and are orthogonal to this choice. Unquantized
+        # serving, PD KV producers and KV consumers). Parallel FP8/C8 layers
+        # stage complete current KV before their existing ownership/gather
+        # pipeline; other DCP/DSA-CP contracts remain native. Non-parallel
+        # routes retain their independent KV layout selection. Unquantized
         # layers keep the NATIVE chain outside KV consumers because the
         # unquantized weight preparation transposes fused_qkv_a_proj.weight
         # in place, which the NATIVE fallback still consumes.
-        if getattr(self, "dcp_group", None) is None:
+        if getattr(self, "dcp_group", None) is None or self._supports_parallel_prolog_v3():
             prolog_v3_eligible = qt is not None or self.is_kv_consumer
             if prolog_v3_eligible and (
                 qt is AscendW8A8DynamicLinearMethod or qt is AscendW8A8MXFP8DynamicLinearMethod or qt is None
@@ -1048,6 +1087,36 @@ class AscendSFAImpl(MLAAttentionImpl):
             return PreprocessType.MLAPO
 
         return None
+
+    def _supports_parallel_prolog_v3(self) -> bool:
+        """The new CP writer is scoped to A5 MXFP8 projections and packed FP8 KV."""
+        return (
+            self.enable_sparse_sfa_c8
+            and type(self._get_layer_quant_method(self.fused_qkv_a_proj)) is AscendW8A8MXFP8DynamicLinearMethod
+            and self.c8_cache_dtype == torch.float8_e4m3fn
+            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
+
+    def _use_parallel_prolog_v3(self) -> bool:
+        return False
+
+    def _store_prolog_v3_kv(
+        self,
+        current_kv: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        slots: torch.Tensor,
+        attn_metadata: M,
+    ) -> None:
+        """Scatter complete current KV using the original owner/padding slots."""
+        if slots.numel() != current_kv.shape[0]:
+            raise ValueError("PROLOG_V3 current KV requires one history slot per row.")
+        if current_kv.shape[0] == 0:
+            return
+        DeviceOperator.scatter_cache(
+            kv_cache[0].view(-1, current_kv.shape[-1]),
+            slots.view(-1, 1),
+            current_kv,
+        )
 
     def _try_enable_type(self, pp_type: PreprocessType, act_dtype: torch.dtype) -> bool:
         reasons = self._get_fused_type_unsupported_reasons(pp_type)
@@ -1402,6 +1471,21 @@ class AscendSFAImpl(MLAAttentionImpl):
         torch.Tensor,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     ]:
+        history_cache, history_slots = kv_cache, slot_mapping
+        staged = self._use_parallel_prolog_v3()
+        if staged:
+            if attn_metadata is None or attn_metadata.prolog_v3_workspace is None:
+                raise RuntimeError("Parallel SFA PROLOG_V3 requires its metadata-builder workspace.")
+            current_cache, current_slots = attn_metadata.prolog_v3_workspace
+            num_tokens = hidden_states.shape[0]
+            if num_tokens > current_slots.numel():
+                raise ValueError("SFA PROLOG_V3 current-KV workspace is smaller than the input token count.")
+            if current_cache.dtype != kv_cache[0].dtype or current_cache.shape[2:] != kv_cache[0].shape[2:]:
+                raise ValueError("SFA PROLOG_V3 current-KV workspace does not match the history cache layout.")
+            current_cache = current_cache[: max(1, cdiv(num_tokens, current_cache.shape[1]))]
+            kv_cache = (current_cache,)
+            slot_mapping = current_slots[:num_tokens]
+
         assert slot_mapping.numel() == hidden_states.shape[0], (
             "SFA Prolog V3 requires one cache index per input token, "
             f"got token_x={hidden_states.shape[0]} and cache_index={slot_mapping.numel()}."
@@ -1449,7 +1533,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
                 branch = dict(
-                    dequant_scale_x=ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu),
+                    dequant_scale_x=ds.flatten(1).view(torch.float8_e8m0fnu),
                     dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
@@ -1506,6 +1590,15 @@ class AscendSFAImpl(MLAAttentionImpl):
                     q_c = (q_c, q_c_scale.view(-1))
         elif self._quant_type is None:
             q_c = None
+
+        if staged:
+            assert attn_metadata is not None
+            self._store_prolog_v3_kv(
+                kv_cache[0].view(-1, kv_cache[0].shape[-1])[: hidden_states.shape[0]],
+                history_cache,
+                history_slots,
+                attn_metadata,
+            )
 
         return hidden_states, ql_nope, q_pe, q_c
 
@@ -1994,8 +2087,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         if gate_hidden_states is not None:
             gate_hidden_states = gate_hidden_states[:num_input_tokens]
 
-        if fused_type == PreprocessType.NATIVE:
-            # Trim in the input layout before CP adds padding and shards it.
+        if fused_type == PreprocessType.NATIVE or (
+            fused_type == PreprocessType.PROLOG_V3 and self._use_parallel_prolog_v3()
+        ):
+            # CP token sharding precedes either native or fused projections.
             if input_is_sequence_parallel:
                 hidden_states = self._prepare_sequence_parallel_hidden_states(hidden_states, attn_metadata)
             else:
@@ -2023,7 +2118,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                     # npu_mla_prolog_v3 requires int64 cache indices; reuse
                     # the per-step conversion so all layers of a step share
                     # one Cast kernel (the .to() inside is a no-op on int64).
-                    slot_mapping=_int64_kv_slots(slot_mapping_sfa, attn_metadata),
+                    slot_mapping=(
+                        slot_mapping_sfa
+                        if self._use_parallel_prolog_v3()
+                        else _int64_kv_slots(slot_mapping_sfa, attn_metadata)
+                    ),
                     attn_metadata=attn_metadata,
                 )
             else:
@@ -2036,6 +2135,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     num_input_tokens=num_input_tokens,
                     attn_metadata=attn_metadata,
                 )
+            self._record_query_gather_context(ql_nope, q_pe, attn_metadata)
         # native
         else:
             assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."

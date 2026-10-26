@@ -41,6 +41,7 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    PreprocessType,
     enable_dcp,
     split_decodes_and_prefills,
 )
@@ -254,6 +255,22 @@ class AscendSFAPCPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
         assert attn_metadata.pcp_slot_mapping is not None
         return attn_metadata.pcp_slot_mapping
 
+    def _use_parallel_prolog_v3(self) -> bool:
+        return self._supports_parallel_prolog_v3()
+
+    def _store_prolog_v3_kv(self, current_kv, kv_cache, slots, attn_metadata) -> None:
+        if needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
+            num_replicated_tokens = get_pcp_num_replicated_tokens(
+                attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
+            )
+            # Gather complete current rows, not the owner-masked history cache.
+            # FP8 is transported as bytes; the slot ordering is the native PCP one.
+            (gathered,), slots = _gather_prefill_cache_inputs((as_byte_view(current_kv),), slots, num_replicated_tokens)
+            current_kv = gathered.view(current_kv.dtype)
+        else:
+            slots = slots[: current_kv.shape[0]]
+        super()._store_prolog_v3_kv(current_kv, kv_cache, slots, attn_metadata)
+
     def _sfa_preprocess_prolog_v3(
         self,
         hidden_states: torch.Tensor,
@@ -270,6 +287,10 @@ class AscendSFAPCPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     ]:
         assert attn_metadata is not None, "PCP PROLOG_V3 requires attention metadata."
+        if self._use_parallel_prolog_v3():
+            return super()._sfa_preprocess_prolog_v3(
+                hidden_states, kv_cache, cos, sin, slot_mapping, attn_metadata=attn_metadata
+            )
         return self._fused_preprocess_with_pcp_kv(
             partial(super()._sfa_preprocess_prolog_v3, hidden_states, kv_cache, cos, sin),
             slot_mapping[: hidden_states.shape[0]],
@@ -641,8 +662,27 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
 
     def _get_fused_type_unsupported_reasons(self, pp_type):
         reasons = super()._get_fused_type_unsupported_reasons(pp_type)
-        reasons.insert(0, "Fused preprocessing does not support DSA-CP.")
+        if pp_type != PreprocessType.PROLOG_V3 or not self._supports_parallel_prolog_v3():
+            reasons.insert(0, "DSA-CP fused preprocessing requires A5 MXFP8 PROLOG_V3 with packed FP8 KV.")
         return reasons
+
+    def _use_parallel_prolog_v3(self) -> bool:
+        return self._supports_parallel_prolog_v3()
+
+    def _store_prolog_v3_kv(self, current_kv, kv_cache, slots, attn_metadata) -> None:
+        # Queries stay token-sharded. All ranks still need the current KV of
+        # every token; ownership/padding is applied only to the history write.
+        gathered, handle = all_gather_async(as_byte_view(current_kv), get_tp_group(), async_op=False)
+        if handle is not None:
+            handle.wait()
+        current_kv = gathered.view(current_kv.dtype)[: attn_metadata.num_actual_tokens]
+        super()._store_prolog_v3_kv(current_kv, kv_cache, slots[: current_kv.shape[0]], attn_metadata)
+        if (
+            self.tp_size > 1
+            and self.enable_dsa_cp_full_o_proj
+            and attn_metadata.attn_state not in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}
+        ):
+            self._all_gather_o_proj_full_weight()
 
     def _parallel_query_gather_dim(self) -> int:
         return 0
@@ -1435,9 +1475,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             kv_sharing_target_layer_name,
             **kwargs,
         )
-        # DCP shards only the SFA KV cache. MLAPO writes the SFA KV cache
-        # internally, so keep DCP on the native path where we pass the DCP
-        # slot mapping explicitly.
+        # Legacy MLAPO has no DCP writer. Eligible PROLOG_V3 layers use a
+        # complete current-KV workspace and the original owner-masked scatter.
         self.enable_mlapo = False
         self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
         self._dcp_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
@@ -1764,10 +1803,20 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
-        # PCP gathers prefill KV rows; retain their full DCP mapping.
-        if isinstance(self, AscendSFAPCPImpl) and self._has_prefill(attn_metadata):
+        # PCP gathers prefill or sharded-decode rows; retain the complete
+        # receiver mapping until _gather_prefill_cache_inputs reorders it.
+        if isinstance(self, AscendSFAPCPImpl) and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             return slots
         return slots[: attn_metadata.num_input_tokens]
+
+    def _use_parallel_prolog_v3(self) -> bool:
+        return self._supports_parallel_prolog_v3()
+
+    def _store_prolog_v3_kv(self, current_kv, kv_cache, slots, attn_metadata) -> None:
+        # Cooperative dispatch retains PCP / DSA-CP current-token gathering.
+        super()._store_prolog_v3_kv(current_kv, kv_cache, slots, attn_metadata)
+        if not self._sharded_indexer:
+            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 
     def _store_parallel_kv(
         self,

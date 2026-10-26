@@ -1316,18 +1316,22 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
 
 
 @pytest.mark.parametrize(
-    "impl_cls,local_prefill,global_prefill,expect_full",
+    "impl_cls,local_prefill,global_prefill,sharded_decode,expect_full",
     [
-        (AscendSFADCPImpl, False, False, False),
-        (AscendSFADCPImpl, True, False, False),
-        (AscendSFADSADCPImpl, True, False, False),
-        (AscendSFAPCPDCPImpl, False, False, False),
-        (AscendSFAPCPDCPImpl, True, False, True),
-        (AscendSFAPCPDCPImpl, False, True, True),
+        (AscendSFADCPImpl, False, False, False, False),
+        (AscendSFADCPImpl, True, False, False, False),
+        (AscendSFADSADCPImpl, True, False, False, False),
+        (AscendSFAPCPDCPImpl, False, False, False, False),
+        (AscendSFAPCPDCPImpl, True, False, False, True),
+        (AscendSFAPCPDCPImpl, False, True, False, True),
+        (AscendSFAPCPDCPImpl, False, False, True, True),
     ],
 )
-def test_sfa_dcp_slot_mapping_matches_parallel_layout(impl_cls, local_prefill, global_prefill, expect_full):
+def test_sfa_dcp_slot_mapping_matches_parallel_layout(
+    impl_cls, local_prefill, global_prefill, sharded_decode, expect_full
+):
     impl = impl_cls.__new__(impl_cls)
+    impl.is_pcp_decode_sharded = sharded_decode
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.num_input_tokens = 2
     metadata.num_prefills = int(local_prefill)
@@ -1385,6 +1389,8 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
 )
 def test_sfa_pcp_prolog_gathers_only_prefill_kv(cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens):
     impl = AscendSFAPCPImpl.__new__(AscendSFAPCPImpl)
+    # Exercise the legacy cache-readback route; the new FP8 writer has its own tests.
+    impl._use_parallel_prolog_v3 = Mock(return_value=False)
     impl.is_pcp_decode_sharded = False
     c8 = impl.enable_sparse_sfa_c8 = cache_dtype != torch.bfloat16
     width = 656 if c8 else 5
@@ -1661,6 +1667,7 @@ def test_sfa_pcp_empty_global_slots_skips_kv_gather():
 def test_sfa_pcp_padded_decode_skips_kv_gather():
     num_decode_tokens = 2
     impl = AscendSFAPCPImpl.__new__(AscendSFAPCPImpl)
+    impl._use_parallel_prolog_v3 = Mock(return_value=False)
     impl.is_pcp_decode_sharded = False
     num_input_tokens = num_decode_tokens * 2
     hidden = torch.zeros((num_input_tokens, 3))
