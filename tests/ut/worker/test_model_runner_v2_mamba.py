@@ -375,13 +375,55 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(mock_build_attn_
         assert model_metadata.num_accepted_tokens is None
 
 
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
+def test_kimi_pcp_uses_global_kda_and_local_sfa_metadata(graph_mode):
+    context = SimpleNamespace(global_batch=object(), global_block_tables=object(), global_slot_mappings=object())
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="kimi_linear", linear_attn_config={"num_heads": 96})
+            )
+        ),
+        pcp_manager=SimpleNamespace(build_attention_context=MagicMock(return_value=context)),
+    )
+    mamba_group = _group(_mamba_spec())
+    sfa_group = SimpleNamespace(kv_cache_spec=object())
+    local_batch, blocks, slots = object(), object(), object()
+    with patch.object(
+        AscendMambaHybridModelState,
+        "_build_attn_metadata_for_batch",
+        side_effect=[{"sfa": "local"}, {"kda": "global"}],
+    ) as build:
+        result = AscendMambaHybridModelState.prepare_attn(
+            state,
+            local_batch,
+            graph_mode,
+            blocks,
+            slots,
+            [[sfa_group], [mamba_group]],
+            MagicMock(),
+        )
+    assert result == {"sfa": "local", "kda": "global"}
+    local, global_ = build.call_args_list
+    assert local.args[1] is local_batch
+    assert local.args[3] is blocks
+    assert local.args[5] == [[sfa_group], []]
+    assert local.kwargs == {"use_pcp_padding": True, "pcp_context": context}
+    assert global_.args[1] is context.global_batch
+    assert global_.args[3] is context.global_block_tables
+    assert global_.args[5] == [[], [mamba_group]]
+    assert global_.kwargs == {"use_pcp_padding": False, "pcp_context": context}
+
+
 def test_prepare_attn_propagates_actual_request_count_to_metadata_builder():
     model_state_path = (
         Path(__file__).resolve().parents[3] / "vllm_ascend" / "worker" / "v2" / "model_states" / "mamba_hybrid.py"
     )
     module = ast.parse(model_state_path.read_text(encoding="utf-8"))
     prepare_attn = next(
-        node for node in ast.walk(module) if isinstance(node, ast.FunctionDef) and node.name == "prepare_attn"
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef) and node.name == "_build_attn_metadata_for_batch"
     )
     build_call = next(
         node
