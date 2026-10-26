@@ -198,8 +198,35 @@ def metadata(slots, capacity=256, **kwargs):
 
 
 def run_prolog(impl, hidden, cache, slots, meta):
-    rope = torch.zeros(hidden.shape[0], 64, dtype=torch.bfloat16)
-    return impl._sfa_preprocess_prolog_v3(hidden, (cache,), rope, rope, slots, attn_metadata=meta)
+    cos = torch.ones(hidden.shape[0], 64, dtype=torch.bfloat16)
+    sin = torch.zeros_like(cos)
+    return impl._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots, attn_metadata=meta)
+
+
+def test_kimi_nope_preserves_tail_and_identity_rope_inputs(runtime):
+    # NoPE disables position rotation; it does not remove the learned 64-D tail.
+    rope_scope = {
+        "torch": torch,
+        "_cos_mla": torch.ones(8, 1, 1, 64, dtype=torch.bfloat16),
+        "_sin_mla": torch.zeros(8, 1, 1, 64, dtype=torch.bfloat16),
+    }
+    compile_nodes("vllm_ascend/ops/rotary_embedding.py", ["get_cos_and_sin_mla"], rope_scope)
+    impl = make_impl(runtime)
+    assert impl._fused_preprocess_type() == runtime["PreprocessType"].PROLOG_V3
+    hidden = torch.arange(8, dtype=torch.bfloat16).view(8, 1).expand(8, 7168)
+    cache = torch.zeros(2, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn)
+    slots = torch.full((8,), -1, dtype=torch.int32)
+    meta = metadata(slots)
+    for positions in (torch.arange(8), torch.arange(8) + 8192):
+        cos, sin = rope_scope["get_cos_and_sin_mla"](positions, use_cache=True, use_rope=False)
+        outputs = impl._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots, attn_metadata=meta)
+        args = runtime["torch_npu"].npu_mla_prolog_v3.call_args.kwargs
+        assert args["rope_cos"].data_ptr() == rope_scope["_cos_mla"].data_ptr()
+        assert args["rope_sin"].data_ptr() == rope_scope["_sin_mla"].data_ptr()
+        torch.testing.assert_close(args["rope_cos"], torch.ones(8, 64, dtype=torch.bfloat16))
+        torch.testing.assert_close(args["rope_sin"], torch.zeros(8, 64, dtype=torch.bfloat16))
+        assert outputs[2].shape == (8, 12, 64)
+        assert args["kv_cache"].shape[-1] == WIDTH
 
 
 @pytest.mark.parametrize(
@@ -217,14 +244,14 @@ def test_parallel_routing_marks_weights_before_loading(runtime, cls, supported):
     assert impl.q_proj._fused_preprocess_managed is supported
 
 
-@pytest.mark.parametrize("bad_contract", ["hardware", "cache", "nope", "indexer", "turboquant", "chunked"])
+@pytest.mark.parametrize("bad_contract", ["hardware", "cache", "zero_tail", "indexer", "turboquant", "chunked"])
 def test_unsupported_contract_stays_native(runtime, bad_contract):
     impl = make_impl(runtime)
     if bad_contract == "hardware":
         runtime["get_current_hardware_profile"].return_value.device_adaptor_family = "a3"
     elif bad_contract == "cache":
         impl.c8_cache_dtype = torch.int8
-    elif bad_contract == "nope":
+    elif bad_contract == "zero_tail":
         impl.qk_rope_head_dim = 0
     elif bad_contract == "indexer":
         impl.indexer.wq_b = SimpleNamespace()

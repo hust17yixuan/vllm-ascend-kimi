@@ -7,8 +7,9 @@
 ## 本 PR 实现范围
 
 新增并行路由限定为 **A5、MXFP8 动态量化投影、FP8 E4M3 packed 主 KV cache**。
-沿用已有 RoPE、量化 indexer query 和非 chunked Q 投影条件。
-INT8、BF16 cache、TurboQuant、NoPE 等未满足这些条件的并行路径保持原路由。
+沿用已有非零 shared-K 维度、量化 indexer query 和非 chunked Q 投影条件。
+K3.1 是 NoPE，但保留64维 shared-K/tail 投影；本 PR 沿用 `cos=1,sin=0` 的兼容形式。
+INT8、BF16 cache、TurboQuant、`qk_rope_head_dim=0` 等未满足这些条件的并行路径保持原路由。
 普通非 CP 路径的既有 V3 路由不变。没有新增环境变量，也没有新增 NPU 算子。
 
 | 场景 | 本 PR 的框架形式 |
@@ -32,12 +33,28 @@ hidden:               BF16 [8,7168]
 q_c:                  1536维
 主 MLA Q heads:       TP8下每rank 12，DCP gather后96
 DSA-CP Q heads:       当前token分片使用完整heads（该模型96）
-Q noPE / RoPE:        128 / 64；吸收W_UK后noPE为512
+Q 主分支 / tail:      128 / 64；吸收W_UK后主分支为512；tail不做位置旋转
 KV latent:            512
 indexer Q:            FP8 [8,32,128]
 main KV cache:        FP8容器 [blocks,128,1,656]
-每token packed bytes: 512B FP8 latent + 128B BF16 RoPE + 16B FP32 scales
+每token packed bytes: 512B FP8 latent + 128B BF16 shared-K + 16B FP32 scales
 ```
+
+### NoPE 与64维 tail 不是互斥条件
+
+用户提供的 K3.1 配置为 `mla_use_nope=true`、`qk_rope_head_dim=64`、
+`dsa_config.index_rope_dim=0`。参考 DSA 实现直接把64维 `key_tail` 拼到展开后的 K，
+不调用位置旋转；Q的对应64维同样保留。它们是参与打分的内容投影，并非无用占位。
+
+当前 SFA metadata 的 `use_rope=False` 使 `get_cos_and_sin_mla` 返回恒定的
+`cos=1,sin=0`。Native 路径仍按非零维度分别调用 K/Q 的 `rope_single`，所以
+prof 出现两次恒等 `RotaryPositionEmbedding`；这不能证明模型在使用位置编码。
+V3 接收同样的恒等参数。SFA 的 `query_rope/key_rope/rope_head_dim` 表示分支及布局，
+SFA本身没有接收sin/cos来执行旋转。
+
+吸收W_UK后的打分仍包含 `dot(q_absorbed_512, c_512) + dot(q_tail_64, k_tail_64)`。
+不能通过把64改成0、丢弃tail、或把这两个张量置零来优化；这些操作会改变模型。
+代码中部分 `nope` 判定专指 `qk_rope_head_dim==0`，与模型的 `mla_use_nope` 含义不同。
 
 V3 参数沿用 `weight_quant_mode=3`、`kv_cache_quant_mode=3`、
 `query_quant_mode=0`、`ckvkr_repo_mode=1`、`quant_scale_repo_mode=1`、
@@ -185,9 +202,24 @@ query_norm输出已经存在，不需要另提一个“返回q_c”的新算子�
 **可替代：** 当前 `_q_gather_prep_head_major_kernel`，或对应Concat/Transpose适配。
 不替代HCCL，也不解决SFA消费端96-head支持；后者应单独向SFA提需求。
 
-### R7：仅在扩大全模型范围时追加的能力
+### R7：K3.1当前场景需要的“保留tail，跳过旋转”能力
 
-- 覆盖K3 NoPE变体时，V3需要真正的 `rope_dim=0` / disable-RoPE 支持；本次K3.1 DSA是RoPE64。
+**场景：** K3.1/K3 的 NoPE MLA 保留非零64维 shared-K/tail；本次K3.1已经需要。
+
+**要求：** V3提供独立的 `do_rope=false` 或等价开关，与tail维度分开描述。
+保留Q的64维tail、KV的64维shared-K、原权重/输出布局和C8打包，只跳过sin/cos读取与旋转计算。
+与MXFP8、query_norm、R1 masked store及R2 current-KV输出组合支持。
+这不是 `rope_dim=0`：后者会删除真实的投影和打分维度。
+
+**可替代：** 本PR传入恒等sin/cos的兼容方式与V3内部无效旋转。
+若保留Native fallback，框架可按模型的NoPE标志跳过两次 `rope_single`；
+必要的tail切片/物化是否还能省掉需看下游stride，不能把关联Slice也算成必然消失。
+无需为了关闭旋转删除SFA的64维输入或改动其打分算法。
+本PR尚未实现该算子开关，也没有改动Native fallback。
+
+### 仅在扩大全模型范围时追加的能力
+
+- 对本来没有shared-K的模型，`qk_rope_head_dim=0` 是独立的V3能力需求。
 - 对只更新上下文KV的分支，可选KV-only模式，避免计算随后丢弃的Q。
 - N=12、N=96及query_norm/MXFP8/C8能力按部署版本验收；当前master已声明支持的能力不要重复列成新功能。
 
@@ -201,13 +233,15 @@ query_norm输出已经存在，不需要另提一个“返回q_c”的新算子�
 | PCP/DSA-CP `_store_prolog_v3_kv` 的gather | 不由本地V3消除 | 需通信算法/拓扑层另行优化 |
 | 外部 hidden DynamicMxQuant | R5 | 量化数值策略需匹配 |
 | Q gather准备kernel | R6 | HCCL与SFA侧layout/head约束独立 |
+| 恒等sin/cos与V3内部无效旋转 | R7 | 保留64维tail及其attention打分；不能改成dim=0 |
 
 ## 验证与尚待验收
 
 本地CPU组合测试覆盖：路由与加载前fused权重标记、共享buffer所有权/地址、
 8个owner分布、所有slots=-1但Q有效、跨128-token页、改变slots后的重复调用、
 完整current-KV通信、padding截取、非sharded DCP历史gather顺序、
-DSA-CP token准备、connector wait/notify与indexer前Q gather。
+DSA-CP token准备、connector wait/notify与indexer前Q gather；
+NoPE的恒等sin/cos在position变化后仍传入V3，且64维tail保持。
 测试的CANN和通信由stub模拟，不能代替设备数值、graph replay或分布式系统测试。
 
 ```bash
@@ -217,7 +251,7 @@ python -m pytest -p no:cacheprovider --confcutdir=tests/ut/attention \
 
 合并前的NPU验收至少需要：
 
-1. 真实 `hidden=7168,q_lora=1536,kv_lora=512,RoPE=64,N=12/96` 的mode3 V3，
+1. 真实 `hidden=7168,q_lora=1536,kv_lora=512,tail=64,N=12/96,cos=1,sin=0` 的mode3 V3，
    对比native Q、q_c/scale和有效KV数值；明确容差，不默认bitwise相等。
 2. 混合正slot/-1、全-1、有数据→无owner→恢复、跨页和guard bytes。
 3. FULL graph反复改变slots和有效batch；确认缓冲地址、tail和sleep/wake恢复。
