@@ -661,18 +661,8 @@ endif ()
 # ------------------------------------------------ opbuild ------------------------------------------------
 if (BUILD_OPEN_PROJECT)
     string(REPLACE ";" "\;" OPS_PRODUCT_NAME "${ASCEND_COMPUTE_UNIT}")
-    set(generate_aclnn_ini_files)
-    set(generate_aclnn_inner_ini_files)
-    set(generate_exclude_ini_files)
-    foreach(compute_unit IN LISTS ASCEND_COMPUTE_UNIT)
-        list(APPEND generate_aclnn_ini_files ${base_aclnn_binary_dir}/aic-${compute_unit}-ops-info.ini)
-        list(APPEND generate_aclnn_inner_ini_files ${base_aclnn_binary_dir}/inner/aic-${compute_unit}-ops-info.ini)
-        list(APPEND generate_exclude_ini_files ${base_aclnn_binary_dir}/exc/aic-${compute_unit}-ops-info.ini)
-    endforeach()
     if (generate_aclnn_srcs)
         add_custom_command(OUTPUT ${generate_aclnn_srcs} ${generate_aclnn_headers}
-                BYPRODUCTS ${generate_aclnn_ini_files}
-                DEPENDS op_host_aclnn
                 COMMAND mkdir -p ${base_aclnn_binary_dir}
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=1
@@ -690,8 +680,6 @@ if (BUILD_OPEN_PROJECT)
 
     if (generate_aclnn_inner_srcs)
         add_custom_command(OUTPUT ${generate_aclnn_inner_srcs}
-                BYPRODUCTS ${generate_aclnn_inner_ini_files}
-                DEPENDS op_host_aclnnInner
                 COMMAND mkdir -p ${base_aclnn_binary_dir}/inner
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=1
@@ -709,8 +697,6 @@ if (BUILD_OPEN_PROJECT)
 
     if (generate_exclude_proto_srcs)
         add_custom_command(OUTPUT ${generate_exclude_proto_srcs}
-                BYPRODUCTS ${generate_exclude_ini_files}
-                DEPENDS op_host_aclnnExc
                 COMMAND mkdir -p ${base_aclnn_binary_dir}/exc
                 COMMAND OPS_PROTO_SEPARATE=1
                 OPS_ACLNN_GEN=0

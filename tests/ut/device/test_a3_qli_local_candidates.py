@@ -45,7 +45,7 @@ class Tensor:
         )
 
 
-def load_adaptor(native, metadata):
+def load_adaptor(native, metadata, *, native_int8=True):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/device/device_op.py"
     module = ast.parse(source.read_text(encoding="utf-8"))
     adaptor = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "BaseDeviceAdaptor")
@@ -58,8 +58,11 @@ def load_adaptor(native, metadata):
         return Tensor((tensor.shape[0] + 1,), tensor.dtype, data=[0, *tensor.data])
 
     namespace = {
+        "get_current_hardware_profile": lambda: None,
+        "uses_native_int8_sparse_adaptor": lambda profile: native_int8,
         "torch": SimpleNamespace(
             Tensor=Tensor,
+            int8="int8",
             int32="int32",
             float16="float16",
             ops=SimpleNamespace(
@@ -76,6 +79,27 @@ def load_adaptor(native, metadata):
 
 
 class TestA3QLILocalCandidates(unittest.TestCase):
+    def test_non_int8_inputs_do_not_enter_the_a3_int8_kernel(self):
+        def unexpected(*args, **kwargs):
+            self.fail("INT8 native QLI was called with a non-INT8 query or key")
+
+        adaptor = load_adaptor(unexpected, unexpected)
+        other = Tensor((1, 1, 128), "int8")
+        for query_dtype, key_dtype in (("float8", "int8"), ("int8", "float8"), ("bfloat16", "bfloat16")):
+            query = Tensor((1, 1, 128), query_dtype)
+            key = Tensor((1, 1, 128), key_dtype)
+            with self.assertRaises(NotImplementedError):
+                adaptor.indexer_select_local_candidates(query, other, key, *([other] * 6))
+
+    def test_other_standard_devices_do_not_enter_the_a3_int8_kernel(self):
+        def unexpected(*args, **kwargs):
+            self.fail("A3 native QLI was called on another standard device")
+
+        adaptor = load_adaptor(unexpected, unexpected, native_int8=False)
+        tensor = Tensor((1, 1, 128), "int8")
+        with self.assertRaises(NotImplementedError):
+            adaptor.indexer_select_local_candidates(*([tensor] * 9))
+
     def test_int8_query_uses_fp16_scales_and_preserves_independent_history_views(self):
         key = Tensor((7, 128, 1, 128), "int8", stride0=16640)
         scale = Tensor((7, 128, 1, 1), "float16", stride0=8320)

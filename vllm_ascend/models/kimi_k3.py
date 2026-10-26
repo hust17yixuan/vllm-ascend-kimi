@@ -89,6 +89,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -1283,7 +1284,10 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
 
 def _has_projector_rotation(vllm_config: VllmConfig) -> bool:
     quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-    return "mm_projector.rot_proj.weight" in quant_description or get_rotation_path(vllm_config) is not None
+    return get_rotation_path(vllm_config) is not None or (
+        uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+        and "mm_projector.rot_proj.weight" in quant_description
+    )
 
 
 class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):

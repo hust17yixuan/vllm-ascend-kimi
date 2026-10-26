@@ -18,7 +18,7 @@ except ImportError:
     torch = None
 
 
-def _load_rotation_contract():
+def _load_rotation_contract(use_int8_adaptor=True):
     root = Path(__file__).resolve().parents[3]
     model_path = root / "vllm_ascend/models/kimi_k3.py"
     model_tree = ast.parse(model_path.read_text(encoding="utf-8"))
@@ -29,7 +29,12 @@ def _load_rotation_contract():
     functions.extend(
         node for node in model_tree.body if isinstance(node, ast.FunctionDef) and node.name == "_has_projector_rotation"
     )
-    namespace = {"Path": Path, "VllmConfig": object}
+    namespace = {
+        "Path": Path,
+        "VllmConfig": object,
+        "uses_native_int8_sparse_adaptor": lambda profile: use_int8_adaptor,
+        "get_current_hardware_profile": lambda: SimpleNamespace(),
+    }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(model_path), "exec"), namespace)
     model = next(
         node
@@ -48,6 +53,18 @@ def _load_rotation_contract():
 
 
 class TestProjectorRotationMetadata(unittest.TestCase):
+    def test_a5_keeps_global_rotation_map_as_the_only_activation(self):
+        _, namespace, activation = _load_rotation_contract(use_int8_adaptor=False)
+        config = SimpleNamespace(
+            quant_config=SimpleNamespace(quant_description={"mm_projector.rot_proj.weight": "FLOAT", "optional": {}}),
+            model_config=SimpleNamespace(model="/checkpoint"),
+        )
+        self.assertFalse(eval(activation, namespace, {"vllm_config": config}))
+        config.quant_config.quant_description["optional"] = {
+            "quarot": {"rotation_map": {"global_rotation": "rotation.safetensors"}}
+        }
+        self.assertTrue(eval(activation, namespace, {"vllm_config": config}))
+
     def test_constructor_rotation_activation(self):
         _, namespace, activation = _load_rotation_contract()
         global_rotation = {"optional": {"quarot": {"rotation_map": {"global_rotation": "rotation.safetensors"}}}}

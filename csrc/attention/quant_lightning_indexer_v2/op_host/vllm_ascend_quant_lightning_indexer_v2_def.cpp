@@ -20,17 +20,19 @@ class VllmAscendQuantLightningIndexerV2 : public OpDef {
 public:
     explicit VllmAscendQuantLightningIndexerV2(const char *name) : OpDef(name)
     {
-        this->Input("q").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        this->Input("k").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        this->Input("w").ParamType(REQUIRED).DataType({ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        // Arch22 default signatures: legacy empty BF16 scores, or native FP32
+        // local scores. Arch35 overrides these signatures below.
+        this->Input("q").ParamType(REQUIRED).DataType({ge::DT_INT8, ge::DT_INT8}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        this->Input("k").ParamType(REQUIRED).DataType({ge::DT_INT8, ge::DT_INT8}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        this->Input("w").ParamType(REQUIRED).DataType({ge::DT_FLOAT16, ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         this->Input("q_descale")
             .ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT16})
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
         this->Input("k_descale")
             .ParamType(REQUIRED)
-            .DataTypeList({ge::DT_FLOAT16})
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
             .FormatList({ge::FORMAT_ND})
             .IgnoreContiguous();
         this->Input("cu_seqlens_q")
@@ -79,7 +81,7 @@ public:
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
         this->Output("sparse_indices").ParamType(REQUIRED).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        this->Output("sparse_values").ParamType(REQUIRED).DataTypeList({ge::DT_BF16}).FormatList({ge::FORMAT_ND});
+        this->Output("sparse_values").ParamType(REQUIRED).DataType({ge::DT_BF16, ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
         this->Output("candidate_topk_index_out").ParamType(OPTIONAL).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
         this->Attr("topk").AttrType(REQUIRED).Int(2048);       // 2048: 筛选前2048个作为输出index
         this->Attr("quant_mode").AttrType(REQUIRED).Int(1);    // 1: per-token-head
@@ -95,38 +97,6 @@ public:
         this->Attr("key_stride0").AttrType(OPTIONAL).Int(0);                 // A11: key 第0维 stride (0=紧凑; aclnn 动态调用下 tiling 拿不到 tensor stride, 由 csrc 自动传入)
         this->Attr("key_dequant_scale_stride0").AttrType(OPTIONAL).Int(0);   // A11: k_scale 第0维 stride
         OpAICoreConfig aicore_config;
-        // Pair both A3 output dtypes with the same INT8/FP16 inputs. The
-        // legacy row keeps its empty BF16 score output; private return_value=2
-        // writes native FP32 scores. A5 retains its separate BF16 config.
-        aicore_config.Input("q")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_INT8, ge::DT_INT8})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config.Input("k")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_INT8, ge::DT_INT8})
-            .FormatList({ge::FORMAT_ND})
-            .IgnoreContiguous();
-        aicore_config.Input("w")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config.Input("q_descale")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
-            .FormatList({ge::FORMAT_ND})
-            .AutoContiguous();
-        aicore_config.Input("k_descale")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
-            .FormatList({ge::FORMAT_ND})
-            .IgnoreContiguous();
-        aicore_config.Output("sparse_values")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16, ge::DT_FLOAT})
-            .FormatList({ge::FORMAT_ND});
         aicore_config.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)
             .DynamicRankSupportFlag(true)
