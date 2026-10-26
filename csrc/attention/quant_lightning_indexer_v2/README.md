@@ -107,3 +107,27 @@ Key 和 scale 的 leading-axis stride 分别显式传入 native tiling，支持 
 
 回归测试：`tests/ut/ops/test_quant_lightning_indexer_local_candidates.py`，覆盖零 KV、
 因果边界、未来高分、长序列分核合并、并列分数、非连续页、变长请求以及 NPUGraph 重放。
+
+## DCP 本地候选入口（A3 INT8 C8）
+
+同一私有入口支持 A3 的 INT8 query/key、FP16 weights 和 query/key descale，
+使用 `quant_mode=2`、`return_value=2`、`mask_mode=0`、`cmp_ratio=1`、
+`candidate_mode=3`，每个 rank 输出完整本地 K 个候选，K 不超过 2048。
+可见长度的含义、因果前缀裁剪、无效行以及仅交换候选的契约与上述 A5 入口一致。
+
+A3 直接输出其原有 Sort/MrgSort 使用的 FP32 比较值，分别覆盖普通输出和 LD
+分核归并输出；不将这些比较值转成 BF16。保留原有 Cube 的 INT32 QK、
+`1/1024` 归一化、FP16 ReLU/weight 中间值及 FP32 归约过程。
+A5 的 FP8 和 BF16 派生比较键路径保持原有行为。
+
+沿用独立 leading-axis stride，支持 128 个 INT8 key 与 128 个 FP16 scale
+共用一个 16640 字节页。私有模式将 `output_idx_offset` 槽作为可见长度读取，
+不会把该值加到普通输出或 LD 输出的本地索引上。
+
+A3 硬件回归：`tests/ut/ops/test_a3_quant_lightning_indexer_local_candidates.py`。
+覆盖 32/64 个完整 query heads、空前缀、页边界、独立非连续页、共享页、
+FP32 比较值、未来高分、变长请求、图重放、长序列普通累加和十六个 owner 的候选合并。
+当前 A3 metadata 不启用 LD；私有 LD score 输出仅经过源码审查，尚未硬件验证，
+不计入上述测试的运行路径证明。保留 PR 原有 metadata 行为，不强制启用 LD。
+超过 K 个相同分数时的小 token ID 边界选择是必须通过的硬件验证项；
+单卡模拟十六个 owner 不替代实际 DCP16 通信与端到端验证。

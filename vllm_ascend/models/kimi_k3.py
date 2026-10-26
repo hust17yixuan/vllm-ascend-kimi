@@ -1281,6 +1281,11 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
         self.model.dspark_aux_capture_materialized = enabled
 
 
+def _has_projector_rotation(vllm_config: VllmConfig) -> bool:
+    quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+    return "mm_projector.rot_proj.weight" in quant_description or get_rotation_path(vllm_config) is not None
+
+
 class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):
     """Kimi projector with the optional ModelSlim output rotation."""
 
@@ -1354,7 +1359,7 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
                 use_data_parallel=self.use_data_parallel,
                 quant_config=vision_quant_config,
                 prefix=maybe_prefix(prefix, "mm_projector"),
-                enable_rotation=get_rotation_path(vllm_config) is not None,
+                enable_rotation=_has_projector_rotation(vllm_config),
             )
         if vision_quant_config is not None:
             self.mm_projector = self.mm_projector.to(device=self.device)

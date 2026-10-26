@@ -71,6 +71,47 @@ TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_tiling_
     qliv2_ut::RunTilingCase(p, ge::GRAPH_FAILED);
 }
 
+// The private local-candidate mode exports the native FP32 comparator and
+// consumes per-query visible lengths through the existing offset input slot.
+TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_local_candidates_success)
+{
+    qliv2_ut::CaseParam p;
+    p.returnValue = 2;
+    p.idxOffset = {2, 39, 1};
+    p.valuesShape = p.outShape;
+    p.valuesType = ge::DT_FLOAT;
+    qliv2_ut::RunTilingCase(p, ge::GRAPH_SUCCESS);
+}
+
+TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_local_candidates_missing_lengths)
+{
+    qliv2_ut::CaseParam p;
+    p.returnValue = 2;
+    p.valuesShape = p.outShape;
+    p.valuesType = ge::DT_FLOAT;
+    qliv2_ut::RunTilingCase(p, ge::GRAPH_FAILED);
+}
+
+TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_local_candidates_reject_bf16_scores)
+{
+    qliv2_ut::CaseParam p;
+    p.returnValue = 2;
+    p.idxOffset = {2, 39, 1};
+    p.valuesShape = p.outShape;
+    qliv2_ut::RunTilingCase(p, ge::GRAPH_FAILED);
+}
+
+TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_local_candidates_reject_causal_mask)
+{
+    qliv2_ut::CaseParam p;
+    p.returnValue = 2;
+    p.maskMode = 3;
+    p.idxOffset = {2, 39, 1};
+    p.valuesShape = p.outShape;
+    p.valuesType = ge::DT_FLOAT;
+    qliv2_ut::RunTilingCase(p, ge::GRAPH_FAILED);
+}
+
 // topk must > 0 and <= 2048 on Ascend910B
 TEST_F(QuantLightningIndexerV2TilingArch22, QuantLightningIndexerV2_910b_tiling_topk_over_limit_failed)
 {

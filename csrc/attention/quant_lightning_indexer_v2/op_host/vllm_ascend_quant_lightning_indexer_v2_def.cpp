@@ -95,6 +95,38 @@ public:
         this->Attr("key_stride0").AttrType(OPTIONAL).Int(0);                 // A11: key 第0维 stride (0=紧凑; aclnn 动态调用下 tiling 拿不到 tensor stride, 由 csrc 自动传入)
         this->Attr("key_dequant_scale_stride0").AttrType(OPTIONAL).Int(0);   // A11: k_scale 第0维 stride
         OpAICoreConfig aicore_config;
+        // Pair both A3 output dtypes with the same INT8/FP16 inputs. The
+        // legacy row keeps its empty BF16 score output; private return_value=2
+        // writes native FP32 scores. A5 retains its separate BF16 config.
+        aicore_config.Input("q")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicore_config.Input("k")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .FormatList({ge::FORMAT_ND})
+            .IgnoreContiguous();
+        aicore_config.Input("w")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicore_config.Input("q_descale")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicore_config.Input("k_descale")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .IgnoreContiguous();
+        aicore_config.Output("sparse_values")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_BF16, ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND});
         aicore_config.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)
             .DynamicRankSupportFlag(true)
