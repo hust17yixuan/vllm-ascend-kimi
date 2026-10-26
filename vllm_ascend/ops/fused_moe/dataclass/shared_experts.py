@@ -41,7 +41,9 @@ class RoutedMoEMilestones:
     cover the routed input AllGather, or All2All preprocessing plus its forward
     exchange, without embedding communication-type branches in the shared
     expert implementation. ``shared_activation_overlap_start`` is selected by
-    the routed backend: MC2 and All2All expose routed GMM1 start after their
+    the routed backend and quantization path: SiTU W4A8MXFP always exposes
+    routed GMM2 start, after routed activation/quantization has released Vector
+    cores. Other MC2 and All2All paths expose routed GMM1 start after their
     dispatch stage, while AllGather exposes routed GMM2 start.
     """
 

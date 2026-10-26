@@ -22,6 +22,7 @@ from typing import cast
 import torch
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -95,7 +96,7 @@ class MoECommMethod(ABC):
 
     # Staged communication backends normally place shared activation work at
     # routed GMM2. Dispatch-based MC2 and All2All opt into the larger routed
-    # GMM1 + GMM2 Cube window.
+    # GMM1 + GMM2 window, except SiTU MXFP whose GMM1 also uses Vector cores.
     shared_activation_overlaps_routed_gmm1 = False
 
     def __init__(self, moe_config: FusedMoEConfig):
@@ -159,7 +160,13 @@ class MoECommMethod(ABC):
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
         shared_activation_overlap_start_evt = None
-        if self.shared_activation_overlaps_routed_gmm1:
+        # GMMSituQuant uses both Cube and Vector cores. Shared SituMxQuant
+        # must wait for its Vector work (or the unfused SiTU fallback) to
+        # finish, then overlap routed GMM2 using the existing pre-GMM2 event.
+        if self.shared_activation_overlaps_routed_gmm1 and not (
+            fused_experts_input.activation == MoEActivation.SITU
+            and fused_experts_input.quant.quant_type == QuantType.W4A8MXFP
+        ):
             shared_activation_overlap_start_evt = torch.npu.current_stream().record_event()
 
         mlp_compute_input = build_mlp_compute_input(
