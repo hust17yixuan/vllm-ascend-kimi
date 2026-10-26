@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MambaSpec
 
+from vllm_ascend.core import paired_sfa_cache
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.core.paired_sfa_cache import (
     is_paired_sfa_cache,
@@ -15,6 +16,8 @@ from vllm_ascend.core.paired_sfa_cache import (
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 def make_specs():
@@ -125,3 +128,90 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
         for spec in specs.values()
         if isinstance(spec, AscendSFAIndexerCacheSpec)
     )
+
+
+def make_a3_dspark_specs(draft_dtype):
+    specs = {}
+    for name, spec in make_specs().items():
+        if isinstance(spec, MambaSpec):
+            spec = replace(spec, shapes=((3, 2304), (6, 128, 128)))
+        elif isinstance(spec, AscendSFAIndexerCacheSpec):
+            spec = replace(spec, scale_dtype=torch.float16)
+        specs[name] = replace(spec, block_size=768)
+    for layer in range(93, 98):
+        specs[f"draft.layers.{layer}.attn"] = AscendMLAAttentionSpec(
+            block_size=768,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=draft_dtype,
+            non_causal_multi_token_decode=True,
+        )
+    return specs
+
+
+def configure_dspark_device(monkeypatch, device=AscendDeviceType.A3):
+    monkeypatch.setattr(
+        paired_sfa_cache, "get_current_hardware_profile", lambda: get_hardware_profile(device), raising=False
+    )
+    config = make_config()
+    config.speculative_config = SimpleNamespace(method="dspark")
+    return config
+
+
+@pytest.mark.parametrize(
+    "draft_dtype,page_bytes,pool_bytes", [(torch.bfloat16, 884736, 18911232), (torch.int8, 442368, 16699392)]
+)
+def test_a3_dspark_draft_has_independent_pages_and_memory_budget(monkeypatch, draft_dtype, page_bytes, pool_bytes):
+    config = configure_dspark_device(monkeypatch)
+    specs = make_a3_dspark_specs(draft_dtype)
+    groups = paired_sfa_cache_groups(config, specs)
+    # All attention groups precede recurrent groups, preserving runner order.
+    assert [len(group.layer_names) for group in groups] == [48, 5, 23, 23, 23]
+    draft_group = groups[1]
+    assert draft_group.kv_cache_spec.non_causal_multi_token_decode
+    assert draft_group.kv_cache_spec.page_size_bytes == page_bytes
+    assert draft_group.kv_cache_spec.dtype == draft_dtype
+    assert not draft_group.kv_cache_spec.cache_sparse_sfa_c8
+    assert {spec.page_size_bytes for spec in specs.values() if isinstance(spec, MambaSpec)} == {503808}
+    assert paired_sfa_pool_bytes(groups) == pool_bytes
+    plan = paired_sfa_cache_config(config, groups, pool_bytes * 8 + 123)
+    assert plan.num_blocks == 8
+    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == pool_bytes * 8
+    assert {name for tensor in plan.kv_cache_tensors for name in tensor.layers} == set(specs)
+    draft_tensors = [tensor for tensor in plan.kv_cache_tensors if any(n.startswith("draft.") for n in tensor.layers)]
+    assert len(draft_tensors) == 5
+    assert all(len(tensor.layers) == 1 and tensor.block_stride == page_bytes for tensor in draft_tensors)
+
+
+def test_a3_dspark_pipeline_projection_counts_only_local_draft_layers(monkeypatch):
+    config = configure_dspark_device(monkeypatch)
+    groups = paired_sfa_cache_groups(config, make_a3_dspark_specs(torch.bfloat16))
+    local = [
+        KVCacheGroupSpec(
+            [name for name in group.layer_names if name.startswith("draft.") or int(name.split(".")[2]) < 24],
+            group.kv_cache_spec,
+        )
+        for group in groups
+    ]
+    assert paired_sfa_pool_bytes(local) == 8045568
+    target_only = [
+        KVCacheGroupSpec([n for n in g.layer_names if not n.startswith("draft.")], g.kv_cache_spec) for g in local
+    ]
+    assert paired_sfa_pool_bytes(target_only) == 3621888
+
+
+@pytest.mark.parametrize("device,method", [(AscendDeviceType.A5, "dspark"), (AscendDeviceType.A3, "eagle3")])
+def test_dspark_mixed_cache_adaptation_does_not_change_other_paths(monkeypatch, device, method):
+    config = configure_dspark_device(monkeypatch, device)
+    config.speculative_config.method = method
+    with pytest.raises(ValueError, match="identical geometry"):
+        paired_sfa_cache_groups(config, make_a3_dspark_specs(torch.bfloat16))
+
+
+def test_a3_dspark_still_rejects_mismatched_target_pages(monkeypatch):
+    config = configure_dspark_device(monkeypatch)
+    specs = make_a3_dspark_specs(torch.bfloat16)
+    name = next(name for name in specs if name.endswith(".attn") and not name.startswith("draft."))
+    specs[name] = replace(specs[name], head_size=657)
+    with pytest.raises(ValueError, match="identical geometry"):
+        paired_sfa_cache_groups(config, specs)

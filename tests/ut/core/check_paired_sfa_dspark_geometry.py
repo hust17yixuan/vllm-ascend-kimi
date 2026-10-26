@@ -43,6 +43,7 @@ def main():
             ),
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=SimpleNamespace(method="dspark"),
     )
     ascend_config = SimpleNamespace(
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -102,9 +103,9 @@ def main():
     captured = {}
     original_align = paired_sfa_cache.align_paired_sfa_cache
 
-    def capture_and_align(specs):
+    def capture_and_align(specs, **kwargs):
         captured.update(specs)
-        original_align(specs)
+        original_align(specs, **kwargs)
 
     error = None
     with (
@@ -135,12 +136,17 @@ def main():
     }
     target_only = {name: spec for name, spec in captured.items() if not name.startswith("model.layers.")}
     groups = paired_sfa_cache.paired_sfa_cache_groups(config, target_only)
+    combined_groups = paired_sfa_cache.paired_sfa_cache_groups(config, captured) if error is None else None
     print(
         json.dumps(
             {
                 "draft_cache_dtype": args.draft_cache_dtype,
                 "specs": summary,
                 "combined_alignment_error": error,
+                "combined_group_count": len(combined_groups) if combined_groups is not None else None,
+                "combined_pool_bytes": paired_sfa_cache.paired_sfa_pool_bytes(combined_groups)
+                if combined_groups is not None
+                else None,
                 "target_only_plan": "passed",
                 "target_only_group_count": len(groups),
                 "target_only_pool_bytes": paired_sfa_cache.paired_sfa_pool_bytes(groups),

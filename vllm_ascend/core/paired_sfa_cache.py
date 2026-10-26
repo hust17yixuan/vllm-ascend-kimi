@@ -20,6 +20,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 
 def is_paired_sfa_cache(specs) -> bool:
@@ -48,9 +50,27 @@ def is_paired_sfa_cache(specs) -> bool:
     )
 
 
-def align_paired_sfa_cache(specs) -> None:
+def _dspark_draft_specs(config, specs):
+    speculative = getattr(config, "speculative_config", None)
+    if getattr(speculative, "method", None) != "dspark":
+        return {}
+    if not uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+        return {}
+    # The K3 MLA draft is non-causal and has no paired indexer. Recognize its
+    # cache contract, rather than inferring ownership from layer numbers.
+    return {
+        name: spec
+        for name, spec in specs.items()
+        if isinstance(spec, AscendMLAAttentionSpec)
+        and spec.non_causal_multi_token_decode
+        and not spec.uses_packed_sfa_main_cache
+    }
+
+
+def align_paired_sfa_cache(specs, *, config=None) -> None:
     """Pad recurrent states to main pages without changing token block sizes."""
-    main = [s for s in specs.values() if isinstance(s, AscendMLAAttentionSpec)]
+    draft = _dspark_draft_specs(config, specs)
+    main = [s for name, s in specs.items() if isinstance(s, AscendMLAAttentionSpec) and name not in draft]
     recurrent = [s for s in specs.values() if isinstance(s, MambaSpec)]
     if not main:
         raise ValueError("A paired SFA cache requires main MLA specs.")
@@ -67,8 +87,12 @@ def align_paired_sfa_cache(specs) -> None:
 def paired_sfa_cache_groups(config, specs):
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("Paired SFA cache requires the hybrid KV cache manager.")
-    align_paired_sfa_cache(specs)
-    main = sorted((n for n, s in specs.items() if isinstance(s, AscendMLAAttentionSpec)), key=extract_layer_index)
+    draft = _dspark_draft_specs(config, specs)
+    align_paired_sfa_cache(specs, config=config)
+    main = sorted(
+        (n for n, s in specs.items() if isinstance(s, AscendMLAAttentionSpec) and n not in draft),
+        key=extract_layer_index,
+    )
     indexer = sorted((n for n, s in specs.items() if isinstance(s, AscendSFAIndexerCacheSpec)), key=extract_layer_index)
     if not main or [extract_layer_index(n) for n in main] != [extract_layer_index(n) for n in indexer]:
         raise ValueError("Every sparse MLA layer must own one matching indexer cache.")
@@ -80,8 +104,13 @@ def paired_sfa_cache_groups(config, specs):
         raise ValueError("Paired SFA components must share full-attention block semantics.")
     groups = [KVCacheGroupSpec(list(paired), uniform)]
     recurrent = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}
-    if len(paired) + len(recurrent) != len(specs):
+    if len(paired) + len(recurrent) + len(draft) != len(specs):
         raise ValueError("Unexpected cache role in paired SFA layout.")
+    if draft:
+        # Keep attention before recurrent groups for runner metadata ordering.
+        # Draft pages retain their own dtype/geometry and never alias Mamba.
+        names = sorted(draft, key=extract_layer_index)
+        groups.extend(create_kv_cache_group_specs(draft, [names]))
     if recurrent:
         # Limit each recurrent group to one physical main-page slot per MLA
         # layer. Consecutive KDA states remain independent scheduler groups.
@@ -103,9 +132,14 @@ def _layout(groups):
     return full, main, indexer, recurrent, main_page, indexer_page, slots
 
 
+def _draft_cache_groups(groups):
+    return [g for g in groups if isinstance(g.kv_cache_spec, AscendMLAAttentionSpec)]
+
+
 def paired_sfa_pool_bytes(groups):
     _, _, indexer, _, main_page, indexer_page, slots = _layout(groups)
-    return slots * main_page + len(indexer) * indexer_page
+    draft_bytes = sum(len(g.layer_names) * g.kv_cache_spec.page_size_bytes for g in _draft_cache_groups(groups))
+    return slots * main_page + len(indexer) * indexer_page + draft_bytes
 
 
 def paired_sfa_cache_config(config, groups, available_memory):
@@ -124,6 +158,12 @@ def paired_sfa_cache_config(config, groups, available_memory):
                 size=indexer_page * blocks, layers=[name], offset=0, layer_stride=0, block_stride=indexer_page
             )
         )
+    for group in _draft_cache_groups(groups):
+        page = group.kv_cache_spec.page_size_bytes
+        for name in group.layer_names:
+            tensors.append(
+                KVCacheTensor(size=page * blocks, layers=[name], offset=0, layer_stride=0, block_stride=page)
+            )
     return KVCacheConfig(num_blocks=blocks, kv_cache_tensors=tensors, kv_cache_groups=groups)
 
 

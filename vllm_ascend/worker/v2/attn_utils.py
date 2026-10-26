@@ -349,7 +349,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             from vllm_ascend.core.paired_sfa_cache import align_paired_sfa_cache
 
             kv_cache_spec.update(mamba_specs)
-            align_paired_sfa_cache(kv_cache_spec)
+            align_paired_sfa_cache(kv_cache_spec, config=vllm_config)
             return kv_cache_spec
         _align_hybrid_attention_page_sizes(
             kv_cache_spec, minimum_page_size=max(spec.page_size_bytes for spec in mamba_specs.values())
