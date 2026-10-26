@@ -100,3 +100,28 @@ def test_alignment_is_idempotent_and_discards_obsolete_state_padding():
     first = paired_sfa_cache_groups(make_config(), specs)
     second = paired_sfa_cache_groups(make_config(), specs)
     assert paired_sfa_pool_bytes(first) == paired_sfa_pool_bytes(second) == 29048832
+
+
+def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
+    specs = {}
+    for name, spec in make_specs().items():
+        if isinstance(spec, MambaSpec):
+            spec = replace(spec, shapes=((3, 2304), (6, 128, 128)))
+        elif isinstance(spec, AscendSFAIndexerCacheSpec):
+            spec = replace(spec, scale_dtype=torch.float16)
+        specs[name] = replace(spec, block_size=768)
+    config = make_config()
+    groups = paired_sfa_cache_groups(config, specs)
+    # 24 packed-MLA pages (768*656 bytes) plus 24 INT8/FP16 indexer
+    # pages (768*(128+2) bytes); recurrent checkpoints alias main slots.
+    assert {spec.page_size_bytes for spec in specs.values()} == {503808, 99840}
+    assert {spec.block_size for spec in specs.values()} == {768}
+    assert paired_sfa_pool_bytes(groups) == 14487552
+    plan = paired_sfa_cache_config(config, groups, 115900539)
+    assert plan.num_blocks == 8
+    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 115900416
+    assert all(
+        spec.sfa_dcp_replicated_indexer_size == 1
+        for spec in specs.values()
+        if isinstance(spec, AscendSFAIndexerCacheSpec)
+    )

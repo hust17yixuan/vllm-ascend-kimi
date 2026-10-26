@@ -25,8 +25,8 @@ constexpr int64_t QLI_LOCAL_CANDIDATES_MODE = 2;
 
 // This entry keeps the legacy public QLI ABI intact. The private native mode
 // interprets output_idx_offset as a per-query local visible PREFIX length.
-// Returned values preserve QLI's BF16-derived comparison keys; conversion to
-// FP32 is lossless transport, not a change to FP32 score selection.
+// A5 values preserve its BF16-derived comparison keys; conversion to FP32 is
+// lossless transport. A3 returns its native FP32 comparison keys directly.
 std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &queryDequantScale, const at::Tensor &keyDequantScale,
@@ -37,28 +37,33 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     TORCH_CHECK(query.dim() == 3 && query.size(2) == 128, "Local QLI requires TND head_dim=128");
     TORCH_CHECK(key.dim() == 4 && key.size(2) == 1 && key.size(3) == 128,
                 "Local QLI requires PA_BBND key [blocks, block_size, 1, 128]");
-    TORCH_CHECK(query.scalar_type() == at::kFloat8_e4m3fn && key.scalar_type() == at::kFloat8_e4m3fn,
-                "Local QLI requires FP8 E4M3 query/key");
-    TORCH_CHECK(weights.scalar_type() == at::kFloat && queryDequantScale.scalar_type() == at::kFloat &&
-                    keyDequantScale.scalar_type() == at::kFloat,
-                "Local QLI requires FP32 weights and dequant scales");
+    const bool isInt8 = query.scalar_type() == at::kChar;
+    TORCH_CHECK((isInt8 || query.scalar_type() == at::kFloat8_e4m3fn) &&
+                    key.scalar_type() == query.scalar_type(),
+                "Local QLI requires matching INT8 or FP8 E4M3 query/key");
+    const at::ScalarType scaleType = isInt8 ? at::kHalf : at::kFloat;
+    TORCH_CHECK(weights.scalar_type() == scaleType && queryDequantScale.scalar_type() == scaleType &&
+                    keyDequantScale.scalar_type() == scaleType,
+                isInt8 ? "INT8 local QLI requires FP16 weights and dequant scales" :
+                         "FP8 local QLI requires FP32 weights and dequant scales");
     TORCH_CHECK(localVisibleLengths.scalar_type() == at::kInt && localVisibleLengths.dim() == 2 &&
                     localVisibleLengths.size(0) == query.size(0) && localVisibleLengths.size(1) == 1,
                 "local_visible_lengths must be INT32 [T,1]");
     TORCH_CHECK(localVisibleLengths.is_contiguous() && query.is_contiguous() && weights.is_contiguous(),
                 "Local QLI query, weights and visible lengths must be contiguous");
     TORCH_CHECK(topk > 0 && topk <= 8192, "Local QLI topk must be in [1,8192]");
+    TORCH_CHECK(!isInt8 || topk <= 2048, "INT8 local QLI topk must be in [1,2048]");
     // TND graph buffers may contain storage rows beyond cu_seqlens_q[-1].
     // Define those unused fixed-K rows without touching any KV history.
     at::Tensor indices = at::full({query.size(0), 1, topk}, -1, query.options().dtype(at::kInt));
     at::Tensor values = at::full({query.size(0), 1, topk}, -std::numeric_limits<float>::infinity(),
-                               query.options().dtype(at::kBFloat16));
+                               query.options().dtype(isInt8 ? at::kFloat : at::kBFloat16));
     at::Tensor unused = at::empty({0}, query.options().dtype(at::kInt));
     if (query.device().is_meta()) return {indices, values.to(at::kFloat)};
     char layoutQ[] = "TND";
     char layoutK[] = "PA_BBND";
     constexpr int64_t dynamicMaxSeqLen = -1;
-    constexpr int64_t quantMode = 1;
+    const int64_t quantMode = isInt8 ? 2 : 1;
     constexpr int64_t maskMode = 0;
     constexpr int64_t cmpRatio = 1;
     constexpr int64_t candidateMode = 3;
