@@ -131,3 +131,34 @@ FP32 比较值、未来高分、变长请求、图重放、长序列普通累加
 不计入上述测试的运行路径证明。保留 PR 原有 metadata 行为，不强制启用 LD。
 超过 K 个相同分数时的小 token ID 边界选择是必须通过的硬件验证项；
 单卡模拟十六个 owner 不替代实际 DCP16 通信与端到端验证。
+
+## A3/A5 兼容边界与框架适配说明
+
+- Host 注册沿用 `kv_quant_sparse_flash_attention_vllm` 的结构：默认签名用于
+  Arch22，`aicore_config_95` 完整覆盖 Arch35 的输入输出类型。A3 的两行签名
+  分别保留旧入口的空 BF16 score 输出和本地候选的 FP32 score 输出。A5 的
+  dtype 列表和 `return_value` 约束保持原样，不依据 INT8 输入推断设备型号。
+  `sparse_values` 的类型由调用方张量和产品注册确定，tiling 按架构和模式校验；
+  不在共享 InferDataType 中覆盖它。A3 新增的本地长度和完整 score 形状校验
+  仅作用于 Arch22 私有模式。
+- A3 沿用 `BaseDeviceAdaptor`，不新增适配类，不修改工厂映射。只在 Base 的
+  `indexer_select_local_candidates` 和量化 SFA 底层封装中增加 A3 INT8 适配；
+  公共 `execute_sparse_flash_attention_process` 和整个 `A5DeviceAdaptor`
+  保持发布基线源码。硬件 profile 和 family 枚举同样保留基线，不新增
+  `INT8_SPARSE`。现有 `device_config.py` 内的纯函数统一限定 A3 适用范围，
+  配置继续使用同一设备层接口。
+  A3 INT8 使用 1、2、4、8、16、32、64、128 个 heads：例如 6 补到 8，
+  96 补到 128。在量化 SFA 封装内先拼接 NoPE/RoPE，再对完整 query 分组
+  padding，避免对零宽 RoPE 张量调用 ConstantPadNd；算子返回后在 DCP merge
+  前裁剪 attention/max/sum。A5 的 LSE/NoPE 也会转调这个 Base 封装，因此
+  新分支同时检查 A3 profile 和 INT8 KV；A5、其他设备及非 INT8 输入不触发
+  新 padding，保留原有分发、FP8 分组规则和结果。
+- `AscendConfig` 的 `W8A8_DYNAMIC` 回退只在 A3 显式请求 indexer INT8 cache
+  时启用。部分 ModelSlim 检查点只描述 `indexer.wq_b.weight` 的投影量化，
+  没有逐层 `indexer.quant_type`；若不识别它，会错误漏掉实际 C8 层。
+  A3 显式的 `indexer.quant_type` 优先于投影类型，特别是 FLOAT/BF16 回退层。
+  A5 保留基线的类型列表及投影/显式类型解析行为，不套用 A3 回退规则。
+- projector rotation 加载不属于本 PR 的 A3 算子适配范围，`kimi_k3.py`
+  保留发布基线。旋转关闭但 checkpoint 残留 `mm_projector.rot_proj.weight`
+  的场景由独立 PR8 处理；验证该类权重时需叠加 PR8，不根据残留张量
+  自动启用旋转，也不修改权重或启用 DSpark。

@@ -426,7 +426,7 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
                         return ge::GRAPH_FAILED);
         }
     }
-    if (*opParamInfo_.returnValue == 2) {
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
         OP_CHECK_IF(*opParamInfo_.sparseMode != 0 || *opParamInfo_.cmpRatio != 1 ||
                         opParamInfo_.outputIdxOffset.tensor == nullptr,
                     OP_LOGE(opName_, "Local candidates require mask_mode=0, cmp_ratio=1 and local visible lengths."),
@@ -441,7 +441,8 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
     // -------------------candidate (two-level topk) 校验-------------------
     uint32_t candidateMode = (opParamInfo_.candidateMode != nullptr) ?
                                  static_cast<uint32_t>(*opParamInfo_.candidateMode) : CANDIDATE_MODE_OFF;
-    OP_CHECK_IF(*opParamInfo_.returnValue == 2 && candidateMode != CANDIDATE_MODE_OFF,
+    OP_CHECK_IF(npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2 &&
+                    candidateMode != CANDIDATE_MODE_OFF,
                 OP_LOGE(opName_, "Local candidates require candidate_mode=3 (off)."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF((candidateMode != CANDIDATE_MODE_SOURCE) && (candidateMode != CANDIDATE_MODE_CONSUMER) &&
@@ -601,7 +602,8 @@ ge::graphStatus QLIV2InfoParser::GetAndCheckInOutDataType()
     OP_CHECK_IF(valuesOutType_ != expectedValuesType,
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName_, "sparse_values",
                                                       QLIV2DataTypeToSerialString(valuesOutType_).c_str(),
-                                                      "Sparse_values must match the native comparator dtype"),
+                                                      expectedValuesType == ge::DT_FLOAT ? "A3 local sparse_values must be float32" :
+                                                          "The dtype of sparse_values must be bfloat16"),
                 return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;
@@ -818,6 +820,16 @@ ge::graphStatus QLIV2InfoParser::GetAndCheckOptionalInput()
                         return ge::GRAPH_FAILED);
         }
     }
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
+        if (opParamInfo_.outputIdxOffset.tensor != nullptr) {
+            OP_CHECK_IF(opParamInfo_.outputIdxOffset.desc->GetDataType() != ge::DT_INT32,
+                        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                            opName_, "output_idx_offset",
+                            QLIV2DataTypeToSerialString(opParamInfo_.outputIdxOffset.desc->GetDataType()).c_str(),
+                            "The dtype of output_idx_offset only supports int32"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
     // metadata 必传
     OP_CHECK_IF(opParamInfo_.metadata.tensor == nullptr,
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(opName_, "metadata", "Metadata must not be null"),
@@ -868,16 +880,21 @@ ge::graphStatus QLIV2InfoParser::CheckShapeDim()
                                          std::to_string(expectShapeDim - 1).c_str()),
             return ge::GRAPH_FAILED);
     }
-    if (*opParamInfo_.returnValue != 0) {
+    if (npuArch_ == NpuArch::DAV_3510 && *opParamInfo_.returnValue != 0) {
         uint32_t sparseValuesShapeDim = opParamInfo_.sparseValues.shape->GetStorageShape().GetDimNum();
         OP_CHECK_IF(sparseValuesShapeDim != expectShapeDim,
                     OP_LOGE_FOR_INVALID_SHAPEDIM(opName_, "sparse_values", std::to_string(sparseValuesShapeDim).c_str(),
                                                  std::to_string(expectShapeDim).c_str()),
                     return ge::GRAPH_FAILED);
     }
-    if (*opParamInfo_.returnValue == 2) {
-        // The private mode writes one score per index and reads one visible
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
+        // The Arch22 private mode writes one score per index and reads one visible
         // length per output row. Validate every dimension before GM access.
+        uint32_t sparseValuesShapeDim = opParamInfo_.sparseValues.shape->GetStorageShape().GetDimNum();
+        OP_CHECK_IF(sparseValuesShapeDim != expectShapeDim,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(opName_, "sparse_values", std::to_string(sparseValuesShapeDim).c_str(),
+                                                 std::to_string(expectShapeDim).c_str()),
+                    return ge::GRAPH_FAILED);
         const auto &indexShape = opParamInfo_.attenOut.shape->GetStorageShape();
         const auto &valueShape = opParamInfo_.sparseValues.shape->GetStorageShape();
         const auto &visibleShape = opParamInfo_.outputIdxOffset.tensor->GetStorageShape();

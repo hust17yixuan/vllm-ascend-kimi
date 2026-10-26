@@ -29,7 +29,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import is_950, uses_native_int8_sparse_adaptor
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
@@ -936,8 +936,12 @@ class AscendConfig:
             self._sparse_li_c8_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(
             quant_config,
+            # Some ModelSlim checkpoints describe only the INT8 projection,
+            # not indexer.quant_type. Treat it as C8 only when explicitly
+            # requested; W8A8 projection alone does not imply a C8 cache.
             ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
-            if vllm_config.attention_config.indexer_kv_dtype == "int8"
+            if uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+            and vllm_config.attention_config.indexer_kv_dtype == "int8"
             else ("INT8_DYNAMIC", "W8A8_MXFP8"),
         )
         (
@@ -1233,7 +1237,11 @@ class AscendConfig:
                 continue
             # A projection's quantization does not override an explicit
             # indexer cache rollback, such as quant_type="FLOAT".
-            if matched_suffix == ".indexer.wq_b.weight" and f"{layer_name}.indexer.quant_type" in quant_description:
+            if (
+                uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+                and matched_suffix == ".indexer.wq_b.weight"
+                and f"{layer_name}.indexer.quant_type" in quant_description
+            ):
                 continue
             if value not in valid_quant_types:
                 continue

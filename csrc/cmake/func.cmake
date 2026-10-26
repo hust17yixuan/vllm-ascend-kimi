@@ -257,22 +257,8 @@ function(add_ops_info_target)
     set(OPS_INFO_INI          ${base_aclnn_binary_dir}/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
     set(OPS_INFO_INNER_INI    ${base_aclnn_binary_dir}/inner/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
     set(OPS_INFO_EXCLUDE_INI  ${base_aclnn_binary_dir}/exc/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
-    # Missing optional INIs are ignored by the converter. Depend only on
-    # declared byproducts of enabled producers, including on the first Ninja
-    # build. The separate RTY path has no such declarations and is unchanged.
-    set(OPS_INFO_INPUTS)
-    if (generate_aclnn_srcs AND OPS_INFO_INI IN_LIST generate_aclnn_ini_files)
-        list(APPEND OPS_INFO_INPUTS ${OPS_INFO_INI})
-    endif()
-    if (generate_aclnn_inner_srcs AND OPS_INFO_INNER_INI IN_LIST generate_aclnn_inner_ini_files)
-        list(APPEND OPS_INFO_INPUTS ${OPS_INFO_INNER_INI})
-    endif()
-    if (generate_exclude_proto_srcs AND OPS_INFO_EXCLUDE_INI IN_LIST generate_exclude_ini_files)
-        list(APPEND OPS_INFO_INPUTS ${OPS_INFO_EXCLUDE_INI})
-    endif()
 
     add_custom_command(OUTPUT ${OPS_INFO_JSON}
-            DEPENDS ${OPS_INFO_INPUTS} ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
             COMMAND ${HI_PYTHON} ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
             ${OPS_INFO_INI}
             ${OPS_INFO_INNER_INI}

@@ -26,6 +26,7 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
@@ -76,6 +77,12 @@ class BaseDeviceAdaptor:
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select native INT8 candidates from each query's causal local prefix."""
+        if (
+            not uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+            or q_li.dtype != torch.int8
+            or kv_cache.dtype != torch.int8
+        ):
+            raise NotImplementedError("Owner-local INT8 QLI candidates require A3 INT8 query and key caches")
         cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
         seqused_k = actual_seq_lengths_key.to(torch.int32)
         metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
@@ -607,22 +614,17 @@ class BaseDeviceAdaptor:
             num_kv_heads = kv.shape[2]
             query_group_size = ql_nope.shape[1] // num_kv_heads
             padded_group_size = query_group_size
-            # INT8 A3 SFA accepts power-of-two groups; FP8 A5 also accepts
-            # 48. Kimi uses 6 local heads on A3 and 96 after DCP gathering.
-            # Pad within each KV group and trim before the DCP LSE merge.
-            supported_groups = (
-                (1, 2, 4, 8, 16, 32, 64, 128) if kv.dtype == torch.int8 else (1, 2, 4, 8, 16, 32, 48, 64, 128)
-            )
-            padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
-            if padded_group_size != query_group_size:
-                padding = (0, 0, 0, padded_group_size - query_group_size)
-                ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                if q_pe is not None:
-                    q_pe = (
-                        q_pe.new_empty((ql_nope.shape[0], ql_nope.shape[1], 0))
-                        if q_pe.shape[-1] == 0
-                        else F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                    )
+            if kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                # Ascend950 FP8 SFA supports these groups, whereas Kimi uses
+                # 12 locally and 96 after DCP gathering. Pad each KV group
+                # independently and trim before the existing DCP LSE merge.
+                supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
+                padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
+                if padded_group_size != query_group_size:
+                    padding = (0, 0, 0, padded_group_size - query_group_size)
+                    ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
+                    if q_pe is not None:
+                        q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -663,11 +665,7 @@ class BaseDeviceAdaptor:
                 padding = (0, 0, 0, _SFA_PADDED_QUERY_GROUP_SIZE - query_group_size)
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
-                    q_pe = (
-                        q_pe.new_empty((ql_nope.shape[0], ql_nope.shape[1], 0))
-                        if q_pe.shape[-1] == 0
-                        else F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                    )
+                    q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=ql_nope,
                 key=kv,
@@ -722,10 +720,25 @@ class BaseDeviceAdaptor:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # torch.cat allocates a fresh contiguous output, so no extra
         # .contiguous() pass is needed here.
-        query = ql_nope if q_pe.shape[-1] == 0 else torch.cat([ql_nope, q_pe], dim=-1)
+        query = torch.cat([ql_nope, q_pe], dim=-1)
+        pad_query_groups = False
+        if kv.dtype == torch.int8 and uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            num_kv_heads = kv.shape[2]
+            query_group_size = query.shape[1] // num_kv_heads
+            supported_groups = (1, 2, 4, 8, 16, 32, 64, 128)
+            padded_group_size = next((size for size in supported_groups if size >= query_group_size), query_group_size)
+            pad_query_groups = padded_group_size != query_group_size
+            if pad_query_groups:
+                # Pad the packed query so NoPE never pads a zero-width RoPE
+                # tensor. A5 also calls this method for LSE/NoPE: only A3
+                # INT8 may enter this branch; its existing FP8 rules stay above.
+                query = F.pad(
+                    query.unflatten(1, (num_kv_heads, query_group_size)),
+                    (0, 0, 0, padded_group_size - query_group_size),
+                ).flatten(1, 2)
         qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         if return_lse or qk_rope_head_dim == 0:
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 query=query,
                 key=kv,
                 value=kv,
@@ -747,7 +760,7 @@ class BaseDeviceAdaptor:
                 return_softmax_lse=return_lse,
             )
         else:
-            return torch_npu.npu_kv_quant_sparse_flash_attention(
+            result = torch_npu.npu_kv_quant_sparse_flash_attention(
                 query=query,
                 key=kv,
                 value=kv,
@@ -767,6 +780,19 @@ class BaseDeviceAdaptor:
                 value_quant_mode=2,
                 rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
             )
+        if not pad_query_groups:
+            return result
+        output = result[0] if isinstance(result, tuple) else result
+        output = (
+            output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size].flatten(1, 2).contiguous()
+        )
+        if isinstance(result, tuple):
+            _, softmax_max, softmax_sum = result
+            if return_lse:
+                softmax_max = softmax_max[..., :query_group_size].contiguous()
+                softmax_sum = softmax_sum[..., :query_group_size].contiguous()
+            return output, softmax_max, softmax_sum
+        return output
 
     # ===== SWA / Compressor KV Scatter =====
 
