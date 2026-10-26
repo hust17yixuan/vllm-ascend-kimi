@@ -695,6 +695,62 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
     torch.testing.assert_close(raw_aux[0], torch.tensor([[11.0]]))
 
 
+def _make_projector_weight_loading_wrapper(rotation_enabled):
+    wrapper_cls = kimi_k3.AscendKimiK3ForConditionalGeneration
+    wrapper = wrapper_cls.__new__(wrapper_cls)
+    nn.Module.__init__(wrapper)
+    wrapper.mm_projector = nn.Module()
+    wrapper.mm_projector.linear_1 = nn.Linear(2, 2, bias=False)
+    wrapper.mm_projector.rot_proj = nn.Linear(2, 2, bias=False) if rotation_enabled else None
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    ("rotation_enabled", "checkpoint_has_rotation"),
+    [(False, False), (False, True), (True, True)],
+)
+def test_wrapper_load_weights_respects_projector_rotation(rotation_enabled, checkpoint_has_rotation):
+    wrapper = _make_projector_weight_loading_wrapper(rotation_enabled)
+    projection = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    rotation = torch.tensor([[0.0, 1.0], [-1.0, 0.0]])
+    weights = []
+    if checkpoint_has_rotation:
+        weights.append(("mm_projector.rot_proj.weight", rotation))
+    # Exercise the real upstream checkpoint-name mapper after any skipped tensor.
+    weights.append(("mm_projector.proj.0.weight", projection))
+
+    with patch.object(kimi_k3.logger, "warning_once") as warning:
+        loaded = wrapper.load_weights(item for item in weights)
+
+    expected_loaded = {"mm_projector.linear_1.weight"}
+    torch.testing.assert_close(wrapper.mm_projector.linear_1.weight, projection)
+    if rotation_enabled:
+        expected_loaded.add("mm_projector.rot_proj.weight")
+        torch.testing.assert_close(wrapper.mm_projector.rot_proj.weight, rotation)
+    assert loaded == expected_loaded
+    if checkpoint_has_rotation and not rotation_enabled:
+        warning.assert_called_once_with(
+            "Rotation is disabled; skipping checkpoint tensor %s.",
+            "mm_projector.rot_proj.weight",
+        )
+    else:
+        warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "weight_name",
+    [
+        "mm_projector.rot_proj.bias",
+        "mm_projector.rot_proj.weight_scale",
+        "mm_projector.unexpected.weight",
+    ],
+)
+def test_wrapper_load_weights_keeps_unexpected_tensor_errors(weight_name):
+    wrapper = _make_projector_weight_loading_wrapper(rotation_enabled=False)
+    with pytest.raises(ValueError, match="There is no module or parameter named"):
+        wrapper.load_weights(iter([(weight_name, torch.zeros(2, 2))]))
+
+
 def test_projector_applies_optional_modelslim_rotation():
     class ScaleLinear(nn.Module):
         def forward(self, hidden_states):

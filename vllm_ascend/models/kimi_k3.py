@@ -23,6 +23,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -1381,3 +1382,20 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
 
     def set_dspark_aux_capture_materialized(self, enabled: bool) -> None:
         self.language_model.set_dspark_aux_capture_materialized(enabled)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Ignore a checkpoint's projector rotation only when it is disabled."""
+        if getattr(self.mm_projector, "rot_proj", None) is not None:
+            return super().load_weights(weights)
+
+        def filtered_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, tensor in weights:
+                if name == "mm_projector.rot_proj.weight":
+                    logger.warning_once(
+                        "Rotation is disabled; skipping checkpoint tensor %s.",
+                        name,
+                    )
+                    continue
+                yield name, tensor
+
+        return super().load_weights(filtered_weights())
