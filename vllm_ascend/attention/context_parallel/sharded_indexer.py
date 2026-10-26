@@ -48,6 +48,21 @@ def merge_topk_candidates(indices, scores, topk: int):
 
 
 def distributed_topk(indices, scores, group, topk: int, interleave: int):
+    # A5 measurements favor the packed transport for short decode batches.
+    # Larger tiles retain the native gather path, whose vectorized indexing
+    # is faster for Kimi's 8 x 2048 candidate matrix.
+    if getattr(indices, "is_npu", False) and indices.ndim == 3 and indices.shape[1] == 1 and indices.shape[0] <= 16:
+        from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
+
+        result = []
+        # Keep the original bounded prefill workspace and identical collective
+        # order on all ranks. One payload contains both IDs and score bits.
+        for start in range(0, indices.shape[0], 64):
+            local_ids, local_scores = indices[start : start + 64], scores[start : start + 64]
+            packed = pack_local_candidates(local_ids, local_scores, group.world_size, group.rank_in_group, interleave)
+            gathered = group.all_gather(packed, dim=0)
+            result.append(merge_packed_candidates(gathered, local_ids.shape[0], group.world_size, topk))
+        return torch.cat(result, dim=0) if len(result) > 1 else result[0] if result else indices
     global_ids = local_to_global(indices, group.world_size, group.rank_in_group, interleave)
     # Exchange candidates only. Never gather an indexer's token-history cache.
     # Bound prefill candidate workspace independently of prompt history and

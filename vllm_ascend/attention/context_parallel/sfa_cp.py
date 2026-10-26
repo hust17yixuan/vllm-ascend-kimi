@@ -44,6 +44,7 @@ from vllm_ascend.attention.utils import (
     enable_dcp,
     split_decodes_and_prefills,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -1637,6 +1638,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         sfa_output: torch.Tensor,
         softmax_lse: torch.Tensor,
         dsa_cp_context: DSACPContext | None = None,
+        softmax_sum: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # The replicated MTP draft disables logical PCP, but still shares the
         # target's physical PCP ranks and DCP-sharded KV cache.
@@ -1645,7 +1647,13 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             tp_group = get_tp_group()
             tp_size = tp_group.world_size if self.dcp_size > pcp_group.world_size else 1
             return torch.ops.vllm.dcp_a2a_fused(
-                sfa_output, softmax_lse, tp_size, 1, tp_group.unique_name, pcp_group.unique_name
+                sfa_output,
+                softmax_lse,
+                tp_size,
+                1,
+                tp_group.unique_name,
+                pcp_group.unique_name,
+                softmax_sum=softmax_sum,
             )
 
         scatter_dim = 1
@@ -1681,6 +1689,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             self.dcp_size,
             scatter_dim,
             self.dcp_group.unique_name,
+            softmax_sum=softmax_sum,
         )
 
     def _start_dcp_query_gather(
@@ -1973,13 +1982,21 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             sparse_mode=0,
             return_lse=True,
         )
-        softmax_lse = softmax_max + torch.log(softmax_sum)
+        # On A5, derive LSE inside the existing transport pack kernel. Keep
+        # the statistics as views; the packer accepts independent strides.
+        sum_for_pack = None
+        if is_950():
+            softmax_lse = softmax_max
+            sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
+        else:
+            softmax_lse = softmax_max + torch.log(softmax_sum)
         softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
         output_dtype = sfa_output.dtype
         output = self._merge_dcp_outputs(
             sfa_output,
             softmax_lse,
             getattr(attn_metadata, "dsa_cp_context", None),
+            softmax_sum=sum_for_pack,
         )
         return output.to(output_dtype)
 

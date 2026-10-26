@@ -12,12 +12,15 @@ from vllm.triton_utils import tl, triton
 def _pack_dcp_output_lse_batched_kernel(
     output_ptr,
     lse_ptr,
+    sum_ptr,
     send_ptr,
     output_stride_t,
     output_stride_h,
     output_stride_d,
     lse_stride_t,
     lse_stride_h,
+    sum_stride_t,
+    sum_stride_h,
     send_stride_rank,
     send_stride_scatter,
     send_stride_replicated,
@@ -28,6 +31,7 @@ def _pack_dcp_output_lse_batched_kernel(
     total_rows,
     SCATTER_TOKENS: tl.constexpr,
     LSE_PACK_DIM: tl.constexpr,
+    FROM_STATS: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
 ):
@@ -61,6 +65,11 @@ def _pack_dcp_output_lse_batched_kernel(
         lse = tl.load(lse_ptr + token_idx * lse_stride_t + head_idx * lse_stride_h, mask=row_mask, other=0.0).to(
             tl.float32
         )
+        if FROM_STATS:
+            total = tl.load(sum_ptr + token_idx * sum_stride_t + head_idx * sum_stride_h, mask=row_mask, other=1.0).to(
+                tl.float32
+            )
+            lse = lse + tl.log(total)
         if LSE_PACK_DIM == 1:
             tl.store(send_ptr + send_base + head_dim * send_stride_d, lse.to(send_ptr.dtype.element_ty), mask=row_mask)
         else:

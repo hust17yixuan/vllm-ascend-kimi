@@ -1128,33 +1128,44 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 self._sharded_seq_buffers[buffer_key] = buffers
             key_buffer, visible_buffer = buffers
             actual_seq_lengths_key = key_buffer[:num_reqs]
-            actual_seq_lengths_key.copy_(
-                local_visible_lengths(seq_lens, group.world_size, group.rank_in_group, interleave)
-            )
-            # Derive causal query positions from varlen metadata, including
-            # graph replay, where common.positions may be a dummy zero view.
-            rows = torch.arange(num_input_tokens, dtype=torch.int32, device=self.device)
-            requests_buffer = self._sharded_request_buffers.get(buffer_key)
-            if requests_buffer is None:
-                requests_buffer = CpuGpuBuffer(
-                    self._slot_capacity,
-                    dtype=torch.int32,
-                    device=self.device,
-                    pin_memory=is_pin_memory_available(),
-                )
-                self._sharded_request_buffers[buffer_key] = requests_buffer
-            ends = common_attn_metadata.query_start_loc_cpu[1 : num_reqs + 1].numpy()
-            requests_buffer.np[:num_input_tokens] = np.searchsorted(
-                ends, np.arange(num_input_tokens), side="right"
-            ).clip(max=num_reqs - 1)
-            requests = requests_buffer.copy_to_gpu(num_input_tokens)
-            visible = query_visible_lengths(seq_lens, cum_query_lens, rows, requests)
             local_visible = visible_buffer[:num_input_tokens]
-            local_visible.copy_(
-                local_visible_lengths(visible, group.world_size, group.rank_in_group, interleave)
-                .to(torch.int32)
-                .view(-1, 1)
-            )
+            if HAS_TRITON and seq_lens.is_npu:
+                from vllm_ascend.ops.triton.sharded_indexer import build_local_lengths
+
+                build_local_lengths(
+                    seq_lens,
+                    cum_query_lens,
+                    actual_seq_lengths_key,
+                    local_visible,
+                    group.world_size,
+                    group.rank_in_group,
+                    interleave,
+                )
+            else:
+                actual_seq_lengths_key.copy_(
+                    local_visible_lengths(seq_lens, group.world_size, group.rank_in_group, interleave)
+                )
+                rows = torch.arange(num_input_tokens, dtype=torch.int32, device=self.device)
+                requests_buffer = self._sharded_request_buffers.get(buffer_key)
+                if requests_buffer is None:
+                    requests_buffer = CpuGpuBuffer(
+                        self._slot_capacity,
+                        dtype=torch.int32,
+                        device=self.device,
+                        pin_memory=is_pin_memory_available(),
+                    )
+                    self._sharded_request_buffers[buffer_key] = requests_buffer
+                ends = common_attn_metadata.query_start_loc_cpu[1 : num_reqs + 1].numpy()
+                requests_buffer.np[:num_input_tokens] = np.searchsorted(
+                    ends, np.arange(num_input_tokens), side="right"
+                ).clip(max=num_reqs - 1)
+                requests = requests_buffer.copy_to_gpu(num_input_tokens)
+                visible = query_visible_lengths(seq_lens, cum_query_lens, rows, requests)
+                local_visible.copy_(
+                    local_visible_lengths(visible, group.world_size, group.rank_in_group, interleave)
+                    .to(torch.int32)
+                    .view(-1, 1)
+                )
         if self.use_dsa_cp and not self.use_pcp:
             (
                 cos,
