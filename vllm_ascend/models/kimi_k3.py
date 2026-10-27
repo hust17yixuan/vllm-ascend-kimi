@@ -23,6 +23,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.activation import SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -255,6 +256,14 @@ class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
 class AscendKimiMLP(KimiMLP):
     """Keep TP-sharded dense weights compatible with sequence-sharded tokens."""
 
+    SITU_MX_DST_TYPE_E4M3FN = 36
+    MX_GROUP_SIZE = 32
+    SITU_INPUT_ALIGNMENT = 128
+    # DequantSituQuant's BF16 kernel keeps a whole row in 192 KiB UB:
+    # 21 bytes per output element + 1024 reserved bytes + 32 output bytes.
+    # Round the bound down to a 64-element output tile.
+    SITU_INT8_MAX_OUTPUT_WIDTH = 9280
+
     def __init__(
         self,
         hidden_size: int,
@@ -278,13 +287,75 @@ class AscendKimiMLP(KimiMLP):
             activation_situ_linear_beta=activation_situ_linear_beta,
         )
         self.use_sequence_parallel = use_sequence_parallel
+        self._supports_situ_mx_quant = False
+        self._supports_situ_int8_quant = False
+        if hidden_act == "situ" and get_current_vllm_config().lora_config is None:
+            profile = get_current_hardware_profile()
+            self._supports_situ_mx_quant = profile.supports(HardwareCapability.SITU_MX_QUANT)
+            self._supports_situ_int8_quant = profile.supports(HardwareCapability.DEQUANT_SITU_QUANT)
+
+    def _prepare_down_input(self, gate_up: torch.Tensor) -> torch.Tensor | PreparedLinearInput:
+        scheme = getattr(getattr(self.down_proj, "quant_method", None), "quant_method", None)
+        if (
+            type(self.act_fn) is SituAndMul
+            and math.isfinite(self.act_fn.beta)
+            and self.act_fn.beta > 0
+            and (
+                self.act_fn.linear_beta is None
+                or (math.isfinite(self.act_fn.linear_beta) and self.act_fn.linear_beta > 0)
+            )
+            and self.down_proj.input_is_parallel
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.ndim == 2
+            and gate_up.numel() > 0
+            and gate_up.shape[-1] % self.SITU_INPUT_ALIGNMENT == 0
+            and gate_up.is_contiguous()
+        ):
+            if (
+                self._supports_situ_mx_quant
+                and type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
+                and scheme.group_size == self.MX_GROUP_SIZE
+                and scheme.dynamic_mx_quant_scale_alg == 0
+                and not any(getattr(self.down_proj, "mxfp8_tp_padding", (0, 0)))
+                and hasattr(torch.ops._C_ascend, "situ_mx_quant")
+            ):
+                quantized, scale = torch.ops._C_ascend.situ_mx_quant(
+                    gate_up,
+                    beta=self.act_fn.beta,
+                    linear_beta=self.act_fn.linear_beta or 0.0,
+                    activate_left=True,
+                    dst_type=self.SITU_MX_DST_TYPE_E4M3FN,
+                )
+                return PreparedLinearInput(quantized, scale, gate_up.dtype)
+            if (
+                self._supports_situ_int8_quant
+                and type(scheme) is AscendW8A8DynamicLinearMethod
+                and scheme.act_quant_type == torch.int8
+                and gate_up.shape[-1] // 2 <= self.SITU_INT8_MAX_OUTPUT_WIDTH
+                and hasattr(torch.ops._C_ascend, "dequant_situ_quant")
+            ):
+                # BF16 input is already dequantized; all dequant inputs stay
+                # absent. This kernel quantizes the FP32 SiTU result directly.
+                quantized, scale = torch.ops._C_ascend.dequant_situ_quant(
+                    gate_up,
+                    beta=self.act_fn.beta,
+                    linear_beta=self.act_fn.linear_beta or 0.0,
+                    activate_left=True,
+                    quant_mode="dynamic",
+                )
+                return PreparedLinearInput(quantized, scale, gate_up.dtype)
+        return self.act_fn(gate_up)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_sequence_parallel:
             # All weight shards must operate on the same tokens. Reducing
             # different sequence shards would mix live and padding rows.
             x = sp_all_gather(x)
-        x = super().forward(x)
+        if self._supports_situ_mx_quant or self._supports_situ_int8_quant:
+            gate_up, _ = self.gate_up_proj(x)
+            x, _ = self.down_proj(self._prepare_down_input(gate_up))
+        else:
+            x = super().forward(x)
         if self.use_sequence_parallel:
             x = sp_reduce_scatter(x)
         return x
