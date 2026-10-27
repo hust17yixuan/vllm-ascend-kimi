@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Global Top-K is exact under the native comparator without KV replication."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from vllm_ascend.attention.context_parallel.sharded_indexer import (
+    distributed_topk,
     local_to_global,
     local_visible_lengths,
     merge_topk_candidates,
     query_visible_lengths,
+    use_local_topk_output,
 )
 
 
@@ -68,3 +72,76 @@ def test_varlen_global_causality_and_graph_padding_without_positions():
         torch.tensor([10, 20]), torch.tensor([2, 5]), torch.arange(8), torch.tensor([0, 0, 1, 1, 1, 1, 1, 1])
     )
     assert visible.tolist() == [9, 10, 18, 19, 20, 0, 0, 0]
+
+
+def _reference_local(global_ids, world, rank, interleave):
+    expected = torch.full_like(global_ids, -1)
+    for source, target in zip(global_ids.reshape(-1, global_ids.shape[-1]), expected.reshape(-1, expected.shape[-1])):
+        selected = source[(source >= 0) & ((source // interleave) % world == rank)]
+        target[: selected.numel()] = selected // (world * interleave) * interleave + selected % interleave
+    return expected
+
+
+@pytest.mark.parametrize("interleave", [1, 128, 768])
+@pytest.mark.parametrize("world", [1, 2, 8])
+@pytest.mark.parametrize("equal_scores", [False, True])
+def test_local_merge_matches_global_selection_then_remap(interleave, world, equal_scores):
+    torch.manual_seed(29)
+    topk = 31
+    ids = torch.cat(
+        [
+            local_to_global(torch.randint(0, 4096, (7, 1, topk), dtype=torch.int32), world, r, interleave)
+            for r in range(world)
+        ],
+        dim=-1,
+    )
+    scores = torch.ones_like(ids, dtype=torch.float32) if equal_scores else torch.randn(ids.shape).bfloat16().float()
+    ids[0] = -1
+    scores[1, :, :3] = torch.tensor([torch.nan, torch.inf, -torch.inf])
+    scores[-1] = -torch.inf
+    scores[-1, :, :topk] = 10  # All winners on rank zero; every other owner is empty.
+    global_ids = merge_topk_candidates(ids, scores, topk)
+    for rank in range(world):
+        actual = merge_topk_candidates(ids, scores, topk, local_rank=rank, world_size=world, interleave=interleave)
+        assert actual.dtype == torch.int32
+        assert torch.equal(actual, _reference_local(global_ids, world, rank, interleave))
+
+
+@pytest.mark.parametrize("rows", [0, 1, 65, 129])
+def test_distributed_local_output_preserves_exchange_and_query_tiles(rows):
+    world, topk, interleave = 2, 7, 128
+    indices = torch.arange(topk, dtype=torch.int32).expand(rows, 1, topk).clone()
+    scores = torch.ones_like(indices, dtype=torch.float32)
+    for rank in range(world):
+        calls = []
+
+        def all_gather(tensor, dim, calls=calls):
+            calls.append(tensor.shape[0])
+            assert dim == -1
+            if tensor.dtype == torch.int32:
+                # Local input is the same on both owners in this fixture.
+                return torch.cat(
+                    [local_to_global(indices[: tensor.shape[0]], world, r, interleave) for r in range(world)], -1
+                )
+            return torch.cat([tensor] * world, -1)
+
+        group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=all_gather)
+        actual = distributed_topk(indices, scores, group, topk, interleave, return_local=True)
+        expected = indices if rank == 0 else torch.full_like(indices, -1)
+        assert torch.equal(actual, expected)
+        assert len(calls) == 2 * ((rows + 63) // 64)
+
+
+@pytest.mark.parametrize(
+    "sharded,pcp_size,dsa_cp,turboquant,expected",
+    [
+        (True, 1, False, False, True),
+        (False, 1, False, False, False),
+        (True, 2, False, False, False),
+        (True, 8, False, False, False),
+        (True, 1, True, False, False),
+        (True, 1, False, True, False),
+    ],
+)
+def test_local_output_layout_is_fixed_for_shared_index_layers(sharded, pcp_size, dsa_cp, turboquant, expected):
+    assert use_local_topk_output(sharded, pcp_size, dsa_cp, turboquant=turboquant) == expected
