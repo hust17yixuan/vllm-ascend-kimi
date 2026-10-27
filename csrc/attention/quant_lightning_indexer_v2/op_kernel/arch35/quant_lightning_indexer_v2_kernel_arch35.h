@@ -223,8 +223,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
     }
     constInfo.mBaseSize = constInfo.s1BaseSize * constInfo.gSize;
     constInfo.s2BaseSize = S2_BASE_SIZE;
-    constInfo.returnValue = tilingData->returnValue != 0;
-    constInfo.useLocalVisibleLengths = tilingData->returnValue == 2;
+    constInfo.returnValue = tilingData->returnValue;
 }
 
 template <typename QLIV2T>

@@ -1363,7 +1363,6 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
     }
 
     at::Tensor output = torch::empty({OUTPUT_SIZE}, torch::dtype(torch::kInt32).device(output_device));
-    if (output_device.is_meta()) return output;
     auto cu_seqlens_q_val = get_valid_tensor(cu_seqlens_q, output_device);
     auto cu_seqlens_k_val = get_valid_tensor(cu_seqlens_k, output_device);
     auto seqused_q_val = get_valid_tensor(seqused_q, output_device);
@@ -2976,18 +2975,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_quant_lightning_indexer_v2_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_metadata_npu);
-    ops.impl("npu_quant_lightning_indexer_v2_metadata", torch::kMeta,
-             &vllm_ascend::npu_quant_lightning_indexer_v2_metadata_npu);
-    ops.def(
-        "npu_quant_lightning_indexer_local_candidates(Tensor query, Tensor key, Tensor weights, "
-        "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor cu_seqlens_q, Tensor seqused_k, "
-        "Tensor block_table, Tensor local_visible_lengths, Tensor metadata, int topk=2048) -> (Tensor, Tensor)"
-    );
-    ops.impl("npu_quant_lightning_indexer_local_candidates", torch::kPrivateUse1,
-             &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
-    ops.impl("npu_quant_lightning_indexer_local_candidates", torch::kMeta,
-             &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
-
     ops.def(
         "npu_quant_lightning_indexer_v3(Tensor query, Tensor key, Tensor weights, "
         "Tensor query_dequant_scale, Tensor key_dequant_scale, int topk, int quant_mode, *, "

@@ -9,29 +9,27 @@ from vllm_ascend.worker.v2 import pp_transport
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-@pytest.mark.parametrize("pp_size", [1, 2, 4])
+@pytest.mark.parametrize("pp_size", [1, 2])
 @pytest.mark.parametrize("fail", [True, False])
-@pytest.mark.parametrize("architecture", ["GlmMoeDsaForCausalLM", "KimiK31ForConditionalGeneration"])
-def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail, architecture):
+def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail):
     bypass_pp_guard = legacy and pp_size > 1
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
-        model_config=SimpleNamespace(model="target", architecture=architecture),
+        model_config=SimpleNamespace(model="target", architecture="GlmMoeDsaForCausalLM"),
         speculative_config=SimpleNamespace(method="dspark", draft_model_config=SimpleNamespace(model="draft")),
     )
     monkeypatch.setattr(pp_transport, "use_legacy_spec_pp", lambda: legacy)
     monkeypatch.setattr(patch_dspark, "use_legacy_spec_pp", lambda: legacy)
     get_pp_group = lambda: SimpleNamespace(world_size=pp_size)
     monkeypatch.setattr(patch_dspark.dspark_utils, "get_pp_group", get_pp_group, raising=False)
-    partition = "24,24,24,21" if pp_size == 4 else "42,36"
-    monkeypatch.setattr(pp_transport.vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    monkeypatch.setattr(pp_transport.vllm_envs, "VLLM_PP_LAYER_PARTITION", "42,36")
     should_share = patch_dspark.eagle_utils._should_share
     assert "_should_share" not in vars(patch_dspark.dspark_utils)
 
     def load(target, received_config):
         assert received_config is config
         assert config.parallel_config.pipeline_parallel_size == (1 if bypass_pp_guard else pp_size)
-        expected_partition = None if pp_size > 1 else partition
+        expected_partition = None if pp_size > 1 else "42,36"
         assert expected_partition == pp_transport.vllm_envs.VLLM_PP_LAYER_PARTITION
         assert patch_dspark.dspark_utils.get_pp_group().world_size == (1 if bypass_pp_guard else pp_size)
         # Both upstream loaders resolve this helper inside load_dspark_model.
@@ -55,7 +53,7 @@ def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail, ar
     else:
         assert patch_dspark._load_dspark_model_with_target_quant(target, config) is target
     assert config.parallel_config.pipeline_parallel_size == pp_size
-    assert partition == pp_transport.vllm_envs.VLLM_PP_LAYER_PARTITION
+    assert pp_transport.vllm_envs.VLLM_PP_LAYER_PARTITION == "42,36"
     assert patch_dspark.eagle_utils._should_share is should_share
     assert patch_dspark.dspark_utils.get_pp_group is get_pp_group
     assert "_should_share" not in vars(patch_dspark.dspark_utils)

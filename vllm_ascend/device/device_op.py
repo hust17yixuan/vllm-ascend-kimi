@@ -38,8 +38,6 @@ if TYPE_CHECKING:
 
 ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
-_SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
-_SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
 if HAS_TRITON:
@@ -49,22 +47,6 @@ else:
 
 
 class BaseDeviceAdaptor:
-    @staticmethod
-    def indexer_select_local_candidates(
-        q_li: torch.Tensor,
-        weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        kv_scale_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
-        quant_scale_query: torch.Tensor,
-        local_visible_lengths: torch.Tensor,
-        *,
-        topk: int = 2048,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("Owner-local FP8 QLI candidates require the A5 native QLI kernel")
-
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
@@ -561,20 +543,6 @@ class BaseDeviceAdaptor:
             torch.float8_e5m2,
         )
         if use_kv_quant_sparse_attention:
-            num_kv_heads = kv.shape[2]
-            query_group_size = ql_nope.shape[1] // num_kv_heads
-            padded_group_size = query_group_size
-            if kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                # Ascend950 FP8 SFA supports these groups, whereas Kimi uses
-                # 12 locally and 96 after DCP gathering. Pad each KV group
-                # independently and trim before the existing DCP LSE merge.
-                supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
-                padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
-                if padded_group_size != query_group_size:
-                    padding = (0, 0, 0, padded_group_size - query_group_size)
-                    ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                    if q_pe is not None:
-                        q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -587,35 +555,8 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
             )
-            if padded_group_size != query_group_size:
-                output = result[0] if isinstance(result, tuple) else result
-                output = (
-                    output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
-                    .flatten(1, 2)
-                    .contiguous()
-                )
-                if isinstance(result, tuple):
-                    _, softmax_max, softmax_sum = result
-                    if return_lse:
-                        softmax_max = softmax_max[..., :query_group_size].contiguous()
-                        softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-                    result = (output, softmax_max, softmax_sum)
-                else:
-                    result = output
         else:
             key_rope = kv_cache[1]
-            num_kv_heads = kv.shape[2]
-            query_group_size = ql_nope.shape[1] // num_kv_heads
-            pad_query_groups = _SFA_MAX_GENERIC_QUERY_GROUP_SIZE < query_group_size < _SFA_PADDED_QUERY_GROUP_SIZE
-            if pad_query_groups:
-                # Non-quantized MLA SFA accepts query groups 1..64 or 128.
-                # DCP can gather Kimi's 96 heads into one group. Heads attend
-                # independently, so zero-pad within each KV group and remove
-                # the extra output/LSE heads before the existing DCP merge.
-                padding = (0, 0, 0, _SFA_PADDED_QUERY_GROUP_SIZE - query_group_size)
-                ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                if q_pe is not None:
-                    q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=ql_nope,
                 key=kv,
@@ -634,17 +575,6 @@ class BaseDeviceAdaptor:
                 attention_mode=2,
                 return_softmax_lse=return_lse,
             )
-            if pad_query_groups:
-                output, softmax_max, softmax_sum = result
-                output = (
-                    output.unflatten(1, (num_kv_heads, _SFA_PADDED_QUERY_GROUP_SIZE))[:, :, :query_group_size]
-                    .flatten(1, 2)
-                    .contiguous()
-                )
-                if return_lse:
-                    softmax_max = softmax_max[..., :query_group_size].contiguous()
-                    softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-                result = (output, softmax_max, softmax_sum)
         if not isinstance(result, tuple):
             if return_lse:
                 raise RuntimeError("Sparse flash attention did not return softmax max/sum for DCP LSE merge.")
@@ -1749,60 +1679,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def get_dsa_kernel_block_sizes():
         """A5: return supported kernel block sizes."""
         return [8, 16, 128]
-
-    @staticmethod
-    def indexer_select_local_candidates(
-        q_li: torch.Tensor,
-        weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        kv_scale_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
-        quant_scale_query: torch.Tensor,
-        local_visible_lengths: torch.Tensor,
-        *,
-        topk: int = 2048,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select from the causal local prefix before distributed Top-K.
-
-        ``local_visible_lengths[T,1]`` counts local keys visible to each query,
-        computed from its global position and the DCP interleave mapping. Keys
-        retain the full local resident history; future local rows cannot enter
-        Top-K. Scores are the existing QLI BF16 comparator values transported
-        losslessly as FP32. Empty prefixes return (-1, -inf), fixed shape K.
-        """
-        cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
-        seqused_k = actual_seq_lengths_key.to(torch.int32)
-        metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-            q_li.shape[1],
-            1,
-            q_li.shape[-1],
-            topk,
-            1,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_k=seqused_k,
-            batch_size=seqused_k.shape[0],
-            max_seqlen_q=-1,
-            max_seqlen_k=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=0,
-            cmp_ratio=1,
-        )
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
-            cu_seqlens_q,
-            seqused_k,
-            block_table,
-            local_visible_lengths.to(torch.int32).reshape(-1, 1).contiguous(),
-            metadata,
-            topk,
-        )
 
     @staticmethod
     def indexer_select_post_process(

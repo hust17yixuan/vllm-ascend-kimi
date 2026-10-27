@@ -444,51 +444,6 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
     assert result == [(3, [10], [20])]
 
 
-@pytest.mark.parametrize("rank", range(8))
-@pytest.mark.parametrize("computed", [0, 1536])
-def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, computed):
-    thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank)
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
-    result = thread._compute_group_block_ids(
-        request_id="request",
-        remote_tp_rank_groups=[[0]],
-        remote_dcp_size=1,
-        spec_index=0,
-        local_block_size=1536,
-        remote_block_size=1536,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=list(range(20, 28)),
-        local_num_prompt_tokens=12289,
-        remote_num_prompt_tokens=12288,
-        num_computed_tokens=computed,
-        local_block_size_scale=12,
-        remote_block_size_scale=12,
-        spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
-        selection_index=0,
-        remote_indexer_replication_size=1,
-    )
-    tokens = [t for t in range(computed, 12288, 128) if (t // 768) % 8 == rank]
-    expected_local, expected_remote = [], []
-    for token in tokens:
-        local = (token // 6144) * 768 + token % 768
-        expected_local.append(10 * 12 + local // 128)
-        expected_remote.append((20 + token // 1536) * 12 + (token % 1536) // 128)
-    assert result == ([(0, expected_local, expected_remote)] if tokens else [])
-
-
-def test_explicit_sharded_handshake_does_not_confuse_12_kernel_blocks_with_replicas():
-    thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3)
-    remote = replace(make_pp_metadata(block_size_scales=[[12]]), indexer_replication_sizes=[1])
-    get_groups = MagicMock(return_value=[[0]])
-    thread._get_attention_remote_tp_rank_groups = get_groups
-    thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_sfa_indexer_spec(replication_size=1), remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=1
-    )
-    assert get_groups.call_args.kwargs["local_dcp_size"] == 8
-    assert get_groups.call_args.kwargs["remote_dcp_size"] == 1
-
-
 @pytest.mark.parametrize(
     (
         "local_dcp_size",
@@ -786,71 +741,6 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
     )
 
     assert result == [(5, [10, 11], [40, 42])]
-
-
-@pytest.mark.parametrize("rank", range(8))
-@pytest.mark.parametrize("computed", [0, 6144, 12345])
-def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, computed):
-    thread = make_thread(dcp_size=8, dcp_rank=rank)
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
-    result = thread._compute_group_block_ids(
-        "request",
-        [[3]],
-        1,
-        0,
-        101376,
-        50688,
-        [10],
-        [10],
-        [20, 21],
-        65537,
-        65536,
-        computed,
-        792,
-        396,
-        make_full_spec(),
-        0,
-    )
-    pairs = dict(zip(result[0][1], result[0][2])) if result else {}
-    # Independent per-token owner/address oracle, including the P page boundary.
-    expected = {}
-    for global_token in range((computed // 128) * 128, 65536, 128):
-        stripe, offset = divmod(global_token, 768)
-        if stripe % 8 != rank:
-            continue
-        local_token = (stripe // 8) * 768 + offset
-        source_page = 20 if global_token < 50688 else 21
-        expected[10 * 792 + local_token // 128] = source_page * 396 + (global_token % 50688) // 128
-    assert pairs == expected
-
-
-def test_pp_transfer_uses_producer_layer_group_and_separates_mapping_cache():
-    thread = make_thread(
-        layer_names=["layer.0", "layer.1"],
-        group_indices=[0, 0],
-        spec_indices=[0, 0],
-        layer_block_sizes=[16, 16],
-        block_size_scales=[[1], [1]],
-        block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
-    )
-    thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
-    remote = replace(
-        make_pp_metadata(layer_names=["layer.0", "layer.1"], layer_block_sizes=[16, 16]), group_indices=[1, 2]
-    )
-    request = make_req_meta(remote=([99], [20], [30]))
-    thread._build_transfer_block_buckets(
-        remote,
-        [(0, 0), (1, 1)],
-        {(0, 0): [[0]], (1, 1): [[0]]},
-        1,
-        1,
-        {"request": request},
-        {},
-    )
-    calls = thread._compute_group_block_ids.call_args_list
-    assert len(calls) == 2
-    assert calls[0].args[8] == [20]
-    assert calls[1].args[8] == [30]
 
 
 def test_transfer_bucket_reuses_block_mapping_for_layers_of_same_spec() -> None:

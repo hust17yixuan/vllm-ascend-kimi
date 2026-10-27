@@ -164,12 +164,8 @@ def unwrap_mamba_kv_cache_groups(kv_cache_config: KVCacheConfig) -> KVCacheConfi
     return replace(kv_cache_config, kv_cache_groups=groups)
 
 
-def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
+def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec]) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
-    if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
-        # Paired SFA has two physical page classes. Row byte ratios must never
-        # change the logical token ownership or checkpoint granularity.
-        return
     # MLA and compressed-cache subclasses manage their own storage layouts.
     attention_specs = {
         name: spec for name, spec in kv_cache_specs.items() if type(spec) in (FullAttentionSpec, SlidingWindowSpec)
@@ -211,11 +207,9 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     mamba_specs: dict[str, MambaSpec] = {}
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
-    from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
-
     sfa_dcp_replicated_indexer_size = (
         vllm_config.parallel_config.decode_context_parallel_size
-        if enable_sfa_dcp_replicated_indexer(vllm_config) and not enable_sfa_dcp_sharded_indexer(vllm_config)
+        if enable_sfa_dcp_replicated_indexer(vllm_config)
         else 1
     )
     enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
@@ -345,15 +339,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             continue
 
     if mamba_specs:
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            from vllm_ascend.core.paired_sfa_cache import align_paired_sfa_cache
-
-            kv_cache_spec.update(mamba_specs)
-            align_paired_sfa_cache(kv_cache_spec)
-            return kv_cache_spec
-        _align_hybrid_attention_page_sizes(
-            kv_cache_spec, minimum_page_size=max(spec.page_size_bytes for spec in mamba_specs.values())
-        )
+        _align_hybrid_attention_page_sizes(kv_cache_spec)
         common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
         for layer_name in attention_layer_names:
             spec = kv_cache_spec[layer_name]
@@ -1173,8 +1159,7 @@ def _allocate_kv_cache(
     # once here; allocating tensor.size for every descriptor duplicates the
     # full cache pool and can OOM before the second tensor is initialized.
     hybrid_backing: torch.Tensor | None = None
-    is_paired_sfa = any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in layer_kv_cache_spec.values())
-    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next and not is_paired_sfa:
+    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next:
         tensor_sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
         if len(tensor_sizes) != 1:
             raise ValueError("Hybrid KV cache tensors must share one backing allocation.")
@@ -1648,21 +1633,6 @@ def _reshape_kv_cache_v2(
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
                 assert kv_cache_config is not None
                 raw_cache = kv_cache_raw_tensors[layer_name]
-                combined_indexer_cache = raw_cache if isinstance(raw_cache, torch.Tensor) else None
-                if isinstance(raw_cache, torch.Tensor):
-                    # Hybrid descriptors expose a layer view of the shared
-                    # backing. Preserve that allocation while exposing the
-                    # same component-major K/scale protocol as standalone SFA.
-                    raw_blocks = raw_cache.numel() // group_spec.page_size_bytes
-                    k_bytes = (
-                        raw_blocks
-                        * group_spec.sfa_dcp_replicated_indexer_size
-                        * group_spec.block_size
-                        * group_spec.num_kv_heads
-                        * group_spec.head_size
-                        * get_dtype_size(group_spec.dtype)
-                    )
-                    raw_cache = (raw_cache[:k_bytes], raw_cache[k_bytes:]) if group_spec.scale_dim else (raw_cache,)
                 assert isinstance(raw_cache, tuple)
 
                 if group_spec.scale_dim:
@@ -1677,61 +1647,26 @@ def _reshape_kv_cache_v2(
                 num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
                 assert num_blocks >= kv_cache_config.num_blocks
 
-                assert group_spec.block_size % kernel_block_size == 0
-                kernel_blocks = (
-                    num_blocks
-                    * group_spec.sfa_dcp_replicated_indexer_size
-                    * (group_spec.block_size // kernel_block_size)
-                )
-
                 kv_cache_shape = group.backend.get_kv_cache_shape(
-                    kernel_blocks,
-                    kernel_block_size,
+                    num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
+                    group_spec.block_size,
                     group_spec.num_kv_heads,
                     group_spec.head_size,
                 )
 
-                kernel_page_bytes = group_spec.page_size_bytes // (
-                    group_spec.sfa_dcp_replicated_indexer_size * (group_spec.block_size // kernel_block_size)
-                )
-                if combined_indexer_cache is not None and group_spec.scale_dim:
-                    # Keep each kernel block's K and scales in the same page.
-                    # Global K/scale planes disagree with overlaying attention
-                    # groups about where a scheduler block begins and ends.
-                    indexer_k_cache = make_page_strided_cache_view(
-                        combined_indexer_cache, kv_cache_shape, group_spec.dtype, kernel_page_bytes
-                    )
-                else:
-                    indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
+                indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
                 if raw_scale_tensor is None:
                     kv_caches[layer_name] = (indexer_k_cache,)
                 else:
                     indexer_scale_cache_shape = group.backend.get_kv_cache_shape(
-                        kernel_blocks,
-                        kernel_block_size,
+                        num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
+                        group_spec.block_size,
                         group_spec.num_kv_heads,
                         group_spec.scale_dim,
                     )
                     if group_spec.cache_sparse_li_c4:
                         indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], group_spec.scale_dim // 2, 2)
-                    if combined_indexer_cache is not None:
-                        key_bytes = (
-                            kernel_block_size
-                            * group_spec.num_kv_heads
-                            * group_spec.head_size
-                            * get_dtype_size(group_spec.dtype)
-                        )
-                        indexer_scale_cache = make_page_strided_cache_view(
-                            combined_indexer_cache,
-                            indexer_scale_cache_shape,
-                            group_spec.scale_dtype,
-                            kernel_page_bytes,
-                            offset_bytes=key_bytes,
-                        )
-                    else:
-                        indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(
-                            indexer_scale_cache_shape
-                        )
+                    indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(indexer_scale_cache_shape)
                     kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
 
                 continue

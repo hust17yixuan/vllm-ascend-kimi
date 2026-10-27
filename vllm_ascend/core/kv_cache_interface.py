@@ -239,22 +239,17 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     sfa_dcp_replicated_indexer_size: int = 1
 
     @property
-    def state_content_size_bytes(self) -> int:
-        # The V2 layout planner derives strides from stored row bytes. Include
-        # replicated K/scale regions so its descriptors cover the full page;
-        # the indexer reshape still exposes component-major K/scale views.
-        return self.sfa_dcp_replicated_indexer_size * (
-            self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
-        )
-
-    @property
     def page_size_bytes(self) -> int:
         return self.real_page_size_bytes
 
     @property
     def real_page_size_bytes(self) -> int:
         num_heads_per_page = self.block_size * self.num_kv_heads
-        return num_heads_per_page * self.state_content_size_bytes
+        return (
+            self.sfa_dcp_replicated_indexer_size
+            * num_heads_per_page
+            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
+        )
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:

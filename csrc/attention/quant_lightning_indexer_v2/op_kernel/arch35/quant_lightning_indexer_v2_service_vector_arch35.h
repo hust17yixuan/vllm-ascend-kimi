@@ -677,7 +677,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
         uint32_t rowIdx = blockId_ % 2 * CeilDiv(curS1ProcNum, 2) + i;
         uint32_t vecOffset = blockId_ % 2 * CeilDiv(s1BaseSize_, 2) + i;
         int64_t outputIdxOffset = 0;
-        if (info.isOutputIdxOffsetValid && !constInfo_.useLocalVisibleLengths) {
+        if (info.isOutputIdxOffsetValid) {
             outputIdxOffset = outputIdxOffsetGm.GetValue(info.outputIdxCoreOffset + rowIdx * kHeadNum_);
         }
 
@@ -686,14 +686,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
         uint32_t scoreAlign = sizeof(SCORE_T) == 4 ? 8 : 16; // int32对应UB对齐数为8，int16需要16
         if (constInfo_.attenMaskFlag) {
             validAllS2Len = ((int32_t)i + cuRealAcSeq) / static_cast<int32_t>(constInfo_.cmpRatio);
-        }
-        if (constInfo_.useLocalVisibleLengths) {
-            // A DCP shard is ordered by local token ID. Causality therefore
-            // selects a local PREFIX even when global IDs are interleaved.
-            // Apply this before loading scores into TopK; filtering selected
-            // future indices afterwards would lose valid candidates.
-            int32_t visible = outputIdxOffsetGm.GetValue(info.outputIdxCoreOffset + rowIdx * kHeadNum_);
-            validAllS2Len = Max(0, Min(visible, static_cast<int32_t>(info.actS2Size)));
         }
         int32_t validS2Len = validAllS2Len;
         if (info.isNeedLD) {
