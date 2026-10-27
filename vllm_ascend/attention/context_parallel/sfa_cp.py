@@ -258,6 +258,9 @@ class AscendSFAPCPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
     def _use_parallel_prolog_v3(self) -> bool:
         return self._supports_parallel_prolog_v3()
 
+    def _needs_prolog_v3_current_kv(self, attn_metadata: M | None = None) -> bool:
+        return attn_metadata is None or needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+
     def _store_prolog_v3_kv(self, current_kv, kv_cache, slots, attn_metadata) -> None:
         if needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             num_replicated_tokens = get_pcp_num_replicated_tokens(
@@ -683,6 +686,9 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
             and attn_metadata.attn_state not in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}
         ):
             self._all_gather_o_proj_full_weight()
+
+    def _needs_prolog_v3_current_kv(self, attn_metadata: M | None = None) -> bool:
+        return True
 
     def _parallel_query_gather_dim(self) -> int:
         return 0
@@ -1812,9 +1818,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
     def _use_parallel_prolog_v3(self) -> bool:
         return self._supports_parallel_prolog_v3()
 
-    def _store_prolog_v3_kv(self, current_kv, kv_cache, slots, attn_metadata) -> None:
-        # Cooperative dispatch retains PCP / DSA-CP current-token gathering.
-        super()._store_prolog_v3_kv(current_kv, kv_cache, slots, attn_metadata)
+    def _prolog_v3_cache_written(self, kv_cache, attn_metadata) -> None:
+        super()._prolog_v3_cache_written(kv_cache, attn_metadata)
         if not self._sharded_indexer:
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 

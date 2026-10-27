@@ -10,6 +10,7 @@ ordering are exercised; this does not validate PROLOG's numerical kernel.
 import ast
 import contextlib
 import enum
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -81,7 +82,11 @@ def runtime():
             "_fused_preprocess_type",
             "_supports_parallel_prolog_v3",
             "_use_parallel_prolog_v3",
+            "_needs_prolog_v3_current_kv",
+            "_prolog_v3_cache_written",
+            "rope_single",
             "_get_fused_type_unsupported_reasons",
+            "_process_weights_for_fused_prolog_v3",
             "_store_prolog_v3_kv",
             "_sfa_preprocess_prolog_v3",
             "_prepare_native_hidden_states",
@@ -95,15 +100,21 @@ def runtime():
     )
     compile_nodes(CP, ["as_byte_view"], scope)
     for cls, methods in {
-        "AscendSFAPCPImpl": ["_use_parallel_prolog_v3", "_store_prolog_v3_kv", "_sfa_preprocess_prolog_v3"],
+        "AscendSFAPCPImpl": [
+            "_use_parallel_prolog_v3",
+            "_needs_prolog_v3_current_kv",
+            "_store_prolog_v3_kv",
+            "_sfa_preprocess_prolog_v3",
+        ],
         "AscendSFADSACPImpl": [
             "_use_parallel_prolog_v3",
+            "_needs_prolog_v3_current_kv",
             "_store_prolog_v3_kv",
             "_get_fused_type_unsupported_reasons",
             "_prepare_native_hidden_states",
             "_prepare_sequence_parallel_hidden_states",
         ],
-        "AscendSFADCPImpl": ["_use_parallel_prolog_v3", "_store_prolog_v3_kv", "_get_sfa_kv_slot_mapping"],
+        "AscendSFADCPImpl": ["_use_parallel_prolog_v3", "_prolog_v3_cache_written", "_get_sfa_kv_slot_mapping"],
         "AscendSFAPCPDCPImpl": [],
         "AscendSFADSADCPImpl": [],
     }.items():
@@ -124,10 +135,16 @@ def runtime():
         hidden = kwargs["token_x"]
         n = hidden.shape[0]
         indices = kwargs["cache_index"]
-        assert indices.dtype == torch.int64
-        torch.testing.assert_close(indices, torch.arange(n))
         cache = kwargs["kv_cache"].view(torch.uint8).view(-1, WIDTH)
-        cache[:n].copy_(payload(hidden))
+        if kwargs["cache_mode"] == "TND":
+            assert indices is None
+            assert kwargs["kv_cache"].shape == (n, 1, WIDTH)
+            cache[:n].copy_(payload(hidden))
+        else:
+            assert indices.dtype == torch.int64
+            for row, slot in enumerate(indices.tolist()):
+                if slot >= 0:
+                    cache[slot].copy_(payload(hidden)[row])
         heads = kwargs["weight_uk"].shape[0]
         q_nope = hidden[:, :1, None].expand(n, heads, 512).clone()
         q_rope = hidden[:, :1, None].expand(n, heads, 64).clone()
@@ -147,6 +164,8 @@ def runtime():
 
 def make_impl(rt, cls="AscendSFADCPImpl"):
     impl = rt[cls]()
+    impl.use_rope = False
+    impl._prolog_v3_op = rt["torch_npu"].npu_mla_prolog_v3
     impl.fused_qkv_a_proj = SimpleNamespace(
         quant_method=SimpleNamespace(quant_method=rt["AscendW8A8MXFP8DynamicLinearMethod"]())
     )
@@ -188,10 +207,7 @@ def metadata(slots, capacity=256, **kwargs):
         num_prefills=0,
         pcp_has_global_prefill=False,
         attn_state="decode",
-        prolog_v3_workspace=(
-            torch.empty((capacity + BLOCK - 1) // BLOCK, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn),
-            torch.arange(capacity, dtype=torch.int64),
-        ),
+        prolog_v3_workspace=torch.empty(capacity, 1, WIDTH, dtype=torch.float8_e4m3fn),
     )
     values.update(kwargs)
     return SimpleNamespace(**values)
@@ -203,7 +219,7 @@ def run_prolog(impl, hidden, cache, slots, meta):
     return impl._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots, attn_metadata=meta)
 
 
-def test_kimi_nope_preserves_tail_and_identity_rope_inputs(runtime):
+def test_kimi_nope_preserves_tail_without_rope_inputs(runtime):
     # NoPE disables position rotation; it does not remove the learned 64-D tail.
     rope_scope = {
         "torch": torch,
@@ -221,12 +237,116 @@ def test_kimi_nope_preserves_tail_and_identity_rope_inputs(runtime):
         cos, sin = rope_scope["get_cos_and_sin_mla"](positions, use_cache=True, use_rope=False)
         outputs = impl._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots, attn_metadata=meta)
         args = runtime["torch_npu"].npu_mla_prolog_v3.call_args.kwargs
-        assert args["rope_cos"].data_ptr() == rope_scope["_cos_mla"].data_ptr()
-        assert args["rope_sin"].data_ptr() == rope_scope["_sin_mla"].data_ptr()
-        torch.testing.assert_close(args["rope_cos"], torch.ones(8, 64, dtype=torch.bfloat16))
-        torch.testing.assert_close(args["rope_sin"], torch.zeros(8, 64, dtype=torch.bfloat16))
+        assert args["rope_cos"] is None and args["rope_sin"] is None
         assert outputs[2].shape == (8, 12, 64)
         assert args["kv_cache"].shape[-1] == WIDTH
+
+
+def test_rope_model_still_receives_position_inputs(runtime):
+    impl = make_impl(runtime)
+    impl.use_rope = True
+    hidden = torch.ones(2, 7168, dtype=torch.bfloat16)
+    slots = torch.tensor([-1, 1], dtype=torch.int32)
+    cos, sin = torch.randn(2, 1, 1, 64), torch.randn(2, 1, 1, 64)
+    cache = torch.empty(1, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn)
+    impl._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots, attn_metadata=metadata(slots))
+    args = impl._prolog_v3_op.call_args.kwargs
+    torch.testing.assert_close(args["rope_cos"], cos.view(2, 64))
+    torch.testing.assert_close(args["rope_sin"], sin.view(2, 64))
+
+
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_native_q_and_k_tail_rotation_follows_model_flag(runtime, use_rope):
+    impl = make_impl(runtime)
+    impl.use_rope = use_rope
+    rotate = Mock(side_effect=lambda x, *_: x + 7)
+    runtime["torch_npu"].npu_interleave_rope = rotate
+    q = torch.randn(32, 12, 192, dtype=torch.bfloat16)[..., 128:]
+    q_out = impl.rope_single(q, None, None)
+    torch.testing.assert_close(q_out, q + 7 if use_rope else q)
+    if not use_rope:
+        assert q_out is q  # Preserve the view, without a copy or rotation.
+
+    runtime["SFA_QSFA_TILE_SIZE"] = 128
+    compile_nodes(SFA, ["custom_kv_rmsnorm_rope"], runtime)
+    runtime["torch_npu"].npu_rms_norm = Mock(side_effect=lambda x, *a, **kw: (x.contiguous(), None))
+    runtime["torch_npu"].npu_dynamic_block_quant = Mock(
+        side_effect=lambda x, **kw: (x.to(torch.float8_e4m3fn), torch.ones(x.shape[0], 1, 4, dtype=torch.float32))
+    )
+    kv = torch.randn(32, 1, 1, 576, dtype=torch.bfloat16)
+    tail, _, _ = runtime["custom_kv_rmsnorm_rope"](kv, torch.ones(512), None, None, 512, 64, use_rope=use_rope)
+    expected = kv[..., 512:] + 7 if use_rope else kv[..., 512:]
+    torch.testing.assert_close(tail.view(torch.bfloat16), expected)
+    assert rotate.call_count == (2 if use_rope else 0)
+
+
+def test_nope_q_tail_view_qualifies_for_one_kernel_gather_packing(runtime):
+    compile_nodes("vllm_ascend/ops/triton/query_gather_prep.py", ["_qualifies_fast_path"], runtime)
+    qualifies = runtime["_qualifies_fast_path"]
+    q = torch.empty(32, 12, 192, dtype=torch.bfloat16)
+    q_tail = q[..., 128:]
+    q_nope = torch.empty(32, 12, 512, dtype=torch.bfloat16)
+    assert qualifies(q_nope, q_tail, 512, 64, 64, 576)
+    # A lane beyond the backing storage and a non-unit inner stride are rejected.
+    assert not qualifies(q_nope, q_tail, 512, 128, 64, 640)
+    assert not qualifies(q_nope, q[..., ::2], 512, 128, 96, 640)
+
+
+def test_slot_cast_shared_by_views_within_step_and_refreshed_next_step(runtime):
+    slots = torch.tensor([-1, 127, 128, -1, 256], dtype=torch.int32)
+    meta = metadata(slots)
+    convert = runtime["_int64_kv_slots"]
+    first = convert(slots[:4], meta)
+    assert convert(slots[:4], meta) is first
+    shifted = convert(slots[1:], meta)
+    torch.testing.assert_close(shifted, slots[1:].to(torch.int64))
+    assert shifted is not first
+    slots[1] = 300
+    next_step = convert(slots[:4], metadata(slots))
+    torch.testing.assert_close(next_step, slots[:4].to(torch.int64))
+    assert next_step is not first
+
+
+def test_plain_dcp_does_not_allocate_current_kv(runtime):
+    layer = torch.nn.Module()
+    layer.impl = make_impl(runtime)
+    builder = runtime["AscendSFAMetadataBuilder"]()
+    builder.kv_cache_spec = SimpleNamespace(dtype=torch.float8_e4m3fn)
+    builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer": layer}))
+    assert builder._prepare_prolog_v3_workspace(["layer"]) is None
+    assert not list(layer.buffers())
+
+
+@pytest.mark.parametrize("use_rope", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_operator_binding_resolved_during_weight_preparation(runtime, monkeypatch, use_rope, parallel):
+    impl = make_impl(runtime)
+    impl.use_rope = use_rope
+    impl._use_parallel_prolog_v3 = lambda: parallel
+    impl._quant_type = None
+    impl.q_lora_rank = 2
+    impl.fused_qkv_a_proj = SimpleNamespace(weight=torch.ones(6, 8))
+    impl.q_proj = SimpleNamespace(weight=torch.ones(8, 2))
+    impl.is_kv_consumer = False
+    runtime["ACL_FORMAT_FRACTAL_NZ"] = 29
+    runtime["torch_npu"].npu_format_cast = Mock(side_effect=lambda tensor, *_: tensor)
+    cann_op = Mock()
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(mla_prolog=cann_op))
+    impl._process_weights_for_fused_prolog_v3()
+    expected = cann_op if parallel or not use_rope else runtime["torch_npu"].npu_mla_prolog_v3
+    assert impl._prolog_v3_op is expected
+    cann_op.assert_not_called()
+
+
+def test_direct_dcp_history_gather_starts_after_prolog(runtime):
+    impl = make_impl(runtime)
+    impl._sharded_indexer = False
+    slots = torch.tensor([-1, 127, 128, -1], dtype=torch.int32)
+    hidden = torch.ones(4, 7168, dtype=torch.bfloat16)
+    cache = torch.empty(2, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn)
+    run_prolog(impl, hidden, cache, slots, metadata(slots, prolog_v3_workspace=None))
+    assert runtime["events"] == ["prolog", "history_gather"]
+    runtime["DeviceOperator"].scatter_cache.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -266,7 +386,7 @@ def test_workspace_shared_owned_and_stable_across_builders(runtime):
     names = ["layer0", "layer1"]
     layers = {name: torch.nn.Module() for name in names}
     for layer in layers.values():
-        layer.impl = make_impl(runtime)
+        layer.impl = make_impl(runtime, "AscendSFAPCPDCPImpl")
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context=layers, cudagraph_capture_sizes=[512]),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=257),
@@ -274,15 +394,14 @@ def test_workspace_shared_owned_and_stable_across_builders(runtime):
     builder = runtime["AscendSFAMetadataBuilder"]()
     builder.vllm_config, builder.device, builder.kernel_block_size = config, "cpu", BLOCK
     builder.kv_cache_spec = SimpleNamespace(num_kv_heads=1, head_size=WIDTH, dtype=torch.float8_e4m3fn)
-    cache, slots = builder._prepare_prolog_v3_workspace(names)
-    assert cache.shape == (4, BLOCK, 1, WIDTH)
-    assert slots.shape == (512,)
+    cache = builder._prepare_prolog_v3_workspace(names)
+    assert cache.shape == (512, 1, WIDTH)
     again = builder._prepare_prolog_v3_workspace(names)
-    assert again[0] is cache and again[1] is slots
+    assert again is cache
     for layer in layers.values():
         assert layer._sfa_prolog_v3_current_kv is cache
-        assert layer._sfa_prolog_v3_current_slots is slots
-        assert "_sfa_prolog_v3_current_slots" in dict(layer.named_buffers())
+        assert "_sfa_prolog_v3_current_kv" in dict(layer.named_buffers())
+        assert not hasattr(layer, "_sfa_prolog_v3_current_slots")
         assert not layer.state_dict()  # Sleep backup sees buffers; checkpoints do not.
 
 
@@ -299,7 +418,7 @@ def test_empty_input_keeps_valid_cache_shape_without_history_writes(runtime):
     cache = torch.empty(3, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn)
     result = run_prolog(impl, torch.empty(0, 7168, dtype=torch.bfloat16), cache, slots, meta)
     assert result[1].shape == (0, 12, 512)
-    assert runtime["torch_npu"].npu_mla_prolog_v3.call_args.kwargs["kv_cache"].shape[0] == 1
+    runtime["torch_npu"].npu_mla_prolog_v3.assert_not_called()
     runtime["DeviceOperator"].scatter_cache.assert_not_called()
 
 
@@ -312,7 +431,7 @@ def test_masked_history_writes_keep_all_queries_and_replay_addresses(runtime, ra
     meta = metadata(slots)
     cache = torch.empty(3, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn)
     raw = cache.view(torch.uint8).view(-1, WIDTH)
-    pointers = tuple(t.data_ptr() for t in meta.prolog_v3_workspace)
+    meta.prolog_v3_workspace = None  # Direct DCP must not need a temporary KV buffer.
     for iteration in range(3):
         raw.fill_(253)
         if iteration == 1:
@@ -320,6 +439,8 @@ def test_masked_history_writes_keep_all_queries_and_replay_addresses(runtime, ra
         elif iteration == 2:
             slots[(rank + 1) % 8] = 256
         original_slots = slots.clone()
+        # Each scheduling step creates metadata; graph replay updates its input buffers.
+        meta = metadata(slots, prolog_v3_workspace=None)
         result = run_prolog(impl, hidden, cache, slots, meta)
         expected = torch.full_like(raw, 253)
         for row, slot in enumerate(slots.tolist()):
@@ -333,21 +454,22 @@ def test_masked_history_writes_keep_all_queries_and_replay_addresses(runtime, ra
         assert result[0] is hidden
         assert isinstance(result[3], tuple) and result[3][0].shape == (8, 1536)
         assert result[3][1].shape == (8, 48)
-        assert tuple(t.data_ptr() for t in meta.prolog_v3_workspace) == pointers
-        assert runtime["torch_npu"].npu_mla_prolog_v3.call_args.kwargs["kv_cache"].data_ptr() == pointers[0]
-        assert runtime["DeviceOperator"].scatter_cache.call_args.args[1].data_ptr() == slots.data_ptr()
+        args = runtime["torch_npu"].npu_mla_prolog_v3.call_args.kwargs
+        assert args["kv_cache"] is cache and args["cache_mode"] == "PA_BSND"
+        torch.testing.assert_close(args["cache_index"], slots.to(torch.int64))
+        runtime["DeviceOperator"].scatter_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("error", ["missing", "capacity", "layout"])
 def test_workspace_contract_errors_are_actionable(runtime, error):
-    impl = make_impl(runtime)
+    impl = make_impl(runtime, "AscendSFADSACPImpl")
     hidden = torch.zeros(4, 7168, dtype=torch.bfloat16)
     slots = torch.arange(4, dtype=torch.int32)
     meta = metadata(slots, capacity=2 if error == "capacity" else 256)
     if error == "missing":
         meta.prolog_v3_workspace = None
     elif error == "layout":
-        meta.prolog_v3_workspace = (meta.prolog_v3_workspace[0].to(torch.bfloat16), meta.prolog_v3_workspace[1])
+        meta.prolog_v3_workspace = meta.prolog_v3_workspace.to(torch.bfloat16)
     with pytest.raises((RuntimeError, ValueError), match="workspace"):
         run_prolog(impl, hidden, torch.empty(3, BLOCK, 1, WIDTH, dtype=torch.float8_e4m3fn), slots, meta)
     runtime["torch_npu"].npu_mla_prolog_v3.assert_not_called()
@@ -505,5 +627,5 @@ def test_fused_forward_prepares_tokens_and_starts_query_gather_before_indexer(ru
     )
     output = torch.empty_like(hidden)
     impl.forward("layer0", hidden, (cache,), meta, output=output, input_is_sequence_parallel=sp)
-    assert events == ["prepare", "wait", "prolog", "scatter", "query_gather", "indexer", "notify"]
+    assert events == ["prepare", "wait", "prolog", "query_gather", "indexer", "notify"]
     torch.testing.assert_close(output, prepared)
