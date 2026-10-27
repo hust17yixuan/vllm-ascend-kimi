@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Global Top-K is exact under the native comparator without KV replication."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -82,10 +84,23 @@ def _reference_local(global_ids, world, rank, interleave):
     return expected
 
 
+@pytest.fixture
+def local_selector(monkeypatch):
+    # Keep CPU reference execution in tests; production always calls Triton.
+    def reference(indices, scores, world, rank, interleave):
+        return _reference_local(torch.where(torch.isfinite(scores), indices, -1), world, rank, interleave)
+
+    selector = Mock(side_effect=reference)
+    module = ModuleType("vllm_ascend.ops.triton.sharded_indexer")
+    module.select_local_candidates = selector
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return selector
+
+
 @pytest.mark.parametrize("interleave", [1, 128, 768])
 @pytest.mark.parametrize("world", [1, 2, 8])
 @pytest.mark.parametrize("equal_scores", [False, True])
-def test_local_merge_matches_global_selection_then_remap(interleave, world, equal_scores):
+def test_local_merge_matches_global_selection_then_remap(interleave, world, equal_scores, local_selector):
     torch.manual_seed(29)
     topk = 31
     ids = torch.cat(
@@ -105,10 +120,18 @@ def test_local_merge_matches_global_selection_then_remap(interleave, world, equa
         actual = merge_topk_candidates(ids, scores, topk, local_rank=rank, world_size=world, interleave=interleave)
         assert actual.dtype == torch.int32
         assert torch.equal(actual, _reference_local(global_ids, world, rank, interleave))
+    assert local_selector.call_count == world
+
+
+def test_local_merge_propagates_triton_failure(local_selector):
+    local_selector.side_effect = RuntimeError("Triton finalizer failed")
+    ids = torch.tensor([[[0, 1]]], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="Triton finalizer failed"):
+        merge_topk_candidates(ids, torch.ones_like(ids, dtype=torch.float32), 2, local_rank=0, world_size=2)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 65, 129])
-def test_distributed_local_output_preserves_exchange_and_query_tiles(rows):
+def test_distributed_local_output_preserves_exchange_and_query_tiles(rows, local_selector):
     world, topk, interleave = 2, 7, 128
     indices = torch.arange(topk, dtype=torch.int32).expand(rows, 1, topk).clone()
     scores = torch.ones_like(indices, dtype=torch.float32)
@@ -130,6 +153,7 @@ def test_distributed_local_output_preserves_exchange_and_query_tiles(rows):
         expected = indices if rank == 0 else torch.full_like(indices, -1)
         assert torch.equal(actual, expected)
         assert len(calls) == 2 * ((rows + 63) // 64)
+    assert local_selector.call_count == world * ((rows + 63) // 64)
 
 
 @pytest.mark.parametrize(

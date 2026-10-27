@@ -20,8 +20,9 @@ its existing native gathers. Compaction sorts unique FP32 position keys,
 reusing the A5 remap algorithm; index values are gathered as INT32 payload
 bits. Neither scores nor the global selection comparator are approximated.
 
-CPU tests compare local output with global merge followed by an independent
-owner remap, including ties, nonfinite scores, empty owners and query tiles.
+CPU tests exercise merge selection and routing with a test-only reference
+finalizer, including ties, nonfinite scores, empty owners and query tiles.
+Production local finalization always calls Triton and propagates failures.
 NPU tests additionally compare the fused packed path with the existing remap
 and cover changed graph inputs. To compare the packed merge plus remap with
 the fused local merge on an allocated A5 device:

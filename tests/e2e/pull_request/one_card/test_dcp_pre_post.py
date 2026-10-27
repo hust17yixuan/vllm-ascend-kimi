@@ -79,6 +79,7 @@ def test_local_candidate_selection_graph_replay():
         graph.replay()
         expected = remap_sparse_indices_triton(ids, 8, 7, 128)
         assert torch.equal(actual.cpu(), expected.cpu())
+    ids.fill_(7 * 128)
     scores.fill_(torch.nan)
     graph.replay()
     assert (actual.cpu() == -1).all()

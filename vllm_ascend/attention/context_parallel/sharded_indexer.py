@@ -30,19 +30,6 @@ def local_to_global(indices, world_size: int, rank: int, interleave: int):
     return torch.where(indices >= 0, mapped, -1).to(torch.int32)
 
 
-def local_topk_indices(indices, scores, world_size: int, rank: int, interleave: int):
-    """Finalize globally selected candidates in owner-local, compacted order."""
-    if getattr(indices, "is_npu", False):
-        from vllm_ascend.ops.triton.sharded_indexer import select_local_candidates
-
-        return select_local_candidates(indices, scores, world_size, rank, interleave)
-    valid = (indices >= 0) & torch.isfinite(scores) & ((indices // interleave) % world_size == rank)
-    local = indices // (world_size * interleave) * interleave + indices % interleave
-    positions = torch.arange(indices.shape[-1], device=indices.device).expand_as(indices)
-    order = torch.argsort(torch.where(valid, positions, indices.shape[-1]), dim=-1, stable=True)
-    return torch.gather(torch.where(valid, local, -1), -1, order).to(torch.int32)
-
-
 def merge_topk_candidates(
     indices, scores, topk: int, *, local_rank: int | None = None, world_size: int = 1, interleave: int = 1
 ):
@@ -65,7 +52,9 @@ def merge_topk_candidates(
     selected_ids = torch.gather(ids, -1, score_order)
     selected_scores = torch.gather(values, -1, score_order)
     if local_rank is not None:
-        return local_topk_indices(selected_ids, selected_scores, world_size, local_rank, interleave)
+        from vllm_ascend.ops.triton.sharded_indexer import select_local_candidates
+
+        return select_local_candidates(selected_ids, selected_scores, world_size, local_rank, interleave)
     return torch.where(torch.isfinite(selected_scores), selected_ids, -1).to(torch.int32)
 
 
