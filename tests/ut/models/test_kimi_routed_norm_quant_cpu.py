@@ -54,7 +54,9 @@ def runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_rms_norm=norm_kernel))
     fused_kernel = Mock()
     monkeypatch.setattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant", fused_kernel, raising=False)
-    config = SimpleNamespace(quant_config=SimpleNamespace(quant_description={}))
+    int8_kernel = Mock()
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_rms_norm_dynamic_quant", int8_kernel, raising=False)
+    config = SimpleNamespace(quant_config=SimpleNamespace(quant_description={}), lora_config=None)
     profile = SimpleNamespace(supports=Mock(return_value=True))
     scheme_cls = type("MXFP8Linear", (), {})
     scope = dict(
@@ -66,8 +68,14 @@ def runtime(monkeypatch):
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
         get_current_vllm_config=lambda: config,
         get_current_hardware_profile=lambda: profile,
-        HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object()),
+        HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object(), RMS_NORM_DYNAMIC_QUANT=object()),
+        AscendLinearScheme=object,
+        WeightSwitchGatherSpec=lambda *a, **kw: None,
+        register_scheme=lambda *a: lambda cls: cls,
+        __name__=__name__,
     )
+    exec((ROOT / "vllm_ascend/quantization/prepared_linear_input.py").read_text(), scope)
+    load_nodes("vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py", ["AscendW8A8DynamicLinearMethod"], scope)
     load_nodes("vllm_ascend/ops/layernorm.py", ["_quant_description_has_norm_bias", "AscendRMSNorm"], scope)
     load_nodes("vllm_ascend/models/kimi_k3.py", ["AscendKimiRoutedOutputTransform"], scope)
     return SimpleNamespace(
@@ -77,6 +85,7 @@ def runtime(monkeypatch):
         norm_kernel=norm_kernel,
         fused_kernel=fused_kernel,
         scheme_cls=scheme_cls,
+        int8_kernel=int8_kernel,
     )
 
 
@@ -145,5 +154,84 @@ def test_existing_fusion_constraints_remain_native(runtime, unsupported):
     dtype = torch.float16 if unsupported == "dtype" else torch.bfloat16
     x = torch.randn(4, width, dtype=dtype)
     transform(x)
+    runtime.fused_kernel.assert_not_called()
+    assert isinstance(up_proj.call_args.args[0], torch.Tensor)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("indexer_bias", [False, True])
+def test_int8_norm_reaches_actual_projection_without_requantizing(runtime, dtype, indexer_bias):
+    transform, norm, up_proj = make_transform(runtime, indexer_bias=indexer_bias)
+    norm.weight.data = norm.weight.data.to(dtype)
+    scheme = runtime.scope["AscendW8A8DynamicLinearMethod"]()
+    up_proj.quant_method.quant_method = scheme
+    x = torch.randn(4, 3584, dtype=dtype)
+    q, scale = torch.ones_like(x, dtype=torch.int8), torch.ones(4)
+    runtime.int8_kernel.return_value = q, scale
+    matmul = Mock(return_value=torch.zeros(4, 7168, dtype=dtype))
+    quantize = Mock(side_effect=AssertionError("prepared norm output must not be quantized again"))
+    runtime.scope["torch_npu"] = SimpleNamespace(npu_dynamic_quant=quantize, npu_quant_matmul=matmul)
+    layer = SimpleNamespace(weight=object(), weight_scale=object())
+    up_proj.side_effect = lambda value: (scheme.apply(layer, value), None)
+
+    result = transform(x)
+
+    runtime.int8_kernel.assert_called_once_with(x, norm.weight, epsilon=norm.variance_epsilon)
+    runtime.norm_kernel.assert_not_called()
+    runtime.fused_kernel.assert_not_called()
+    quantize.assert_not_called()
+    matmul.assert_called_once_with(
+        q, layer.weight, layer.weight_scale, pertoken_scale=scale, bias=None, output_dtype=dtype
+    )
+    assert result is matmul.return_value
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "hardware",
+        "lora",
+        "fp8",
+        "subclass",
+        "dtype",
+        "gamma_dtype",
+        "rank",
+        "empty",
+        "loaded_bias",
+        "unknown_bias",
+        "no_norm",
+    ],
+)
+def test_int8_ineligible_cases_keep_split_path(runtime, unsupported):
+    if unsupported == "hardware":
+        runtime.profile.supports.return_value = False
+    if unsupported == "lora":
+        runtime.config.lora_config = object()
+    transform, norm, up_proj = make_transform(runtime)
+    cls = runtime.scope["AscendW8A8DynamicLinearMethod"]
+    scheme = cls()
+    up_proj.quant_method.quant_method = scheme
+    x = torch.randn(4, 3584, dtype=torch.bfloat16)
+    if unsupported == "fp8":
+        scheme.act_quant_type = torch.float8_e4m3fn
+    elif unsupported == "subclass":
+        up_proj.quant_method.quant_method = type("FP8Subclass", (cls,), {})()
+    elif unsupported == "dtype":
+        x = x.float()
+    elif unsupported == "gamma_dtype":
+        norm.weight.data = norm.weight.data.float()
+    elif unsupported == "rank":
+        x = x.unsqueeze(0)
+    elif unsupported == "empty":
+        x = x[:0]
+    elif unsupported == "loaded_bias":
+        norm._bias_weight_loader(norm.bias, torch.ones_like(norm.bias))
+    elif unsupported == "unknown_bias":
+        del norm.bias_loaded
+        norm.forward = Mock(side_effect=lambda value: value)
+    elif unsupported == "no_norm":
+        transform.norm = None
+    transform(x)
+    runtime.int8_kernel.assert_not_called()
     runtime.fused_kernel.assert_not_called()
     assert isinstance(up_proj.call_args.args[0], torch.Tensor)
