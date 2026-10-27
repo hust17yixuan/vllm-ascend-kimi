@@ -10,7 +10,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
-    _encode_dcp_lse_kernel,
     _fused_dcp_lse_combine_batched_kernel,
     _pack_dcp_output_lse_batched_kernel,
 )
@@ -323,31 +322,6 @@ def pack_dcp_output_lse(
             raise ValueError("softmax_sum must match the FP32 softmax_max shape and device")
     sum_input = softmax_lse if softmax_sum is None else softmax_sum
     lse_pack_dim = _lse_pack_dim(partial_output.dtype)
-    # For long token batches, native concatenation/transpose moves the wide
-    # output faster; fuse only FP32 LSE computation and exact BF16 encoding.
-    if (
-        is_950()
-        and partial_output.dtype == torch.bfloat16
-        and scatter_dim == 1
-        and head_dim == 512
-        and num_tokens >= 128
-    ):
-        encoded = torch.empty((num_tokens, num_heads, 4), device=partial_output.device, dtype=partial_output.dtype)
-        init_device_properties_triton()
-        block = 256
-        _encode_dcp_lse_kernel[(min(triton.cdiv(num_tokens * num_heads, block), get_vectorcore_num()),)](
-            softmax_lse,
-            sum_input,
-            encoded,
-            *softmax_lse.stride()[:2],
-            *sum_input.stride()[:2],
-            num_tokens * num_heads,
-            num_heads,
-            softmax_sum is not None,
-            block,
-        )
-        combined = torch.cat((partial_output, encoded), -1)
-        return combined.view(num_tokens, dcp_size, local_scatter_size, head_dim + 4).permute(1, 2, 0, 3).contiguous()
     send = torch.empty(
         (dcp_size, local_scatter_size, replicated_size, head_dim + lse_pack_dim),
         dtype=partial_output.dtype,
@@ -365,7 +339,7 @@ def pack_dcp_output_lse(
         and scatter_dim == 1
         and head_dim <= 2048
         and total_rows >= 8 * vector_cores
-        and partial_output.stride(-1) == 1
+        and (partial_output.stride(-1) == 1 or (head_dim == 512 and num_tokens >= 128))
     )
     if batched:
         _pack_dcp_output_lse_batched_kernel[(grid_size,)](
@@ -388,6 +362,7 @@ def pack_dcp_output_lse(
             FROM_STATS=softmax_sum is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
             BLOCK_ROWS=32 if head_dim == 512 else 8,
+            OUTPUT_HEAD_MAJOR=head_dim == 512 and num_tokens >= 128,
         )
         return send
     _pack_dcp_output_lse_kernel[(grid_size,)](

@@ -6,7 +6,9 @@ output: their query exchange or full-history prefill needs global coordinates.
 The indexer and SFA use one static layout predicate, including shared-index
 layers, so `topk_indices_buffer` never mixes coordinate systems across steps.
 
-Candidate exchange and its existing batch dispatch are unchanged. Global
+Candidate exchange packs IDs and score bits for one AllGather per query tile,
+bounded at 64 rows independently of prompt history. Merge writes each tile
+directly into the final output buffer without a concatenation. Global
 selection still uses the native comparator score, descending, with ascending
 global token ID for ties. Only after selecting the global K candidates does
 the final kernel filter by owner, remap, and compact in selected order. It
@@ -15,8 +17,8 @@ The SFA consumer skips its separate remap only for this local-output layout.
 The final cross-rank attention output merge remains required.
 
 The packed path fuses score masking, local remap and compaction into the
-existing selection kernel. The larger-batch path reuses that finalizer after
-its existing native gathers. Compaction sorts unique FP32 position keys,
+existing selection kernel. All batch sizes use the same packed path.
+Compaction sorts unique FP32 position keys,
 reusing the A5 remap algorithm; index values are gathered as INT32 payload
 bits. Neither scores nor the global selection comparator are approximated.
 

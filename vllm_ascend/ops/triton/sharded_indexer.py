@@ -80,9 +80,11 @@ def _select_candidates(
     if RANK >= 0:
         # Global score/ID selection is already complete. Sort unique position
         # keys only to compact this owner's winners without reordering ties.
-        owner = (result // INTERLEAVE) % WORLD
+        block = result // INTERLEAVE
+        cycle = block // WORLD
+        owner = block - cycle * WORLD
         keep = (col < K) & valid & (result >= 0) & (owner == RANK)
-        local = result // (WORLD * INTERLEAVE) * INTERLEAVE + result % INTERLEAVE
+        local = cycle * INTERLEAVE + (result - block * INTERLEAVE)
         order = _a5_sort(tl.where(keep, col.to(tl.float32), float("inf")), descending=False)
         lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
         selected = tl.gather(local.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
@@ -90,9 +92,9 @@ def _select_candidates(
     tl.store(output + row * K + col, result, col < K)
 
 
-def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int):
+def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, out=None):
     """Fuse final score masking, local remap and stable compaction on A5."""
-    output = torch.empty_like(indices, dtype=torch.int32)
+    output = torch.empty_like(indices, dtype=torch.int32) if out is None else out
     if indices.numel() == 0:
         return output
     topk = indices.shape[-1]
@@ -134,7 +136,7 @@ def pack_local_candidates(indices, scores, world_size: int, rank: int, interleav
 
 
 def merge_packed_candidates(
-    packed, rows: int, world_size: int, topk: int, *, local_rank: int | None = None, interleave: int = 1
+    packed, rows: int, world_size: int, topk: int, *, local_rank: int | None = None, interleave: int = 1, out=None
 ):
     """Keep the reference's stable score/ID comparator, fusing its gathers."""
     local_k = packed.shape[1]
@@ -152,11 +154,12 @@ def merge_packed_candidates(
     # indices in Triton. The native gather vectorizes the remaining lookup;
     # the final kernel only reads contiguous IDs and comparator scores.
     selected_keys = torch.gather(sorted_keys, -1, score_order[:, :topk])
+    output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if local_rank is not None:
-        return select_local_candidates(selected_keys, ordered_scores, world_size, local_rank, interleave).view(
-            rows, 1, topk
+        select_local_candidates(
+            selected_keys, ordered_scores, world_size, local_rank, interleave, out=output.view(rows, topk)
         )
-    output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device)
+        return output
     _select_candidates[(rows, triton.cdiv(topk, 256))](
         selected_keys,
         ordered_scores,
@@ -242,13 +245,20 @@ def _local_lengths(
     tl.store(visible_lengths + offsets, local, offsets < ROWS)
 
 
+@triton.jit
+def _zero_visible_lengths(visible_lengths, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(visible_lengths + row, 0, row < ROWS)
+
+
 def build_local_lengths(
     seq_lens, query_ends, key_lengths, visible_lengths, world_size: int, rank: int, interleave: int
 ):
     """Write stable metadata buffers used by native causal local QLI."""
     requests, rows = seq_lens.numel(), visible_lengths.numel()
     if requests == 0:
-        visible_lengths.zero_()
+        if rows:
+            _zero_visible_lengths[(triton.cdiv(rows, 256),)](visible_lengths, rows, 256)
         return
     if requests <= 32 and rows:
         _local_lengths_small_batch[(triton.cdiv(rows, 32),)](

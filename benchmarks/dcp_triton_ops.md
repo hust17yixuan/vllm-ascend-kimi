@@ -1,5 +1,80 @@
 # A5 DCP operator measurements
 
+## Triton-only follow-up
+
+Measured on 2026-10-27 on one user-approved Ascend950DT_9582 device with 64 vector
+cores, CANN 9.2.0, torch 2.10.0+cpu, torch_npu 2.10.0.post7 and Triton 3.6.0. Paired vLLM:
+`ced6857afa0ea7b2e3f0846a62e1394e90f15607`, unmodified. This is a different A5
+variant from the historical measurements below; compare implementations within
+each sweep, not absolute times across devices.
+
+The final source passed 165 device tests and 110 related unit tests in the real
+runtime. Two sweeps, with forward and reverse token order, each passed all 24
+eager/graph validation cases before recording 48 timing comparisons. Each
+comparison uses nine paired AB/BA samples of 20 calls, as described below.
+
+The three references are: prior native tiled merge plus remap; native query
+cat/transpose; and the prior Triton LSE encoder plus cat/transpose pack. Candidate
+exchange packing and HCCL are excluded from the merge comparison. Each cell below
+is **reference us → candidate us** in graph mode, from the forward sweep.
+
+| Tokens | Tiled candidate merge | Query prep | Output pack vs hybrid |
+| ---: | ---: | ---: | ---: |
+| 1 | 73.37 → 53.58 | 1.90 → 1.88 | N/A |
+| 16 | 91.04 → 60.96 | 5.18 → 3.34 | N/A |
+| 17 | 106.22 → 76.80 | 5.18 → 3.46 | N/A |
+| 64 | 180.57 → 132.03 | 7.70 → 3.22 | N/A |
+| 65 | 261.49 → 188.16 | 7.74 → 3.25 | N/A |
+| 127 | 363.53 → 264.82 | 9.12 → 3.62 | N/A |
+| 128 | 360.99 → 264.86 | 9.14 → 3.61 | 19.93 → 9.26 |
+| 129 | 425.85 → 316.82 | 9.14 → 3.73 | 19.52 → 10.83 |
+| 256 | 698.46 → 517.50 | 12.13 → 4.43 | 31.63 → 15.62 |
+| 512 | 1393.83 → 1046.43 | 10.18 → 6.13 | 78.07 → 42.76 |
+
+Across both sweeps, graph merge improves 1.33–1.49x, query at T>=16 improves
+1.49–2.80x, and pack improves 1.80–2.19x. T=1 query is effectively tied (1.013x
+forward, 0.993x reverse). Eager merge and pack also improve, but **eager query
+still regresses**: for example, T=512 is 22.05 → 39.55 us. These intervals include
+host submission gaps; they are not kernel-only latency. The change must not be
+described as faster for every mode or as an end-to-end model speedup.
+
+Head-aligned query and pack tiles avoid per-row vector division and preserve
+affine source/destination strides. Extra query address clamping was rejected:
+it prevented efficient data movement and made the first T=512 candidate take
+about 50 us in graph mode. Row/feature masks provide the required tail protection.
+Global Top-K score precision, tie order and the packed communication layout are
+unchanged. Full-model accuracy, HCCL behavior and PCP feature adaptation remain
+outside this single-device validation.
+
+Level-1 profiling supports the DMA explanation: median query Vector ratio
+changes from 0.968 to 0.000, while MTE2/MTE3 ratios change from approximately zero
+to 0.373/0.303. These counters overlap and are not additive. Profiled durations
+are not used for the speedup table. A separate CPU cProfile attributes most of
+the remaining eager call cost to Triton's runtime JIT/launcher; its instrumented
+times are not latency measurements.
+
+Final measured source SHA256 values under `vllm_ascend/ops/triton/`:
+
+| Source | SHA256 |
+| --- | --- |
+| `sharded_indexer.py` | `a8cc5d59a6c01d4b634f6e34ffb50b67580844421122d7440e93366228ac52e6` |
+| `sparse_index_remap.py` | `dd748e0b516224da4b067fa7d4cfd513271c53f37f267d3dc2acce8bf105b11c` |
+| `query_gather_prep.py` | `5784fc57136119ba3960a3da7ece94793fda34bac62d09f3988796a2bfe3a079` |
+| `dcp/dcp_a2a.py` | `fdd9641da971e74c4646f6ea27a8895314bf06942f6361504552a4148527668e` |
+| `dcp/dcp_a2a_batched.py` | `e43a51b60013476a27a7d77d34dd1020b4f3a9b5e8e1bccfc627ea1cb1c29508` |
+
+Boundary sizes support one token and uneven request lengths. Reproduce:
+
+```bash
+python benchmarks/dcp_triton_ops.py --tokens 1 16 17 64 65 127 128 129 256 512 --only candidate_merge_tiled_vs_native output_pack_vs_hybrid query_gather_prep --output triton-only.json
+```
+
+## Historical baseline
+
+The remaining tables and conclusions record baseline revision
+`9fbf2ad20633492099a6fd66ed0e534363e4c895`; they describe that earlier dispatch,
+including its native alternatives, rather than the Triton-only follow-up.
+
 Measured on 2026-10-27 using one managed Ascend950DT_9572 device (56 vector cores), CANN 9.2.1, torch 2.10.0+cpu with torch_npu 2.10.0.post7 and Triton 3.6.0. Paired vLLM: `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
 
 ## Scope and method

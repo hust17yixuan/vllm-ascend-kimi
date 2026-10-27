@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-from unittest.mock import patch
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -15,9 +16,49 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
     impl.dcp_rank = rank
     impl._dcp_interleave_size = interleave_size
     impl._dcp_index_topk = 8
-    impl._remap_order = torch.arange(8, dtype=torch.float32)
-    impl._remap_invalid_index = torch.tensor(-1.0)
     return impl
+
+
+@pytest.fixture(autouse=True)
+def sparse_remap(monkeypatch):
+    def reference(indices, world, rank, interleave):
+        result = torch.full_like(indices, -1)
+        for ids, out in zip(indices.reshape(-1, indices.shape[-1]), result.reshape(-1, indices.shape[-1])):
+            owned = ids[(ids >= 0) & ((ids // interleave) % world == rank)]
+            out[: owned.numel()] = owned // (world * interleave) * interleave + owned % interleave
+        return result
+
+    module = ModuleType("vllm_ascend.ops.triton.sparse_index_remap")
+    module.remap_sparse_indices_triton = Mock(side_effect=reference)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module.remap_sparse_indices_triton
+
+
+@pytest.fixture
+def query_prep(monkeypatch):
+    module = ModuleType("vllm_ascend.ops.triton.query_gather_prep")
+    module.prep_query_head_major = Mock(
+        side_effect=lambda q, rope: torch.cat((q, rope), -1).transpose(0, 1).contiguous()
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module.prep_query_head_major
+
+
+def test_sfa_remap_propagates_triton_failure(sparse_remap):
+    sparse_remap.side_effect = RuntimeError("remap failed")
+    with pytest.raises(RuntimeError, match="remap failed"):
+        _make_impl(0)._remap_sparse_indices(torch.zeros(1, 8, dtype=torch.int32))
+
+
+def test_sfa_query_prep_propagates_triton_failure(query_prep):
+    impl = _make_impl(0)
+    impl.dcp_group = object()
+    query_prep.side_effect = RuntimeError("query prep failed")
+    with (
+        patch.object(impl, "_parallel_query_gather_dim", return_value=1),
+        pytest.raises(RuntimeError, match="query prep failed"),
+    ):
+        impl._start_dcp_query_gather(torch.zeros(1, 2, 4), torch.zeros(1, 2, 0))
 
 
 def test_sfa_dcp_sparse_indices_are_compacted_per_owner_rank() -> None:
@@ -86,7 +127,7 @@ def test_sfa_dcp_routes_native_output_merge_to_custom_op(fused_a2a) -> None:
         actual = impl._merge_dcp_outputs(output, lse)
 
     assert actual is expected
-    fused_a2a.assert_called_once_with(output, lse, 2, 1, "dcp:0")
+    fused_a2a.assert_called_once_with(output, lse, 2, 1, "dcp:0", softmax_sum=None)
 
 
 @patch("torch.ops.vllm.dcp_a2a_fused")
@@ -106,7 +147,7 @@ def test_sfa_dsa_dcp_routes_token_scatter_to_custom_op(fused_a2a) -> None:
     actual = impl._merge_dcp_outputs(output, lse, dsa_cp_context)
 
     assert actual is expected
-    fused_a2a.assert_called_once_with(output, lse, 2, 0, "dcp:0")
+    fused_a2a.assert_called_once_with(output, lse, 2, 0, "dcp:0", softmax_sum=None)
 
 
 @pytest.mark.parametrize("scatter_dim", [0, 1])
@@ -142,14 +183,14 @@ def test_sfa_custom_op_passes_optional_lse_to_combine():
         actual = kernels.dcp_a2a_fused(output, lse, 1, 1, "", return_lse=True)
     assert actual is expected
     combine.assert_called_once_with(
-        output, lse, 1, 1, scatter_group=None, pcp_group=None, return_lse=True, defer_combine=False
+        output, lse, 1, 1, scatter_group=None, pcp_group=None, return_lse=True, defer_combine=False, softmax_sum=None
     )
 
 
 @pytest.mark.parametrize("impl_type", [AscendSFADCPImpl, AscendSFAPCPDCPImpl])
 @pytest.mark.parametrize("dcp_size", [4, 16])
 @pytest.mark.parametrize("total_heads", [64, 128])
-def test_replicated_pcp_query_heads_and_output_merge(impl_type, dcp_size, total_heads):
+def test_replicated_pcp_query_heads_and_output_merge(impl_type, dcp_size, total_heads, query_prep):
     # The base class is also used by the MTP draft with logical PCP=1.
     # Physical PCP=4 must not duplicate its TP-local query heads.
     from vllm_ascend.attention.context_parallel import sfa_cp
@@ -187,11 +228,11 @@ def test_replicated_pcp_query_heads_and_output_merge(impl_type, dcp_size, total_
         expected = torch.empty_like(q)
         merge.return_value = expected
         assert impl._merge_dcp_outputs(output, lse) is expected
-        merge.assert_called_once_with(output, lse, 4 if dcp_size == 16 else 1, 1, "tp:0", "pcp:0")
+        merge.assert_called_once_with(output, lse, 4 if dcp_size == 16 else 1, 1, "tp:0", "pcp:0", softmax_sum=None)
 
 
 @pytest.mark.parametrize("gather_dim,pcp_size", [(1, 1), (0, 1), (0, 4)])
-def test_dcp_query_gather_preserves_distinct_head_or_token_shards(gather_dim, pcp_size):
+def test_dcp_query_gather_preserves_distinct_head_or_token_shards(gather_dim, pcp_size, query_prep):
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = _make_impl(rank=0)

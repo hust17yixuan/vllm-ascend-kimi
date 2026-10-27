@@ -40,9 +40,10 @@ def _remap_sort_a5(
     offsets = tl.arange(0, BLOCK)
     idx = tl.load(indices + row * K + offsets, offsets < K, -1)
     block = idx // INTERLEAVE
-    owner = block - (block // WORLD) * WORLD
+    cycle = block // WORLD
+    owner = block - cycle * WORLD
     valid = (offsets < K) & (idx.to(tl.float32) >= 0) & (owner == RANK)
-    local = idx // (WORLD * INTERLEAVE) * INTERLEAVE + idx - block * INTERLEAVE
+    local = cycle * INTERLEAVE + (idx - block * INTERLEAVE)
     # Unique FP32 position keys preserve top-k order, including duplicate IDs.
     # Only positions are converted numerically; index payloads travel as bits.
     order = _a5_sort(tl.where(valid, offsets.to(tl.float32), float("inf")), descending=False)

@@ -130,30 +130,67 @@ def test_local_merge_propagates_triton_failure(local_selector):
         merge_topk_candidates(ids, torch.ones_like(ids, dtype=torch.float32), 2, local_rank=0, world_size=2)
 
 
-@pytest.mark.parametrize("rows", [0, 1, 65, 129])
-def test_distributed_local_output_preserves_exchange_and_query_tiles(rows, local_selector):
+@pytest.fixture
+def packed_candidate_ops(local_selector):
+    def pack(indices, scores, world, rank, interleave):
+        ids = local_to_global(indices, world, rank, interleave)
+        valid = (ids >= 0) & torch.isfinite(scores)
+        return torch.stack(
+            (torch.where(valid, ids, -1)[:, 0], torch.where(valid, scores, -torch.inf)[:, 0].view(torch.int32)), -1
+        )
+
+    def merge(packed, rows, world, topk, *, local_rank, interleave, out):
+        candidates = packed.view(world, rows, -1, 2).permute(1, 0, 2, 3).reshape(rows, 1, -1, 2)
+        ids = candidates[..., 0]
+        scores = candidates[..., 1].contiguous().view(torch.float32)
+        out.copy_(
+            merge_topk_candidates(ids, scores, topk, local_rank=local_rank, world_size=world, interleave=interleave)
+        )
+        return out
+
+    module = sys.modules["vllm_ascend.ops.triton.sharded_indexer"]
+    module.pack_local_candidates = Mock(side_effect=pack)
+    module.merge_packed_candidates = Mock(side_effect=merge)
+    return module
+
+
+@pytest.mark.parametrize("rows", [0, 1, 16, 17, 64, 65, 129])
+@pytest.mark.parametrize("return_local", [False, True])
+def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_local, packed_candidate_ops):
     world, topk, interleave = 2, 7, 128
-    indices = torch.arange(topk, dtype=torch.int32).expand(rows, 1, topk).clone()
+    indices = torch.arange(topk, dtype=torch.int32)[None, None] + torch.arange(rows)[:, None, None] * interleave
+    indices = indices.to(torch.int32)
     scores = torch.ones_like(indices, dtype=torch.float32)
     for rank in range(world):
         calls = []
+        offset = 0
 
         def all_gather(tensor, dim, calls=calls):
+            nonlocal offset
+            assert dim == 0
+            start, offset = offset, offset + tensor.shape[0]
             calls.append(tensor.shape[0])
-            assert dim == -1
-            if tensor.dtype == torch.int32:
-                # Local input is the same on both owners in this fixture.
-                return torch.cat(
-                    [local_to_global(indices[: tensor.shape[0]], world, r, interleave) for r in range(world)], -1
-                )
-            return torch.cat([tensor] * world, -1)
+            return torch.cat(
+                [
+                    packed_candidate_ops.pack_local_candidates.side_effect(
+                        indices[start:offset], scores[start:offset], world, r, interleave
+                    )
+                    for r in range(world)
+                ],
+                0,
+            )
 
         group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=all_gather)
-        actual = distributed_topk(indices, scores, group, topk, interleave, return_local=True)
-        expected = indices if rank == 0 else torch.full_like(indices, -1)
+        actual = distributed_topk(indices, scores, group, topk, interleave, return_local=return_local)
+        expected = (
+            (indices if rank == 0 else torch.full_like(indices, -1))
+            if return_local
+            else local_to_global(indices, world, 0, interleave)
+        )
         assert torch.equal(actual, expected)
-        assert len(calls) == 2 * ((rows + 63) // 64)
-    assert local_selector.call_count == world * ((rows + 63) // 64)
+        assert calls == [min(64, rows - start) for start in range(0, rows, 64)]
+    assert packed_candidate_ops.pack_local_candidates.call_count == world * ((rows + 63) // 64)
+    assert packed_candidate_ops.merge_packed_candidates.call_count == world * ((rows + 63) // 64)
 
 
 @pytest.mark.parametrize(
