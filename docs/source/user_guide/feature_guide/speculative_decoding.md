@@ -445,11 +445,17 @@ The following code configures vLLM Ascend to use speculative decoding where prop
 
 ### Kimi K3.1 hybrid SFA/KDA targets with an MLA drafter
 
-With Model Runner V2, Kimi K3.1 DSpark MLA draft layers use a separate KV
-cache group and separate backing allocations. The target's paired SFA
-MLA/indexer pages and KDA page overlays retain their existing geometry.
-Draft pages are included in the cache memory budget, so enabling DSpark can
-reduce the number of available cache blocks.
+With Model Runner V2, Kimi K3.1 DSpark MLA draft layers share logical block
+IDs with the target's full-history SFA MLA/indexer group. Each draft layer
+has its own backing allocation, dtype, page geometry, and attention metadata.
+The target's paired SFA pages and KDA page overlays retain their existing
+geometry. Sharing ownership removes the extra full-history block sequence
+previously allocated to the draft model.
+
+This layout requires uncompressed full-history caches with the same logical
+block size and block-table coverage, including DCP sharding. Draft pages are
+still included in the cache memory budget, so enabling DSpark can reduce the
+number of available cache blocks.
 
 Set the draft KV dtype explicitly when the target uses packed FP8 SFA KV:
 
