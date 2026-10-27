@@ -48,9 +48,25 @@ def is_paired_sfa_cache(specs) -> bool:
     )
 
 
+def _is_dspark_draft_spec(spec) -> bool:
+    return isinstance(spec, AscendMLAAttentionSpec) and spec.is_dspark_draft
+
+
+def _draft_layer_specs(groups):
+    """Return local draft specs; empty PP-local groups allocate no tensors."""
+    result = {}
+    for group in groups:
+        group_spec = group.kv_cache_spec
+        for name in group.layer_names:
+            spec = group_spec.kv_cache_specs[name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
+            if _is_dspark_draft_spec(spec):
+                result[name] = spec
+    return result
+
+
 def align_paired_sfa_cache(specs) -> None:
     """Pad recurrent states to main pages without changing token block sizes."""
-    main = [s for s in specs.values() if isinstance(s, AscendMLAAttentionSpec)]
+    main = [s for s in specs.values() if isinstance(s, AscendMLAAttentionSpec) and not _is_dspark_draft_spec(s)]
     recurrent = [s for s in specs.values() if isinstance(s, MambaSpec)]
     if not main:
         raise ValueError("A paired SFA cache requires main MLA specs.")
@@ -65,6 +81,24 @@ def align_paired_sfa_cache(specs) -> None:
 
 
 def paired_sfa_cache_groups(config, specs):
+    draft = {name: spec for name, spec in specs.items() if _is_dspark_draft_spec(spec)}
+    if not draft:
+        return _paired_sfa_target_cache_groups(config, specs)
+    target = {name: spec for name, spec in specs.items() if not _is_dspark_draft_spec(spec)}
+    groups = _paired_sfa_target_cache_groups(config, target)
+    specs.update(target)
+    # Keep target group IDs and overlay geometry; append independent draft KV.
+    if any(spec.uses_packed_sfa_main_cache for spec in draft.values()):
+        raise ValueError("Kimi DSpark draft groups require ordinary MLA cache specs.")
+    ordered = dict(sorted(draft.items(), key=lambda item: extract_layer_index(item[0])))
+    uniform = UniformTypeKVCacheSpecs.from_specs(ordered)
+    if uniform is None:
+        raise ValueError("Kimi DSpark draft layers require compatible MLA cache specs.")
+    groups.append(KVCacheGroupSpec(list(ordered), uniform))
+    return groups
+
+
+def _paired_sfa_target_cache_groups(config, specs):
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("Paired SFA cache requires the hybrid KV cache manager.")
     align_paired_sfa_cache(specs)
@@ -92,7 +126,12 @@ def paired_sfa_cache_groups(config, specs):
 
 
 def _layout(groups):
-    full = next(g for g in groups if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs))
+    full = next(
+        g
+        for g in groups
+        if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+        and any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in g.kv_cache_spec.kv_cache_specs.values())
+    )
     specs = full.kv_cache_spec.kv_cache_specs
     main = [n for n in full.layer_names if isinstance(specs[n], AscendMLAAttentionSpec)]
     indexer = [n for n in full.layer_names if isinstance(specs[n], AscendSFAIndexerCacheSpec)]
@@ -105,7 +144,8 @@ def _layout(groups):
 
 def paired_sfa_pool_bytes(groups):
     _, _, indexer, _, main_page, indexer_page, slots = _layout(groups)
-    return slots * main_page + len(indexer) * indexer_page
+    draft_bytes = sum(spec.page_size_bytes for spec in _draft_layer_specs(groups).values())
+    return slots * main_page + len(indexer) * indexer_page + draft_bytes
 
 
 def paired_sfa_cache_config(config, groups, available_memory):
@@ -122,6 +162,16 @@ def paired_sfa_cache_config(config, groups, available_memory):
         tensors.append(
             KVCacheTensor(
                 size=indexer_page * blocks, layers=[name], offset=0, layer_stride=0, block_stride=indexer_page
+            )
+        )
+    for name, spec in _draft_layer_specs(groups).items():
+        tensors.append(
+            KVCacheTensor(
+                size=spec.page_size_bytes * blocks,
+                layers=[name],
+                offset=0,
+                layer_stride=0,
+                block_stride=spec.page_size_bytes,
             )
         )
     return KVCacheConfig(num_blocks=blocks, kv_cache_tensors=tensors, kv_cache_groups=groups)
