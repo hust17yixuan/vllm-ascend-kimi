@@ -46,6 +46,31 @@ V3 使用既有 NZ 权重与 MX scale，参数为 `weight_quant_mode=3`、
 `quant_scale_repo_mode=1`、`tile_size=128`。返回的量化 `q_c [T,1536]`
 与 E8M0 scale `[T,48]` 直接复用 indexer tuple 分支。
 
+### 与原生链的中间精度差异
+
+安装包的 `mla_prolog_comm_arch35.h` 将 MXFP8 Q_A/KV_A 的 MatMul 输出
+定义为 FP32。`service_rms_norm_arch35.h` 直接在该 FP32 结果上执行 RMSNorm，
+Q 分支随后转 BF16 再量化，K 分支保留 FP32 norm 结果做 block quant。
+原生分算子链则先把 QKV MatMul 输出舍入到 BF16，再执行 RMSNorm。
+因此旧 V3 与新 NoPE V4 的对照不能替代原生链与 MLAPO 的数值对照。
+
+实际 layer 3、T=4/8/32、N=12 的同输入对照中，差异首先出现在 Q_B 前的
+量化 query_norm：反量化后相对 L2 差为 1.07%–1.22%。最终 absorbed Q
+最大绝对差均为 0.0625，相对 L2 差为 0.57%–0.66%。把 MLAPO 输出的
+query_norm/scale 输入原生 Q_B 和吸收 MatMul 后，Q 与 raw tail 均逐字节一致。
+此结果定位了可见差异边界，不把原生链当作高精度真值，也不据此宣称完整模型
+精度已经通过。
+
+进一步用 NPU FP32 QuantMatmul 与 CPU 反量化 FP32 MatMul 两套独立参考
+验证：T=4/8/32 均在不提前舍入时得到与 MLAPO 逐字节一致的 query_norm、
+MX scale 和量化 K latent；插入 RMS 前的 BF16 舍入后，query_norm 精确回到
+原生链结果。额外的 CPU FP64 MatMul 再转 FP32 参考在 T4 有一个 query_norm
+FP8 值不同（原始量化码最大差 0.125、相对 L2 差 `9.67e-6`），其余 T8/32
+一致，不能把更高精度参考也写成全部逐字节一致。三套参考的 K latent 均一致，
+K 的 FP32 block scale 最大绝对差小于 `7e-10`，不是整个 packed KV 逐字节一致。
+K 分支还受到原生 RMS 输出再次舍入到 BF16 的影响。这确认了部署融合算子的
+中间精度契约，未发现本 PR 接线、tail 排列或后续 Q_B/吸收 MatMul 的数值错误。
+
 ## 缓存与并行路径
 
 | 路径 | V3 写入目标 | 后续操作 |
@@ -99,10 +124,25 @@ python -m pytest -p no:cacheprovider --confcutdir=tests/ut/attention \
 - 真实安装版 CANN Meta 检查：T=8/32、N=12/96、PA/TND 的8种组合通过，
   Q/tail/q_c/scale shape 与 dtype 正确，单边 sin/cos 被拒绝。
 - CANN host C++ 扩展编译/加载成功，结束时 `npu_initialized=false`。
-- 183 的真实 NPU 单算子对照：layer 3 真实权重、T=8/32、N=12 下，Q、
+- 183 的真实 NPU 单算子对照：以旧 V3 identity-RoPE 为参考，layer 3
+  真实权重、T=8/32、N=12 下，Q、
   query_norm、scale 严格一致；对旧 tail 做逆排列后逐字节一致，且新 tail
   与独立原生 `npu_quant_matmul` 投影严格一致。负 slots、全负 slots、
   127/128 与 255/256 页界写入、未选 cache 哨兵均通过。此项未计时。
 
-CPU/Meta 检查与上述单算子对照不替代真实多 rank 通信或 ACLGraph replay。
-两机减层 PD 验证及 2 秒 profiling 记录于任务验收报告。
+- 179/183、12 层减层模型（DSA 层为 4/8/12）、TP8/DCP8/EP8 的真实 PD：
+  baseline 56 请求、联合候选 52 请求均无 HTTP/非有限值错误，每个请求都
+  匹配到 8 个 D rank 的成功 KV transfer，无 missing-KV 重算记录。
+- 联合候选包含 PR7/10/13/14/15，部署源码 `5feb321ae376f9d4b2ca39906b7d6a86ac6383ae`。
+  单次 2 秒控制窗口的 rank0 profile 显示 MlaPrologV3 570 次、外部主 MLA
+  RoPE 0 次，原生主 MLA 的拆分 Norm、KV quant/pack/scatter 消失；
+  必需的 Q gather packing 仍为 570 次。8 rank 原始采集均完整。
+- 客户端 start/stop 提交间隔为 2.000193 秒；rank0 设备采集包络约 2.317 秒。
+  两者时钟与控制开销不同，不把窗口总算子数当作吞吐或延迟对照。
+- 同请求的 24 组自回归输出均未满足全 token 一致与共同前缀 logprob
+  `atol=0.001` 的严格判据。baseline 自身更换并发后也会分叉，但这不能
+  自动解释跨版本差异；上面的独立参考才验证了 MLAPO 的中间精度差异。
+  本次未执行完整模型精度回归，不以减层模型文本质量打分。
+
+CPU/Meta、单算子数值、真实 PD 功能、profile 调用链与模型精度是不同的
+验证范围；本次没有未开 profiler 的端到端性能结论。
