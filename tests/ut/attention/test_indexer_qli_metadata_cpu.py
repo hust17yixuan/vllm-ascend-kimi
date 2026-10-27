@@ -352,14 +352,19 @@ def test_v2_unused_producer_is_joined_and_draft_scope_restored(deferred_runtime)
 @pytest.mark.parametrize(
     "a5,architecture,sharded,kv_dtype,enabled",
     [
-        (True, "KimiK3ForConditionalGeneration", True, "fp8", True),
-        (True, "KimiK3ForConditionalGeneration", False, "fp8", False),
-        (True, "KimiK3ForConditionalGeneration", True, "fp4", False),
-        (True, "KimiK3ForConditionalGeneration", True, "auto", False),
-        (False, "KimiK3ForConditionalGeneration", True, "fp8", False),
+        (True, "KimiK31ForConditionalGeneration", True, "fp8", True),
+        (True, "KimiK31ForConditionalGeneration", False, "fp8", False),
+        (True, "KimiK31ForConditionalGeneration", True, "fp4", False),
+        (True, "KimiK31ForConditionalGeneration", True, "auto", False),
+        (False, "KimiK31ForConditionalGeneration", True, "fp8", False),
+        (True, "KimiK3ForConditionalGeneration", True, "fp8", False),
+        (True, "KimiK3ForCausalLM", True, "fp8", False),
+        (True, "KimiLinearForCausalLM", True, "fp8", False),
         (True, "DeepseekV41ForCausalLM", False, "fp8", True),
+        (True, "DeepseekV41ForCausalLM", False, "auto", True),
         (False, "DeepseekV41ForCausalLM", False, "fp8", False),
         (True, "DeepseekV3ForCausalLM", False, "fp8", False),
+        (True, "DeepseekV3ForCausalLM", True, "fp8", False),
     ],
 )
 def test_v2_runner_only_enables_supported_metadata_producers(a5, architecture, sharded, kv_dtype, enabled):
@@ -377,11 +382,16 @@ def test_v2_runner_only_enables_supported_metadata_producers(a5, architecture, s
         model_config=SimpleNamespace(architecture=architecture),
         vllm_config=SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=kv_dtype)),
     )
+    sharded_check = Mock(return_value=sharded)
     scope = {
         "self": runner,
         "uses_a5_packed_cache": lambda: a5,
-        "enable_sfa_dcp_sharded_indexer": lambda _: sharded,
+        "enable_sfa_dcp_sharded_indexer": sharded_check,
         "TargetDeviceMetadata": lambda: marker,
     }
     exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(path), "exec"), scope)
     assert runner.model_state.device_metadata is (marker if enabled else None)
+    if a5 and architecture == "KimiK31ForConditionalGeneration":
+        sharded_check.assert_called_once_with(runner.vllm_config)
+    else:
+        sharded_check.assert_not_called()
