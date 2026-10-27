@@ -8,7 +8,6 @@ import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tp_group
-from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -92,8 +91,6 @@ class AscendSFAIndexerMetadata:
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
-    # Includes the leading zero; shared by every layer in this metadata group.
-    query_start_loc: torch.Tensor | None = None
 
 
 class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
@@ -427,52 +424,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scale_handle.wait()
         return k_li, k_li_scale, slot_mapping
 
-    def _get_local_qli_inputs(
-        self, indexer_metadata: AscendSFAIndexerMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Build owner-local QLI metadata once per parameter group and forward.
-
-        The first consuming layer rebuilds on every visit, including warmup
-        and capture using the same ForwardContext. The op therefore remains
-        in the captured graph and refreshes from device lengths on replay.
-        A fresh ForwardContext also handles a later call that skips that layer.
-        """
-        query_start_loc = indexer_metadata.query_start_loc
-        seq_lens = indexer_metadata.actual_seq_lengths_key
-        assert query_start_loc is not None and seq_lens is not None
-        forward_context = get_forward_context()
-        cache = getattr(forward_context, "sfa_qli_metadata_cache", None)
-        if cache is None:
-            cache = {}
-            forward_context.sfa_qli_metadata_cache = cache
-        # Quant mode 1, mask mode 0, cmp_ratio 1, dynamic max lengths and
-        # TND/PA_BBND layouts are fixed by the owner-local QLI adapter. The
-        # metadata identity and input identities keep cache groups/draft steps
-        # separate, even when their sizes or physical buffers happen to match.
-        key = (
-            id(indexer_metadata),
-            id(query_start_loc),
-            id(seq_lens),
-            self.n_head,
-            self.head_dim,
-            self.topk_tokens,
-        )
-        owner = self.k_cache.prefix
-        cached = cache.get(key)
-        if cached is None or cached[0] == owner:
-            cu_seqlens_q = query_start_loc.to(torch.int32)
-            seqused_k = seq_lens.to(torch.int32)
-            metadata = DeviceOperator.build_indexer_local_metadata(
-                cu_seqlens_q,
-                seqused_k,
-                num_heads_q=self.n_head,
-                head_dim=self.head_dim,
-                topk=self.topk_tokens,
-            )
-            cached = (owner, cu_seqlens_q, seqused_k, metadata)
-            cache[key] = cached
-        return cached[1:]
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -575,18 +526,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
             assert indexer_metadata.local_visible_lengths is not None
-            cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
             indices, scores = DeviceOperator.indexer_select_local_candidates(
                 q_li.view(*q_li_shape_ori),
                 weights,
                 self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
                 self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
                 indexer_metadata.block_table,
-                cu_seqlens_q,
-                seqused_k,
+                indexer_metadata.actual_seq_lengths_query,
+                indexer_metadata.actual_seq_lengths_key,
                 q_li_scale,
                 indexer_metadata.local_visible_lengths,
-                qli_metadata=qli_metadata,
                 topk=self.topk_tokens,
             )
             return distributed_topk(indices, scores, get_dcp_group(), self.topk_tokens, self._dcp_interleave)
@@ -978,10 +927,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         seq_lens = common_attn_metadata.seq_lens[: common_attn_metadata.num_reqs]
         actual_seq_lengths_query, actual_seq_lengths_key = self._get_dsa_cp_seq_buffers(buffer_key)
         num_segs = cum_query_lens.shape[0]
-        if actual_seq_lengths_query.shape[0] < num_segs + 1:
+        if actual_seq_lengths_query.shape[0] < num_segs:
             raise RuntimeError(
                 "DSA-CP indexer sequence buffer is too small: "
-                f"capacity={actual_seq_lengths_query.shape[0]}, required={num_segs + 1}."
+                f"capacity={actual_seq_lengths_query.shape[0]}, required={num_segs}."
             )
         local_query_lens, local_key_lens = get_cp_local_query_key_lens(
             common_attn_metadata.query_start_loc,
@@ -990,13 +939,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             local_start,
             local_end,
         )
-        actual_seq_lengths_query[0] = 0
-        actual_seq_lengths_query[1 : num_segs + 1] = local_query_lens
+        actual_seq_lengths_query[:num_segs] = local_query_lens
         actual_seq_lengths_key[:num_segs] = local_key_lens
         return (
             local_cos,
             local_sin,
-            actual_seq_lengths_query[1 : num_segs + 1],
+            actual_seq_lengths_query[:num_segs],
             actual_seq_lengths_key[:num_segs],
         )
 
@@ -1160,7 +1108,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
         actual_seq_lengths_query = cum_query_lens
         actual_seq_lengths_key = seq_lens
-        query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
         if self.use_sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import (
@@ -1220,7 +1167,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 sin,
                 buffer_key,
             )
-            query_start_loc = self._get_dsa_cp_seq_buffers(buffer_key)[0][: num_reqs + 1]
         elif copy_rope:
             cos, sin = self._copy_rope_to_metadata_buffers(
                 cos,
@@ -1252,5 +1198,4 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
             local_visible_lengths=local_visible,
-            query_start_loc=query_start_loc,
         )

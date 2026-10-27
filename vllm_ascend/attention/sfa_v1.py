@@ -36,7 +36,6 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
-    get_or_register_attention_buffer,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
@@ -68,14 +67,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQua
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
-    attention_calculation_stream,
     dispose_layer,
     enable_sp,
     get_potential_max_tokens,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
-    npu_stream_switch,
     oproj_tp_enable,
 )
 
@@ -427,8 +424,6 @@ class AscendSFAMetadata:
     pcp_slot_mapping: torch.Tensor | None = None
     pcp_prolog_local_slots: torch.Tensor | None = None
     pcp_prolog_global_slots: torch.Tensor | None = None
-    # Shared, graph-stable current KV. PROLOG never sees owner/padding -1 slots.
-    prolog_v3_workspace: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
     # The dimension of the attention heads
@@ -480,12 +475,7 @@ def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
     if slots.dtype == torch.int64:
         return slots
     cached = getattr(attn_metadata, "kv_slots_i64", None)
-    if cached is None or (
-        cached[0].data_ptr() != slots.data_ptr()
-        or cached[0].shape != slots.shape
-        or cached[0].stride() != slots.stride()
-        or cached[0].device != slots.device
-    ):
+    if cached is None or cached[0] is not slots:
         cached = (slots, slots.to(torch.int64))
         attn_metadata.kv_slots_i64 = cached  # type: ignore[attr-defined]
     return cached[1]
@@ -548,35 +538,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             )
         self.reorder_batch_threshold = self.decode_threshold
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
-        self.prolog_v3_workspace = self._prepare_prolog_v3_workspace(layer_names)
-
-    def _prepare_prolog_v3_workspace(self, layer_names: list[str]) -> torch.Tensor | None:
-        """Only token-exchange paths need a shared, graph-stable TND output."""
-        if self.kv_cache_spec.dtype != torch.float8_e4m3fn:
-            return None
-        config = self.vllm_config
-        layers = config.compilation_config.static_forward_context
-        prolog_layers = [
-            name
-            for name in layer_names
-            if layers[name].impl._use_parallel_prolog_v3()
-            and layers[name].impl._needs_prolog_v3_current_kv()
-            and layers[name].impl._fused_preprocess_type() == PreprocessType.PROLOG_V3
-        ]
-        if not prolog_layers:
-            return None
-        capture_sizes = config.compilation_config.cudagraph_capture_sizes or []
-        capacity = max([config.scheduler_config.max_num_batched_tokens, *capture_sizes])
-        return get_or_register_attention_buffer(
-            config,
-            prolog_layers,
-            "_sfa_prolog_v3_current_kv",
-            lambda: torch.empty(
-                (capacity, self.kv_cache_spec.num_kv_heads, self.kv_cache_spec.head_size),
-                dtype=self.kv_cache_spec.dtype,
-                device=self.device,
-            ),
-        )
 
     def _prepare_parallel_metadata(
         self,
@@ -739,7 +700,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             seq_lens_cpu=seq_lens_cpu,
             slot_mapping=slot_mapping,
             pcp_slot_mapping=pcp_slot_mapping,
-            prolog_v3_workspace=getattr(self, "prolog_v3_workspace", None),
             pcp_has_global_prefill=bool(pcp_context is not None and pcp_context.global_batch.is_prefilling_np.any()),
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
@@ -889,7 +849,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.use_rope = not getattr(hf_text_config, "mla_use_nope", False)
         config_candidates = (hf_config, hf_text_config)
         index_cache_enabled = _get_config_bool(
             config_candidates,
@@ -1068,14 +1027,15 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
-        # serving, PD KV producers and KV consumers). Parallel FP8/C8 layers
-        # write owner-masked history directly, or produce TND current KV when
-        # token exchange is needed; other CP contracts remain native. Non-parallel
-        # routes retain their independent KV layout selection. Unquantized
+        # serving, PD KV producers and KV consumers). ``enable_dsa_cp`` is the
+        # prefill/P-node route selector: it routes to AscendSFADSACPImpl,
+        # which unconditionally disables fused preprocessing, so the two are
+        # mutually exclusive by construction. The C8 switches only select the
+        # KV cache layout and are orthogonal to this choice. Unquantized
         # layers keep the NATIVE chain outside KV consumers because the
         # unquantized weight preparation transposes fused_qkv_a_proj.weight
         # in place, which the NATIVE fallback still consumes.
-        if getattr(self, "dcp_group", None) is None or self._supports_parallel_prolog_v3():
+        if getattr(self, "dcp_group", None) is None:
             prolog_v3_eligible = qt is not None or self.is_kv_consumer
             if prolog_v3_eligible and (
                 qt is AscendW8A8DynamicLinearMethod or qt is AscendW8A8MXFP8DynamicLinearMethod or qt is None
@@ -1088,44 +1048,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             return PreprocessType.MLAPO
 
         return None
-
-    def _supports_parallel_prolog_v3(self) -> bool:
-        """The new CP writer is scoped to A5 MXFP8 projections and packed FP8 KV."""
-        return (
-            self.enable_sparse_sfa_c8
-            and type(self._get_layer_quant_method(self.fused_qkv_a_proj)) is AscendW8A8MXFP8DynamicLinearMethod
-            and self.c8_cache_dtype == torch.float8_e4m3fn
-            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
-        )
-
-    def _use_parallel_prolog_v3(self) -> bool:
-        return False
-
-    def _needs_prolog_v3_current_kv(self, attn_metadata: M | None = None) -> bool:
-        """Without metadata, report whether any batch needs a current-KV buffer."""
-        return False
-
-    def _prolog_v3_cache_written(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
-        """Parallel backends can start history-cache communication after the write."""
-        return
-
-    def _store_prolog_v3_kv(
-        self,
-        current_kv: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        slots: torch.Tensor,
-        attn_metadata: M,
-    ) -> None:
-        """Scatter complete current KV using the original owner/padding slots."""
-        if slots.numel() != current_kv.shape[0]:
-            raise ValueError("PROLOG_V3 current KV requires one history slot per row.")
-        if current_kv.shape[0] == 0:
-            return
-        DeviceOperator.scatter_cache(
-            kv_cache[0].view(-1, current_kv.shape[-1]),
-            slots.view(-1, 1),
-            current_kv,
-        )
 
     def _try_enable_type(self, pp_type: PreprocessType, act_dtype: torch.dtype) -> bool:
         reasons = self._get_fused_type_unsupported_reasons(pp_type)
@@ -1175,14 +1097,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _process_weights_for_fused_prolog_v3(self) -> None:
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
-
-        self._prolog_v3_op = torch_npu.npu_mla_prolog_v3
-        if not self.use_rope or self._use_parallel_prolog_v3():
-            # Resolve in the model worker before graph capture. CANN's V4
-            # entry uses the V3 kernel and accepts None without dropping Dr.
-            from cann_ops_transformer import mla_prolog
-
-            self._prolog_v3_op = mla_prolog
 
         qt = self._quant_type
 
@@ -1335,8 +1249,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        if not self.use_rope:
-            return x
         B, N, D = x.shape
         S = 1
         x = x.view(B, N, S, D)
@@ -1382,7 +1294,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 self.qk_rope_head_dim,
                 turboquant=self.turboquant,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
-                use_rope=self.use_rope,
             )
 
         # npu_kv_rmsnorm_rope_cache doesn't support C8 fp8 block quant;
@@ -1399,7 +1310,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                use_rope=self.use_rope,
             )
 
         torch_npu.npu_kv_rmsnorm_rope_cache(
@@ -1492,40 +1402,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         torch.Tensor,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     ]:
-        # The deployed CANN wrapper requires nonempty PA indices and MX scales.
-        # An empty batch has no query or cache work to dispatch.
-        if hidden_states.shape[0] == 0:
-            ql_nope = hidden_states.new_empty((0, self.local_num_heads, self.kv_lora_rank), dtype=torch.bfloat16)
-            q_pe = hidden_states.new_empty((0, self.local_num_heads, self.qk_rope_head_dim), dtype=torch.bfloat16)
-            q_c = None
-            if self.has_indexer:
-                q_c = hidden_states.new_empty((0, self.q_lora_rank), dtype=self.weight_uq_qr.dtype)
-                if self._quant_type is AscendW8A8MXFP8DynamicLinearMethod:
-                    mx_quant_group_size = 32
-                    q_c = (
-                        q_c,
-                        hidden_states.new_empty(
-                            (0, self.q_lora_rank // mx_quant_group_size), dtype=torch.float8_e8m0fnu
-                        ),
-                    )
-                elif self._quant_type is AscendW8A8DynamicLinearMethod:
-                    q_c = (q_c, hidden_states.new_empty((0,), dtype=torch.float32))
-            return hidden_states, ql_nope, q_pe, q_c
-
-        history_cache, history_slots = kv_cache, slot_mapping
-        staged = self._use_parallel_prolog_v3() and self._needs_prolog_v3_current_kv(attn_metadata)
-        if staged:
-            if attn_metadata is None or attn_metadata.prolog_v3_workspace is None:
-                raise RuntimeError("Parallel SFA PROLOG_V3 requires its metadata-builder workspace.")
-            current_cache = attn_metadata.prolog_v3_workspace
-            num_tokens = hidden_states.shape[0]
-            if num_tokens > current_cache.shape[0]:
-                raise ValueError("SFA PROLOG_V3 current-KV workspace is smaller than the input token count.")
-            if current_cache.dtype != kv_cache[0].dtype or current_cache.shape[1:] != kv_cache[0].shape[2:]:
-                raise ValueError("SFA PROLOG_V3 current-KV workspace does not match the history cache layout.")
-            kv_cache = (current_cache[:num_tokens],)
-
-        assert staged or slot_mapping.numel() == hidden_states.shape[0], (
+        assert slot_mapping.numel() == hidden_states.shape[0], (
             "SFA Prolog V3 requires one cache index per input token, "
             f"got token_x={hidden_states.shape[0]} and cache_index={slot_mapping.numel()}."
         )
@@ -1547,7 +1424,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             query_norm_flag=self.has_indexer,
             qc_qr_scale=1.0,
             kc_scale=1.0,
-            cache_mode="TND" if staged else "PA_BSND",
+            cache_mode="PA_BSND",
             query_quant_mode=0,
         )
         kv_cache_nope = kv_cache[0]
@@ -1562,23 +1439,17 @@ class AscendSFAImpl(MLAAttentionImpl):
             kr_cache = self.sfa_qsfa_kr_cache_dummy
         else:
             kr_cache = kv_cache[1]
-        rope_cos_ = cos.view(cos.shape[0], cos.shape[-1]) if self.use_rope else None
-        rope_sin_ = sin.view(sin.shape[0], sin.shape[-1]) if self.use_rope else None
-        # TND writes every row for communication. PA applies owner/padding
-        # slots inside CANN, while still computing all queries.
-        cache_index = None
-        if not staged:
-            cache_index = (
-                _int64_kv_slots(slot_mapping, attn_metadata)
-                if attn_metadata is not None
-                else slot_mapping.to(torch.int64)
-            ).view(-1)
+        rope_cos_ = cos.view(cos.shape[0], cos.shape[-1])
+        rope_sin_ = sin.view(sin.shape[0], sin.shape[-1])
+        # The caller forwards the per-step cached int64 slots, so the .to()
+        # below is a no-op in production; kept for direct-call safety.
+        cache_index = slot_mapping.view(-1).to(torch.int64)
 
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
                 branch = dict(
-                    dequant_scale_x=ds.flatten(1).view(torch.float8_e8m0fnu),
+                    dequant_scale_x=ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu),
                     dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
@@ -1607,7 +1478,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
+        ql_nope, q_pe, _, q_c, q_c_scale = torch_npu.npu_mla_prolog_v3(
             token_x=token_x,
             rope_sin=rope_sin_,
             rope_cos=rope_cos_,
@@ -1625,7 +1496,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         if self.has_indexer:
             if q_c is None:
-                raise RuntimeError("MLA prolog did not return query_norm for SFA indexer.")
+                raise RuntimeError("npu_mla_prolog_v3 did not return query_norm for SFA indexer.")
             q_c = q_c.view(-1, self.q_lora_rank)
             if q_c_scale is not None:
                 if qt is AscendW8A8MXFP8DynamicLinearMethod:
@@ -1635,17 +1506,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     q_c = (q_c, q_c_scale.view(-1))
         elif self._quant_type is None:
             q_c = None
-
-        if staged:
-            assert attn_metadata is not None
-            self._store_prolog_v3_kv(
-                kv_cache[0].view(-1, kv_cache[0].shape[-1])[: hidden_states.shape[0]],
-                history_cache,
-                history_slots,
-                attn_metadata,
-            )
-        if attn_metadata is not None:
-            self._prolog_v3_cache_written(history_cache, attn_metadata)
 
         return hidden_states, ql_nope, q_pe, q_c
 
@@ -2066,23 +1926,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         return indexer_metadata
 
-    def _prepare_output_gate(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.npu.Event | None]:
-        """Start the independent gate branch before MLA/indexer work."""
-        assert self.g_proj is not None
-        if not getattr(hidden_states, "is_npu", False):
-            return torch.sigmoid(self.g_proj(hidden_states.contiguous())[0]), None
-
-        main_stream = torch.npu.current_stream()
-        gate_stream = attention_calculation_stream()
-        input_ready = main_stream.record_event()
-        hidden_states.record_stream(gate_stream)
-        with npu_stream_switch(gate_stream):
-            gate_stream.wait_event(input_ready)
-            gate = torch.sigmoid(self.g_proj(hidden_states.contiguous())[0])
-            gate_ready = gate_stream.record_event()
-        gate.record_stream(main_stream)
-        return gate, gate_ready
-
     def forward(
         self,
         layer_name,
@@ -2151,20 +1994,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         if gate_hidden_states is not None:
             gate_hidden_states = gate_hidden_states[:num_input_tokens]
 
-        if fused_type == PreprocessType.NATIVE or (
-            fused_type == PreprocessType.PROLOG_V3 and self._use_parallel_prolog_v3()
-        ):
-            # CP token sharding precedes either native or fused projections.
+        if fused_type == PreprocessType.NATIVE:
+            # Trim in the input layout before CP adds padding and shards it.
             if input_is_sequence_parallel:
                 hidden_states = self._prepare_sequence_parallel_hidden_states(hidden_states, attn_metadata)
             else:
                 hidden_states = self._prepare_native_hidden_states(hidden_states, attn_metadata)
             if gate_hidden_states is not None:
                 gate_hidden_states = hidden_states
-
-        gate, gate_ready = None, None
-        if gate_hidden_states is not None:
-            gate, gate_ready = self._prepare_output_gate(gate_hidden_states)
 
         if fused_type != PreprocessType.NATIVE:
             # Keep the raw hidden states for the indexer's k path: the fused
@@ -2183,7 +2020,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                     kv_cache=kv_cache,
                     cos=cos,
                     sin=sin,
-                    slot_mapping=slot_mapping_sfa,
+                    # npu_mla_prolog_v3 requires int64 cache indices; reuse
+                    # the per-step conversion so all layers of a step share
+                    # one Cast kernel (the .to() inside is a no-op on int64).
+                    slot_mapping=_int64_kv_slots(slot_mapping_sfa, attn_metadata),
                     attn_metadata=attn_metadata,
                 )
             else:
@@ -2196,7 +2036,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     num_input_tokens=num_input_tokens,
                     attn_metadata=attn_metadata,
                 )
-            self._record_query_gather_context(ql_nope, q_pe, attn_metadata)
         # native
         else:
             assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
@@ -2321,12 +2160,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        if gate is not None:
-            # Join the exact auxiliary tail, including sigmoid, before the
-            # dependent multiply/O-proj and before leaving graph capture.
-            if gate_ready is not None:
-                torch.npu.current_stream().wait_event(gate_ready)
-            attn_output.mul_(gate)
+        if gate_hidden_states is not None:
+            assert self.g_proj is not None
+            attn_output.mul_(torch.sigmoid(self.g_proj(gate_hidden_states.contiguous())[0]))
         if input_is_sequence_parallel:
             self._finalize_sequence_parallel_o_proj(
                 attn_output,
@@ -2357,7 +2193,6 @@ def turboquant_kv_rmsnorm_rope(
     *,
     turboquant: TurboQuantLatent,
     epsilon: float = 1e-5,
-    use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """TurboQuant counterpart of custom_kv_rmsnorm_rope.
 
@@ -2366,8 +2201,7 @@ def turboquant_kv_rmsnorm_rope(
     """
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in.reshape(-1, kv_lora_rank), gamma, epsilon=epsilon)
-    k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if use_rope else rope_in
-    k_rope = k_rope.reshape(-1, qk_rope_head_dim)
+    k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin).reshape(-1, qk_rope_head_dim)
 
     # compress() returns one row per token: the packed nibbles followed by the two
     # fp16 bytes of s_t = ||latent|| / ||dequantized unit vector||, the factor
@@ -2398,11 +2232,10 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
-    k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
+    k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim else rope_in
 
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit

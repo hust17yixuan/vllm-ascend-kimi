@@ -50,29 +50,17 @@ else:
 
 class BaseDeviceAdaptor:
     @staticmethod
-    def build_indexer_local_metadata(
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        *,
-        num_heads_q: int,
-        head_dim: int,
-        topk: int,
-    ) -> torch.Tensor:
-        raise NotImplementedError("Owner-local FP8 QLI metadata requires the A5 native QLI kernel")
-
-    @staticmethod
     def indexer_select_local_candidates(
         q_li: torch.Tensor,
         weights: torch.Tensor,
         kv_cache: torch.Tensor,
         kv_scale_cache: torch.Tensor,
         block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
         quant_scale_query: torch.Tensor,
         local_visible_lengths: torch.Tensor,
         *,
-        qli_metadata: torch.Tensor,
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Owner-local FP8 QLI candidates require the A5 native QLI kernel")
@@ -1763,44 +1751,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return [8, 16, 128]
 
     @staticmethod
-    def build_indexer_local_metadata(
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        *,
-        num_heads_q: int,
-        head_dim: int,
-        topk: int,
-    ) -> torch.Tensor:
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-            num_heads_q,
-            1,
-            head_dim,
-            topk,
-            1,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            batch_size=seq_lens.shape[0],
-            max_seqlen_q=-1,
-            max_seqlen_k=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=0,
-            cmp_ratio=1,
-        )
-
-    @staticmethod
     def indexer_select_local_candidates(
         q_li: torch.Tensor,
         weights: torch.Tensor,
         kv_cache: torch.Tensor,
         kv_scale_cache: torch.Tensor,
         block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
         quant_scale_query: torch.Tensor,
         local_visible_lengths: torch.Tensor,
         *,
-        qli_metadata: torch.Tensor,
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select from the causal local prefix before distributed Top-K.
@@ -1811,17 +1772,35 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         Top-K. Scores are the existing QLI BF16 comparator values transported
         losslessly as FP32. Empty prefixes return (-1, -inf), fixed shape K.
         """
+        cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
+        seqused_k = actual_seq_lengths_key.to(torch.int32)
+        metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            q_li.shape[1],
+            1,
+            q_li.shape[-1],
+            topk,
+            1,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            batch_size=seqused_k.shape[0],
+            max_seqlen_q=-1,
+            max_seqlen_k=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=0,
+            cmp_ratio=1,
+        )
         return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float32).contiguous(),
             quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
             kv_scale_cache.squeeze(2),
-            query_start_loc,
-            seq_lens,
+            cu_seqlens_q,
+            seqused_k,
             block_table,
             local_visible_lengths.to(torch.int32).reshape(-1, 1).contiguous(),
-            qli_metadata,
+            metadata,
             topk,
         )
 

@@ -211,10 +211,7 @@ class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
             and scheme.group_size == 32
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.shape[-1] % 64 == 0
-            # AscendRMSNorm reserves bias for every layer when any checkpoint
-            # norm has one (e.g. the K3.1 indexer's LayerNorm). Its native
-            # forward only adds that parameter after the bias loader ran.
-            and (getattr(self.norm, "bias", None) is None or not getattr(self.norm, "bias_loaded", True))
+            and getattr(self.norm, "bias", None) is None
         ):
             quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
                 hidden_states,
