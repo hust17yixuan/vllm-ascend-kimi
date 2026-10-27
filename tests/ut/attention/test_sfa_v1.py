@@ -515,6 +515,7 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
 
     def _check_prolog_v3_enables_packed_kv_cache(self, quant_type):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.use_rope = True
         impl._quant_type = quant_type
         impl.enable_sparse_sfa_c8 = True
         impl.enable_sparse_sfa_turboquant = False
@@ -560,6 +561,7 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
                 return_value=(torch.randn(2, 2, 128), torch.randn(2, 2, 16), None, torch.randn(2, 8), None),
             ) as mock_prolog,
         ):
+            impl._prolog_v3_op = mock_prolog
             impl._sfa_preprocess_prolog_v3(
                 hidden_states=torch.randn(2, 8),
                 kv_cache=(k_cache, dsa_k_cache),
@@ -1858,6 +1860,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
     def test_exec_kv_turboquant_uses_latent_helper(self, mock_native, mock_helper):
         """exec_kv with enable_sparse_sfa_turboquant delegates to the TQ4 helper."""
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.use_rope = True
         impl.enable_sparse_sfa_turboquant = True
         impl.enable_sparse_sfa_c8 = False
         impl.kv_lora_rank = self.KV_LORA_RANK
