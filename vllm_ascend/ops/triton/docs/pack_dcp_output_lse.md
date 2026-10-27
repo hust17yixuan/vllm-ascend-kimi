@@ -11,8 +11,8 @@
   2. Flatten `(token, head)` into `total_rows = T * H` and launch `min(total_rows, get_vectorcore_num())` Triton programs. Each program walks its rows with a grid-stride loop.
   3. Read output and LSE through their explicit strides, calculate the destination rank and local scatter index, encode the LSE, and write one packed row. The feature tail beyond `D` is masked.
   4. On eligible A5 BF16 head-scatter shapes, process 32 rows per tile for `D=512` and eight otherwise in `_pack_dcp_output_lse_batched_kernel`; `row_mask` protects the last partial tile.
-  5. For A5 BF16 head scatter with `D=512` and `T>=128`, the batched kernel traverses rows in destination head-major order. Adjacent tile rows write adjacent payload rows, including strided input features. Output copy, LSE computation and encoding stay in one kernel without an intermediate concatenation or transpose.
-- **Supported modes**: Atlas A2 and A3 use the scalar-row kernel. A5 uses the scalar or batched Triton kernel according to shape. The wrapper participates in eager execution and the registered `dcp_a2a_fused` custom op's FakeTensor shape propagation. The new head-major traversal still requires A5 hardware validation.
+  5. For A5 BF16 head scatter with `D=512` and `T>=128`, each tile stays inside one head and traverses its tokens in destination order. This preserves affine copy strides and avoids per-row vector division, including strided input features. Output copy, LSE computation and encoding stay in one kernel without an intermediate concatenation or transpose.
+- **Supported modes**: Atlas A2 and A3 use the scalar-row kernel. A5 uses the scalar or batched Triton kernel according to shape. The wrapper participates in eager execution and the registered `dcp_a2a_fused` custom op's FakeTensor shape propagation. Head-aligned packing is covered by A5 device tests and eager/graph benchmarks.
 
 ## Parameters
 

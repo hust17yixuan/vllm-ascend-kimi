@@ -29,10 +29,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
         "num_tokens",
         "qn_stride_t",
         "qn_stride_h",
-        "qn_stride_d",
         "qp_stride_t",
         "qp_stride_h",
-        "qp_stride_d",
     ]
 )
 def _q_gather_prep_head_major_kernel(
@@ -46,10 +44,10 @@ def _q_gather_prep_head_major_kernel(
     total_dim: tl.constexpr,
     qn_stride_t,
     qn_stride_h,
-    qn_stride_d,
+    qn_stride_d: tl.constexpr,
     qp_stride_t,
     qp_stride_h,
-    qp_stride_d,
+    qp_stride_d: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
@@ -63,36 +61,34 @@ def _q_gather_prep_head_major_kernel(
     gather. This replaces the torch ``cat -> permute -> contiguous`` chain
     with a single kernel.
 
-    Batch adjacent destination rows to amortize scalar loop/address work.
-    Clamp masked row/feature addresses inside each source view and omit
-    empty fragments at compile time; legal strided views need no fallback.
+    Keep each tile inside one head for affine source/destination strides.
+    Masks protect tail rows/features; clamping their addresses would force
+    element-wise movement instead of DMA. Empty fragments are omitted.
     """
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
-    total_tasks = num_tokens * num_heads
+    token_tiles = tl.cdiv(num_tokens, BLOCK_ROWS)
+    total_tasks = token_tiles * num_heads
 
-    for row_start in range(pid * BLOCK_ROWS, total_tasks, num_programs * BLOCK_ROWS):
-        row = row_start + tl.arange(0, BLOCK_ROWS)[:, None]
-        row_mask = row < total_tasks
-        row = tl.minimum(row, total_tasks - 1)
-        head_idx = (row // num_tokens).to(tl.int64)
-        token_idx = (row % num_tokens).to(tl.int64)
-        dst_base = row.to(tl.int64) * total_dim
+    for task in range(pid, total_tasks, num_programs):
+        head_idx = (task // token_tiles).to(tl.int64)
+        token_idx = (task % token_tiles) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+        row_mask = token_idx < num_tokens
+        token_idx = token_idx.to(tl.int64)
+        dst_base = (head_idx * num_tokens + token_idx) * total_dim
         src_base_n = token_idx * qn_stride_t + head_idx * qn_stride_h
         src_base_p = token_idx * qp_stride_t + head_idx * qp_stride_h
 
         if nope_dim > 0:
             offs_n = tl.arange(0, BLOCK_N)[None, :]
-            safe_n = tl.minimum(offs_n, nope_dim - 1)
             n_mask = row_mask & (offs_n < nope_dim)
-            qn = tl.load(qn_ptr + src_base_n + safe_n * qn_stride_d, mask=n_mask, other=0)
-            tl.store(out_ptr + dst_base + safe_n, qn, mask=n_mask)
+            qn = tl.load(qn_ptr + src_base_n + offs_n * qn_stride_d, mask=n_mask, other=0)
+            tl.store(out_ptr + dst_base + offs_n, qn, mask=n_mask)
         if rope_dim > 0:
             offs_p = tl.arange(0, BLOCK_R)[None, :]
-            safe_p = tl.minimum(offs_p, rope_dim - 1)
             p_mask = row_mask & (offs_p < rope_dim)
-            qp = tl.load(qp_ptr + src_base_p + safe_p * qp_stride_d, mask=p_mask, other=0)
-            tl.store(out_ptr + dst_base + nope_dim + safe_p, qp, mask=p_mask)
+            qp = tl.load(qp_ptr + src_base_p + offs_p * qp_stride_d, mask=p_mask, other=0)
+            tl.store(out_ptr + dst_base + nope_dim + offs_p, qp, mask=p_mask)
 
 
 def prep_query_head_major(
@@ -136,7 +132,7 @@ def prep_query_head_major(
     init_device_properties_triton()
     num_vectorcore = get_vectorcore_num()
     block_rows = 8 if is_950() and num_tokens * num_heads >= 8 * num_vectorcore else 1
-    grid = (min(triton.cdiv(num_tokens * num_heads, block_rows), num_vectorcore),)
+    grid = (min(triton.cdiv(num_tokens, block_rows) * num_heads, num_vectorcore),)
 
     _q_gather_prep_head_major_kernel[grid](
         ql_nope,

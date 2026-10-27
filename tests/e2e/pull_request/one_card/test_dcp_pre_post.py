@@ -89,7 +89,16 @@ def test_local_candidate_selection_graph_replay():
 
 @pytest.mark.parametrize(
     "rows,heads,nope,rope",
-    [(0, 12, 512, 0), (1, 12, 512, 0), (17, 12, 512, 64), (65, 12, 129, 17), (129, 12, 512, 0), (7, 12, 0, 64)],
+    [
+        (0, 12, 512, 0),
+        (1, 12, 512, 0),
+        (17, 12, 512, 64),
+        (65, 12, 129, 17),
+        (129, 12, 512, 0),
+        (7, 12, 0, 64),
+        (1, 0, 512, 64),
+        (3, 12, 0, 0),
+    ],
 )
 @pytest.mark.parametrize("feature_stride", [1, 2])
 def test_query_prep_strided_views_and_graph_replay(rows, heads, nope, rope, feature_stride):
@@ -98,7 +107,7 @@ def test_query_prep_strided_views_and_graph_replay(rows, heads, nope, rope, feat
     expected = torch.cat((query, rope_query), -1).transpose(0, 1).contiguous()
     actual = prep_query_head_major(query, rope_query)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    if rows == 0:
+    if expected.numel() == 0:
         return
     for _ in range(3):
         prep_query_head_major(query, rope_query)
@@ -109,6 +118,14 @@ def test_query_prep_strided_views_and_graph_replay(rows, heads, nope, rope, feat
     graph.replay()
     torch.testing.assert_close(actual, torch.full_like(expected, 0.5), atol=0, rtol=0)
     graph.reset()
+
+
+@pytest.mark.parametrize("rows,nope,rope", [(1, 512, 0), (65, 129, 17)])
+def test_query_prep_broadcast_positional_heads(rows, nope, rope):
+    query = torch.randn(rows, 12, nope, dtype=torch.bfloat16, device="npu")
+    positional = torch.randn(rows, 1, rope, dtype=query.dtype, device="npu").expand(rows, 12, rope)
+    expected = torch.cat((query, positional), -1).transpose(0, 1).contiguous()
+    torch.testing.assert_close(prep_query_head_major(query, positional), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("local_rank", [None, 7])

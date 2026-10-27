@@ -83,30 +83,41 @@ def _pack_dcp_output_lse_batched_kernel(
     num_programs = tl.num_programs(0)
     d_offsets = tl.arange(0, BLOCK_D)[None, :]
 
-    for row_start in range(program_idx * BLOCK_ROWS, total_rows, num_programs * BLOCK_ROWS):
-        linear_idx = row_start + tl.arange(0, BLOCK_ROWS)[:, None]
-        row_mask = linear_idx < total_rows
+    if OUTPUT_HEAD_MAJOR:
+        num_tokens = total_rows // num_heads
+        token_tiles = tl.cdiv(num_tokens, BLOCK_ROWS)
+        tiles = token_tiles * num_heads
+    else:
+        tiles = tl.cdiv(total_rows, BLOCK_ROWS)
+    for tile in range(program_idx, tiles, num_programs):
         if OUTPUT_HEAD_MAJOR:
-            # Consecutive rows write consecutive [T, D+4] payload rows.
-            num_tokens = total_rows // num_heads
-            token_idx = (linear_idx % num_tokens).to(tl.int64)
-            head_idx = (linear_idx // num_tokens).to(tl.int64)
+            # Keep each tile inside one head so both copies have affine strides.
+            head_idx = (tile // token_tiles).to(tl.int64)
+            token_idx = (tile % token_tiles) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+            row_mask = token_idx < num_tokens
+            token_idx = token_idx.to(tl.int64)
         else:
+            linear_idx = tile * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+            row_mask = linear_idx < total_rows
             token_idx = (linear_idx // num_heads).to(tl.int64)
             head_idx = (linear_idx % num_heads).to(tl.int64)
 
-        if SCATTER_TOKENS:
-            rank_idx = token_idx // local_scatter_size
-            scatter_idx = token_idx % local_scatter_size
-            replicated_idx = head_idx
+        if OUTPUT_HEAD_MAJOR:
+            send_base = (head_idx * num_tokens + token_idx) * send_stride_replicated
         else:
-            rank_idx = head_idx // local_scatter_size
-            scatter_idx = head_idx % local_scatter_size
-            replicated_idx = token_idx
-
-        send_base = (
-            rank_idx * send_stride_rank + scatter_idx * send_stride_scatter + replicated_idx * send_stride_replicated
-        )
+            if SCATTER_TOKENS:
+                rank_idx = token_idx // local_scatter_size
+                scatter_idx = token_idx % local_scatter_size
+                replicated_idx = head_idx
+            else:
+                rank_idx = head_idx // local_scatter_size
+                scatter_idx = head_idx % local_scatter_size
+                replicated_idx = token_idx
+            send_base = (
+                rank_idx * send_stride_rank
+                + scatter_idx * send_stride_scatter
+                + replicated_idx * send_stride_replicated
+            )
         output_offsets = token_idx * output_stride_t + head_idx * output_stride_h + d_offsets * output_stride_d
         d_mask = (d_offsets < head_dim) & row_mask
         output = tl.load(output_ptr + output_offsets, mask=d_mask, other=0.0)

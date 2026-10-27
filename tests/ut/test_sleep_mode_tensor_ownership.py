@@ -82,7 +82,8 @@ def _make_indexer(
     mock_get_vllm_config.return_value.model_config.hf_config.model_type = "deepseek_v32"
     mock_get_vllm_config.return_value.parallel_config.prefill_context_parallel_size = 1
     mock_get_vllm_config.return_value.attention_config.indexer_kv_dtype = "int8"
-    indexer = AscendSFAIndexerBackend(_make_vllm_indexer(), qk_rope_head_dim=64)
+    with patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False):
+        indexer = AscendSFAIndexerBackend(_make_vllm_indexer(), qk_rope_head_dim=64)
     assert indexer.enable_sparse_li_c8
     return indexer
 
