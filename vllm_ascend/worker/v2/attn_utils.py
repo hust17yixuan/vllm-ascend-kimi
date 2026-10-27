@@ -201,10 +201,15 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
             )
 
 
-def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
+def get_kv_cache_spec(
+    vllm_config: VllmConfig,
+    *,
+    dspark_draft_layer_names: set[str] | None = None,
+) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
     from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 
+    draft_names = dspark_draft_layer_names or set()
     use_turboquant = vllm_config.cache_config.cache_dtype == TURBOQUANT_CACHE_DTYPE
     kv_cache_spec: dict[str, KVCacheSpec] = {}
     attention_layer_names: list[str] = []
@@ -292,11 +297,16 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                 dtype=dtype,
                 cache_dtype_str=cache_dtype_str,
                 cache_sparse_sfa_c8=cache_sparse_sfa_c8,
-                store_on_host=enable_sfa(vllm_config) and get_ascend_config().sparse_kv_offload_config.enabled,
+                store_on_host=(
+                    layer_name not in draft_names
+                    and enable_sfa(vllm_config)
+                    and get_ascend_config().sparse_kv_offload_config.enabled
+                ),
                 cache_sparse_sfa_turboquant=cache_sparse_sfa_turboquant,
                 non_causal_multi_token_decode=spec.non_causal_multi_token_decode,
                 model_version=model_version,
                 indexes_kv_by_block_stride=indexes_kv_by_block_stride,
+                is_dspark_draft=layer_name in draft_names,
                 **ratio_kwargs,
             )
         if isinstance(attn_module, DeepseekV32IndexerCache):
@@ -349,7 +359,11 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             from vllm_ascend.core.paired_sfa_cache import align_paired_sfa_cache
 
             kv_cache_spec.update(mamba_specs)
-            align_paired_sfa_cache(kv_cache_spec)
+            target_specs = {
+                name: spec for name, spec in kv_cache_spec.items() if not getattr(spec, "is_dspark_draft", False)
+            }
+            align_paired_sfa_cache(target_specs)
+            kv_cache_spec.update(target_specs)
             return kv_cache_spec
         _align_hybrid_attention_page_sizes(
             kv_cache_spec, minimum_page_size=max(spec.page_size_bytes for spec in mamba_specs.values())
@@ -1899,7 +1913,9 @@ def _reshape_kv_cache_v2(
                 kernel_block_size,
                 kv_cache_spec.num_kv_heads,
                 kv_cache_spec.head_size,
-                cache_dtype,
+                (kv_cache_spec.cache_dtype_str or "auto")
+                if getattr(kv_cache_spec, "is_dspark_draft", False)
+                else cache_dtype,
             )
             packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
             if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)) and (
