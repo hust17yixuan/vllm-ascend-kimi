@@ -136,3 +136,57 @@ def test_pack_from_softmax_statistics(tokens, heads, world, scatter_dim, dtype):
         atol=2e-5 if dtype == torch.float32 else 0.008,
         rtol=2e-5 if dtype == torch.float32 else 0.008,
     )
+
+
+@pytest.mark.parametrize("topk", [1, 31, 128, 257, 2048, 4096])
+def test_remap_preserves_large_integer_payloads(topk):
+    torch.manual_seed(41)
+    # Local indices exceed the exact FP32 integer range. Sort position keys,
+    # but preserve payload bits through the UB gather.
+    source = torch.randint(1 << 29, (1 << 30) + 10000, (9, 1, topk), dtype=torch.int64)
+    source[0] = -1
+    expected = torch.full_like(source, -1)
+    for row in range(9):
+        ids = source[row, 0]
+        own = (ids >= 0) & (ids % 8 == 7)
+        local = ids[own] // 8
+        expected[row, 0, : local.numel()] = local
+    data = torch.stack((source, source), -1).npu()[..., 1]
+    actual = remap_sparse_indices_triton(data, 8, 7, 1)
+    assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.parametrize("tokens,world,heads", [(1, 1, 12), (17, 2, 6), (129, 8, 12), (512, 8, 12)])
+@pytest.mark.parametrize("with_local", [False, True])
+def test_output_pack_and_combine_changed_graph_inputs(tokens, world, heads, with_local):
+    torch.manual_seed(43)
+    # Both feature and statistics strides differ from the timing fixtures.
+    partial = torch.randn(tokens, world * heads, 1024, dtype=torch.bfloat16, device="npu")[..., ::2]
+    maxima = torch.randn(world * heads, tokens, 2, device="npu").transpose(0, 1)[..., :1]
+    sums = torch.rand(world * heads, tokens, 2, device="npu").transpose(0, 1)[..., :1] + 0.25
+
+    def forward():
+        packed = pack_dcp_output_lse(partial, maxima, world, 1, softmax_sum=sums)
+        local_output = partial[:, :heads] if with_local else None
+        local_lse = maxima[:, :heads] + sums[:, :heads].log() if with_local else None
+        return packed, fused_dcp_lse_combine(packed, 512, 1, local_output=local_output, local_lse=local_lse)
+
+    for _ in range(3):
+        forward()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        packed, merged = forward()
+    for empty in (False, True, False):
+        maxima[0] = -torch.inf if empty else 1.0
+        partial[0] = torch.nan if empty else 0.5
+        graph.replay()
+        p = partial.cpu().view(tokens, world, heads, 512).permute(1, 2, 0, 3)
+        lse = (maxima.cpu() + sums.cpu().log()).view(tokens, world, heads).permute(1, 2, 0)
+        torch.testing.assert_close(packed[..., :512].cpu(), p, atol=0, rtol=0, equal_nan=True)
+        if with_local:
+            p, lse = torch.cat((p, p[:1]), 0), torch.cat((lse, lse[:1]), 0)
+        valid = torch.isfinite(lse)
+        weights = torch.nan_to_num(lse.softmax(0), nan=0.0)
+        expected = (torch.where(valid[..., None], p.float(), 0) * weights[..., None]).sum(0).transpose(0, 1)
+        torch.testing.assert_close(merged.cpu().float(), expected, atol=0.008, rtol=0.008)
+    graph.reset()

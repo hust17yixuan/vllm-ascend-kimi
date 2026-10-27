@@ -1,0 +1,116 @@
+# A5 DCP operator measurements
+
+Measured on 2026-10-27 using one managed Ascend950DT_9572 device (56 vector cores), CANN 9.2.1, torch 2.10.0+cpu with torch_npu 2.10.0.post7 and Triton 3.6.0. Paired vLLM: `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
+
+## Scope and method
+
+- Tokens: 4, 8, 16, 32, 64, 128, 256, 512. Kimi shapes: DCP8, 96 attention heads, value dimension 512, top-k 2048, cache interleave 768. Received buffers for eight ranks are constructed on one device; HCCL is excluded.
+- Candidate transport uses INT32 IDs and FP32 scores; attention output is BF16 and statistics are FP32 with head-major strides. Metadata covers B=min(T,16) and B=T. Sparse remapping also covers K=31/128/4096. Context/ID fixtures reach 1M positions.
+- Each of 109 distinct cases passes three eager comparisons and ten graph replays before timing. There are 218 measurements across eager and graph modes. Integer results are exact; decoded LSE uses atol=rtol=2e-6 and BF16 combine uses atol=rtol=0.008.
+- For each case, five warmup calls, then nine paired AB/BA samples of 20 calls. Graph mode also warms three replays. Tables use median NPU event duration divided by 20. Compilation and graph capture are excluded. Eager event intervals include host submission gaps; graph mode better represents the device execution path. Allocation requests remain inside the callable (graph replay reuses captured addresses).
+- Reference is the equivalent PyTorch operator sequence on NPU, not a single ATen kernel. `candidate_merge` retains two stable native FP32 sorts and gathers. `output_pack` at T>=128 combines a Triton encoder with native concatenation and transpose. These are labeled stages, not standalone fused kernels.
+- `output_pack_vs_prior` compares the same final packing implementation with externally computed `maximum + log(sum)` against accepting the two statistics directly. It is not a PyTorch-only reference or a comparison with an older Git revision.
+- Three complete final sweeps were run, including reverse token order. The last sweep uses the final dispatch threshold, preserving the scalar combine path at T=32. All 218 final ratios are >=1.00. The first sweep had a 0.028 us difference at T=4 candidate selection (0.996x); later sweeps were 1.001x/1.003x, so this point is effectively tied.
+
+Reproduce in an installed Ascend/vLLM environment with one visible device:
+
+```bash
+python benchmarks/dcp_triton_ops.py --output dcp-triton-ops.json
+python benchmarks/dcp_triton_ops.py --tokens 512 --only candidate_pack candidate_unpack remap_k2048 lse_encode output_pack output_combine --output profile.json --profile profile
+pytest -q tests/e2e/pull_request/one_card/test_dcp_pre_post.py
+```
+
+## Per-stage graph measurements
+
+Each cell is **PyTorch/reference us → candidate us (speedup)**. `metadata_b16` means B=min(T,16); `metadata_bT` means B=T. Their identical entries at T<=16 reuse the same measurement.
+
+| Stage | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `candidate_pack` | 27.34 → 7.56 (3.62x) | 29.42 → 7.76 (3.79x) | 32.30 → 7.76 (4.16x) | 32.59 → 7.72 (4.22x) | 34.94 → 7.74 (4.52x) | 40.03 → 7.72 (5.18x) | 50.77 → 9.54 (5.32x) | 64.47 → 16.20 (3.98x) |
+| `candidate_unpack` | 18.98 → 7.60 (2.50x) | 20.10 → 7.73 (2.60x) | 22.11 → 7.78 (2.84x) | 24.92 → 7.74 (3.22x) | 30.95 → 7.75 (4.00x) | 45.25 → 7.84 (5.77x) | 82.82 → 12.31 (6.73x) | 195.06 → 31.80 (6.13x) |
+| `candidate_select` | 7.79 → 7.76 (1.00x) | 8.74 → 7.71 (1.13x) | 9.63 → 7.75 (1.24x) | 10.04 → 7.72 (1.30x) | 10.73 → 7.71 (1.39x) | 12.05 → 7.73 (1.56x) | 12.79 → 7.76 (1.65x) | 15.36 → 7.78 (1.98x) |
+| `candidate_merge` | 70.14 → 45.62 (1.54x) | 76.79 → 51.17 (1.50x) | 98.35 → 70.47 (1.40x) | 147.34 → 115.25 (1.28x) | 255.11 → 213.19 (1.20x) | 381.50 → 328.65 (1.16x) | 659.64 → 561.90 (1.17x) | 1295.68 → 1112.59 (1.16x) |
+| `metadata_b16` | 21.64 → 7.73 (2.80x) | 21.62 → 7.71 (2.80x) | 21.84 → 7.80 (2.80x) | 22.56 → 7.75 (2.91x) | 22.72 → 7.74 (2.93x) | 23.32 → 7.77 (3.00x) | 25.11 → 7.71 (3.26x) | 26.97 → 7.76 (3.48x) |
+| `metadata_bT` | 21.64 → 7.73 (2.80x) | 21.62 → 7.71 (2.80x) | 21.84 → 7.80 (2.80x) | 22.47 → 7.78 (2.89x) | 22.66 → 7.72 (2.94x) | 23.26 → 7.80 (2.98x) | 26.00 → 7.75 (3.35x) | 28.22 → 7.78 (3.63x) |
+| `remap_k31` | 27.40 → 7.71 (3.56x) | 29.62 → 7.76 (3.82x) | 32.83 → 7.77 (4.22x) | 36.10 → 7.76 (4.65x) | 37.59 → 7.80 (4.82x) | 40.29 → 7.80 (5.16x) | 46.13 → 7.74 (5.96x) | 49.51 → 9.89 (5.00x) |
+| `remap_k128` | 32.44 → 7.76 (4.18x) | 33.84 → 7.70 (4.40x) | 34.90 → 7.74 (4.51x) | 38.82 → 7.77 (4.99x) | 45.94 → 7.78 (5.90x) | 49.59 → 7.71 (6.43x) | 56.48 → 7.74 (7.30x) | 60.77 → 10.99 (5.53x) |
+| `remap_k2048` | 45.80 → 9.48 (4.83x) | 49.20 → 9.57 (5.14x) | 55.44 → 9.74 (5.69x) | 59.90 → 10.15 (5.90x) | 68.07 → 18.23 (3.73x) | 79.77 → 26.13 (3.05x) | 104.11 → 41.68 (2.50x) | 139.41 → 80.35 (1.74x) |
+| `remap_k4096` | 53.01 → 18.19 (2.91x) | 59.09 → 18.27 (3.23x) | 63.16 → 18.46 (3.42x) | 68.66 → 19.08 (3.60x) | 85.04 → 36.16 (2.35x) | 111.22 → 52.60 (2.11x) | 147.00 → 85.53 (1.72x) | 229.82 → 167.46 (1.37x) |
+| `lse_encode` | 41.38 → 7.74 (5.35x) | 46.55 → 7.75 (6.00x) | 49.22 → 7.76 (6.35x) | 52.53 → 7.76 (6.77x) | 56.52 → 7.82 (7.23x) | 69.05 → 7.79 (8.87x) | 71.61 → 7.78 (9.20x) | 80.88 → 9.08 (8.91x) |
+| `output_pack` | 49.23 → 9.77 (5.04x) | 55.46 → 9.64 (5.75x) | 60.16 → 13.02 (4.62x) | 66.94 → 21.58 (3.10x) | 70.21 → 34.58 (2.03x) | 89.88 → 23.99 (3.75x) | 107.08 → 35.07 (3.05x) | 176.73 → 81.41 (2.17x) |
+| `output_combine` | 49.64 → 8.52 (5.83x) | 54.00 → 13.70 (3.94x) | 58.56 → 23.02 (2.54x) | 63.91 → 37.34 (1.71x) | 75.82 → 45.00 (1.68x) | 102.64 → 45.37 (2.26x) | 178.96 → 87.23 (2.05x) | 282.69 → 169.92 (1.66x) |
+| `output_pack_vs_prior` | 11.84 → 9.73 (1.22x) | 12.47 → 9.73 (1.28x) | 15.83 → 13.06 (1.21x) | 24.92 → 21.53 (1.16x) | 38.01 → 34.60 (1.10x) | 27.43 → 24.05 (1.14x) | 39.59 → 35.12 (1.13x) | 85.07 → 81.46 (1.04x) |
+
+## Per-stage eager measurements
+
+Same units and timing boundary as above. Host dispatch gaps are included.
+
+| Stage | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `candidate_pack` | 129.75 → 32.92 (3.94x) | 153.86 → 34.77 (4.43x) | 146.94 → 33.01 (4.45x) | 150.39 → 32.47 (4.63x) | 147.88 → 33.52 (4.41x) | 148.27 → 33.77 (4.39x) | 149.37 → 34.28 (4.36x) | 146.85 → 34.29 (4.28x) |
+| `candidate_unpack` | 57.14 → 33.70 (1.70x) | 65.82 → 35.72 (1.84x) | 65.05 → 34.17 (1.90x) | 65.26 → 34.32 (1.90x) | 65.45 → 35.19 (1.86x) | 72.77 → 36.62 (1.99x) | 84.35 → 35.95 (2.35x) | 195.51 → 34.62 (5.65x) |
+| `candidate_select` | 40.29 → 29.41 (1.37x) | 40.53 → 30.48 (1.33x) | 39.29 → 29.58 (1.33x) | 39.43 → 29.22 (1.35x) | 40.04 → 29.42 (1.36x) | 39.61 → 29.42 (1.35x) | 40.29 → 29.89 (1.35x) | 40.54 → 29.51 (1.37x) |
+| `candidate_merge` | 166.00 → 125.71 (1.32x) | 167.88 → 125.03 (1.34x) | 162.58 → 121.90 (1.33x) | 161.38 → 122.70 (1.32x) | 258.07 → 217.53 (1.19x) | 390.00 → 330.06 (1.18x) | 659.47 → 563.82 (1.17x) | 1296.76 → 1115.39 (1.16x) |
+| `metadata_b16` | 191.97 → 26.65 (7.20x) | 191.30 → 26.66 (7.18x) | 193.82 → 25.43 (7.62x) | 191.56 → 25.84 (7.41x) | 192.50 → 26.11 (7.37x) | 193.86 → 26.30 (7.37x) | 197.12 → 25.89 (7.61x) | 201.07 → 27.17 (7.40x) |
+| `metadata_bT` | 191.97 → 26.65 (7.20x) | 191.30 → 26.66 (7.18x) | 193.82 → 25.43 (7.62x) | 188.60 → 25.87 (7.29x) | 192.33 → 24.31 (7.91x) | 189.17 → 25.38 (7.45x) | 191.40 → 25.14 (7.61x) | 190.38 → 25.75 (7.39x) |
+| `remap_k31` | 232.93 → 36.46 (6.39x) | 235.04 → 36.36 (6.47x) | 229.33 → 34.35 (6.68x) | 239.88 → 35.72 (6.72x) | 236.27 → 34.55 (6.84x) | 236.72 → 35.67 (6.64x) | 237.86 → 34.76 (6.84x) | 236.15 → 36.42 (6.48x) |
+| `remap_k128` | 234.75 → 36.68 (6.40x) | 232.71 → 34.96 (6.66x) | 231.96 → 34.37 (6.75x) | 237.50 → 35.44 (6.70x) | 231.85 → 34.31 (6.76x) | 236.26 → 35.14 (6.72x) | 232.05 → 35.73 (6.50x) | 232.96 → 37.35 (6.24x) |
+| `remap_k2048` | 234.28 → 36.45 (6.43x) | 232.31 → 34.88 (6.66x) | 230.37 → 34.20 (6.74x) | 233.67 → 35.74 (6.54x) | 233.84 → 35.48 (6.59x) | 234.83 → 35.40 (6.63x) | 240.13 → 44.25 (5.43x) | 234.56 → 82.62 (2.84x) |
+| `remap_k4096` | 234.51 → 35.58 (6.59x) | 231.13 → 34.81 (6.64x) | 230.37 → 34.98 (6.59x) | 231.93 → 35.87 (6.47x) | 230.19 → 38.59 (5.96x) | 230.73 → 54.51 (4.23x) | 231.68 → 87.73 (2.64x) | 238.20 → 169.39 (1.41x) |
+| `lse_encode` | 312.05 → 33.82 (9.23x) | 316.18 → 34.24 (9.23x) | 303.17 → 32.59 (9.30x) | 310.85 → 33.56 (9.26x) | 312.49 → 32.39 (9.65x) | 310.68 → 32.74 (9.49x) | 315.91 → 33.05 (9.56x) | 308.54 → 34.24 (9.01x) |
+| `output_pack` | 341.61 → 49.40 (6.92x) | 339.74 → 50.06 (6.79x) | 328.60 → 47.04 (6.99x) | 340.58 → 47.34 (7.19x) | 340.65 → 49.17 (6.93x) | 337.43 → 70.48 (4.79x) | 339.30 → 69.93 (4.85x) | 344.50 → 80.80 (4.26x) |
+| `output_combine` | 206.59 → 43.10 (4.79x) | 207.53 → 42.96 (4.83x) | 205.67 → 42.37 (4.85x) | 201.58 → 43.34 (4.65x) | 206.22 → 48.75 (4.23x) | 207.81 → 48.98 (4.24x) | 209.43 → 90.36 (2.32x) | 294.00 → 174.94 (1.68x) |
+| `output_pack_vs_prior` | 67.74 → 44.86 (1.51x) | 69.32 → 45.92 (1.51x) | 66.56 → 44.01 (1.51x) | 67.59 → 44.25 (1.53x) | 68.92 → 45.17 (1.53x) | 86.47 → 66.89 (1.29x) | 86.25 → 66.63 (1.29x) | 88.19 → 77.86 (1.13x) |
+
+## Optimization evidence
+
+The starting code for this sweep was `daca18dbddcec605c363d3c133743dc220c13853`. These are graph medians for T=512; they compare two code states, separately from the PyTorch comparison above.
+
+| Stage | Starting code (us) | Final (us) | Speedup |
+| --- | ---: | ---: | ---: |
+| `candidate_pack` | 705.33 | 16.20 | 43.53x |
+| `candidate_unpack` | 589.71 | 31.80 | 18.54x |
+| `candidate_merge` | 1700.31 | 1112.59 | 1.53x |
+| `remap_k2048` | 267.72 | 80.35 | 3.33x |
+| `output_pack` | 358.21 | 81.41 | 4.40x |
+| `output_combine` | 545.76 | 169.92 | 3.21x |
+
+Candidate packing joins ID/score bits in UB and writes contiguous pairs; unpacking uses per-rank contiguous reads and UB splitting. Static strides simplify address generation. Sparse remapping sorts unique FP32 **position** keys and gathers INT32 payload bits, preserving original top-k order and IDs beyond FP32 integer precision.
+
+Output packing uses 32-row tiles for D=512 below 128 tokens. At larger token counts, the small Triton encoder fuses max/log/sum and exact BF16 transport fields, while native kernels move the wide output. Received-only attention combine uses 32-row tiles and streams ranks without multibuffering to bound UB; the local-contribution path keeps eight-row tiles. Smaller batches retain their measured faster dispatch.
+
+Level-1 profiling, T=512, medians over five calls (profiling overhead included; these durations are not used in the speedup tables):
+
+| Stage / kernel | us | Vector ratio | Scalar ratio | MTE2 ratio | MTE3 ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| candidate_pack-t512 / `_pack_candidates` | 16.29 | 0.890 | 0.695 | 0.592 | 0.459 |
+| candidate_unpack-t512 / `_unpack_candidates` | 33.84 | 0.350 | 0.274 | 0.862 | 0.600 |
+| lse_encode-t512 / `_encode_dcp_lse_kernel` | 8.95 | 0.779 | 0.190 | 0.001 | 0.047 |
+| output_combine-t512 / `_fused_dcp_lse_combine_batched_kernel` | 169.02 | 0.912 | 0.284 | 0.179 | 0.066 |
+| output_pack-t512 / `_encode_dcp_lse_kernel` | 11.38 | 0.782 | 0.122 | 0.001 | 0.060 |
+| output_pack-t512 / `aclnnCat_ConcatD_ConcatD` | 37.95 | 0.373 | 0.347 | 0.519 | 0.491 |
+| output_pack-t512 / `aclnnInplaceCopy_TransposeAiCore_Transpose` | 31.33 | 0.000 | 0.114 | 0.806 | 0.533 |
+| remap_k2048-t512 / `_remap_sort_a5` | 80.23 | 0.976 | 0.046 | 0.018 | 0.014 |
+
+The original pack was MTE3-dominated (ratio 0.996); unpack was Vector-dominated (0.997). The old K=2048 compaction used a scan kernel plus a scalar-heavy gather. The final remap uses one FP32 position-sort kernel. The final output pack has three kernels per call. All profiled kernels report zero Cube utilization. Pipeline ratios can overlap and must not be summed as time shares.
+
+The final profiler capture overlapped an external vLLM process that started after all three timed final sweeps had completed. Its pipeline counters are qualitative evidence only; no isolated profiler latency or overlap claim is made. The final timing JSON completed at 02:56:07 UTC (host clock), before the observed external worker started at 02:58:06 UTC.
+
+These data support reducing scattered memory movement and scalar address work. They do not establish CV or communication overlap: LI/SFA, projections, HCCL, cross-rank skew and concurrent memory contention are outside this sweep. The packed `[P,H_local,T,516]` wire layout is unchanged; eliminating the remaining transpose would require a matching producer/consumer layout contract and a new end-to-end measurement.
+
+## Correctness and limits
+
+- 41 A5 kernel tests passed, including nonfinite scores, exact tie order, metadata graph mutation, noncontiguous tensors, remap integer payloads above 2^24, and output graph replay with all-invalid contributions and optional local FIA output.
+- 101 existing single-card nightly DCP pack/combine cases and six deferred-combine unit tests also passed on the final code. The nightly dispatch assertions cover the encoding-plus-copy path.
+- The full matrix validates the exact four source hashes below. Performance combine cases have no separate local FIA contribution; the local-contribution variants are covered by correctness tests.
+- Candidate merge is benchmarked at all token counts as an isolated operation, but production selects packed candidate transport only for T<=16. Large-T merge numbers do not imply that the production routing was changed.
+- Full-layer/dummy-model and HCCL measurements in the PR were collected for the earlier implementation. This operator sweep does not refresh those end-to-end results. A2/A3 hardware is not measured here.
+
+## Source identity
+
+| Source under `vllm_ascend/ops/triton/` | SHA256 |
+| --- | --- |
+| `sharded_indexer.py` | `c6fd8ecbec6cdba1d4d0308ef6151eecd8964895519c69a155439ab03b3e6a64` |
+| `sparse_index_remap.py` | `1490ed4e74cb3c71b0c3ea7d2d54accb61492e106da6aeca3001d8e8b773f4ca` |
+| `dcp/dcp_a2a.py` | `85d92b5128c8a6a8172724e2a7f7bf716594d8fc7f662104ebdff344a74ca5ed` |
+| `dcp/dcp_a2a_batched.py` | `bcd1d80d5e5b84fc54749052eba6a74192bcc527b37c1ea227c125c054460fc3` |

@@ -21,11 +21,13 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.triton_utils import get_element
+from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op, get_element
+
+_a5_sort = _resolve_triton_ascend_op("sort")
 
 
 @triton.jit
-def _remap_sparse_indices_a5(
+def _remap_sort_a5(
     indices,
     output,
     K: tl.constexpr,
@@ -37,54 +39,17 @@ def _remap_sparse_indices_a5(
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK)
     idx = tl.load(indices + row * K + offsets, offsets < K, -1)
-    valid = (offsets < K) & (idx >= 0) & ((idx // INTERLEAVE) % WORLD == RANK)
-    local = idx // (WORLD * INTERLEAVE) * INTERLEAVE + idx % INTERLEAVE
-    positions = tl.cumsum(valid.to(tl.int32), 0) - 1
-    count = tl.sum(valid.to(tl.int32), 0)
-    # The two stores address disjoint regions: compacted values [0,count)
-    # and the invalid tail [count,K). No scratch or inter-program barrier.
-    tl.store(output + row * K + positions, local, valid)
-    tl.store(output + row * K + offsets, -1, (offsets >= count) & (offsets < K))
-
-
-@triton.jit
-def _remap_chunks_a5(
-    indices,
-    chunks,
-    counts,
-    K: tl.constexpr,
-    WORLD: tl.constexpr,
-    RANK: tl.constexpr,
-    INTERLEAVE: tl.constexpr,
-    CHUNKS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    chunk, row = tl.program_id(0), tl.program_id(1)
-    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
-    idx = tl.load(indices + row * K + offsets, offsets < K, -1)
-    valid = (offsets < K) & (idx >= 0) & ((idx // INTERLEAVE) % WORLD == RANK)
-    local = idx // (WORLD * INTERLEAVE) * INTERLEAVE + idx % INTERLEAVE
-    positions = tl.cumsum(valid.to(tl.int32), 0) - 1
-    count = tl.sum(valid.to(tl.int32), 0)
-    tl.store(chunks + (row * CHUNKS + chunk) * BLOCK + positions, local, valid)
-    tl.store(counts + row * CHUNKS + chunk, count)
-
-
-@triton.jit
-def _gather_chunks_a5(
-    chunks, counts, output, K: tl.constexpr, CHUNKS: tl.constexpr, BLOCK: tl.constexpr, COUNT_BLOCK: tl.constexpr
-):
-    chunk, row = tl.program_id(0), tl.program_id(1)
-    chunk_ids = tl.arange(0, COUNT_BLOCK)
-    sizes = tl.load(counts + row * CHUNKS + chunk_ids, chunk_ids < CHUNKS, 0)
-    start = tl.sum(tl.where(chunk_ids < chunk, sizes, 0), 0)
-    total = tl.sum(sizes, 0)
-    count = tl.load(counts + row * CHUNKS + chunk)
-    offsets = tl.arange(0, BLOCK)
-    value = tl.load(chunks + (row * CHUNKS + chunk) * BLOCK + offsets, offsets < count, 0)
-    tl.store(output + row * K + start + offsets, value, offsets < count)
-    tail = total + chunk * BLOCK + offsets
-    tl.store(output + row * K + tail, -1, tail < K)
+    block = idx // INTERLEAVE
+    owner = block - (block // WORLD) * WORLD
+    valid = (offsets < K) & (idx.to(tl.float32) >= 0) & (owner == RANK)
+    local = idx // (WORLD * INTERLEAVE) * INTERLEAVE + idx - block * INTERLEAVE
+    # Unique FP32 position keys preserve top-k order, including duplicate IDs.
+    # Only positions are converted numerically; index payloads travel as bits.
+    order = _a5_sort(tl.where(valid, offsets.to(tl.float32), float("inf")), descending=False)
+    lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
+    selected = tl.gather(local.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+    result = tl.where(order < float("inf"), selected, -1)
+    tl.store(output + row * K + offsets, result, offsets < K)
 
 
 @triton.jit(do_not_specialize=["topk_count", "dcp_size", "interleave_size", "dcp_rank"])
@@ -213,48 +178,19 @@ def remap_sparse_indices_triton(
     # be flattened to a 2D view and restored afterwards.
     indices = indices.view(rows, topk_count)
 
-    # Prefix compaction is restricted to Ascend 950. The existing two-pass
-    # implementation remains in use on A2/A3, where scans have known issues.
+    # A5 uses vector FP32 position sorting instead of scalar-lowered scans.
+    # The original two-pass implementation remains available on A2/A3.
     if is_950() and topk_count <= 4096:
         out = torch.empty_like(indices)
-        if topk_count <= 128:
-            _remap_sparse_indices_a5[(rows,)](
-                indices,
-                out,
-                topk_count,
-                dcp_size,
-                dcp_rank,
-                interleave_size,
-                next_power_of_2(topk_count),
-            )
-        else:
-            # A full-row scan serializes on current A5 compilers. Short scans
-            # run in parallel; the second pass uses bounded vector reductions
-            # over chunk counts, with disjoint compacted and padding stores.
-            block = 128
-            num_chunks = triton.cdiv(topk_count, block)
-            chunks = torch.empty((rows, num_chunks, block), dtype=indices.dtype, device=indices.device)
-            counts = torch.empty((rows, num_chunks), dtype=torch.int32, device=indices.device)
-            _remap_chunks_a5[(num_chunks, rows)](
-                indices,
-                chunks,
-                counts,
-                topk_count,
-                dcp_size,
-                dcp_rank,
-                interleave_size,
-                num_chunks,
-                block,
-            )
-            _gather_chunks_a5[(num_chunks, rows)](
-                chunks,
-                counts,
-                out,
-                topk_count,
-                num_chunks,
-                block,
-                next_power_of_2(num_chunks),
-            )
+        _remap_sort_a5[(rows,)](
+            indices,
+            out,
+            topk_count,
+            dcp_size,
+            dcp_rank,
+            interleave_size,
+            next_power_of_2(topk_count),
+        )
         out = out.view(orig_shape)
         return out if orig_dtype == torch.int32 else out.to(orig_dtype)
 

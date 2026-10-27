@@ -11,10 +11,10 @@ def _pack_candidates(
     indices,
     scores,
     packed,
-    index_row_stride,
-    score_row_stride,
-    index_col_stride,
-    score_col_stride,
+    index_row_stride: tl.constexpr,
+    score_row_stride: tl.constexpr,
+    index_col_stride: tl.constexpr,
+    score_col_stride: tl.constexpr,
     K: tl.constexpr,
     WORLD: tl.constexpr,
     RANK: tl.constexpr,
@@ -29,9 +29,10 @@ def _pack_candidates(
     global_id = local // INTERLEAVE * (WORLD * INTERLEAVE) + RANK * INTERLEAVE + local % INTERLEAVE
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
-    offset = (row * K + col) * 2
-    tl.store(packed + offset, global_id, col < K)
-    tl.store(packed + offset + 1, score.to(tl.int32, bitcast=True), col < K)
+    # Interleave in UB so the transport buffer uses one contiguous GM store.
+    pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (2 * BLOCK,))
+    lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
+    tl.store(packed + row * K * 2 + lanes, pair, lanes < 2 * K)
 
 
 @triton.jit
@@ -39,15 +40,20 @@ def _unpack_candidates(
     packed, id_keys, scores, ROWS: tl.constexpr, K: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr
 ):
     row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    source = ((col // K * ROWS + row) * K + col % K) * 2
-    idx = tl.load(packed + source, col < WORLD * K, -1)
-    score = tl.load(packed + source + 1, col < WORLD * K, 0).to(tl.float32, bitcast=True)
+    tiles = tl.cdiv(K, BLOCK)
+    rank = tl.program_id(1) // tiles
+    tile = tl.program_id(1) - rank * tiles
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    lanes = tile * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
+    source = (rank * ROWS + row) * (2 * K) + lanes
+    pair = tl.load(packed + source, lanes < K * 2, 0)
+    idx, bits = tl.split(tl.reshape(pair, (BLOCK, 2)))
+    score = bits.to(tl.float32, bitcast=True)
     # Model length is guarded at 2**24 by AscendSFAIndexer. Every valid ID
     # is therefore exact in the FP32 sort key; invalid entries sort last.
-    key = tl.where(idx >= 0, idx.to(tl.float32), float("inf"))
-    tl.store(id_keys + row * WORLD * K + col, key, col < WORLD * K)
-    tl.store(scores + row * WORLD * K + col, score, col < WORLD * K)
+    key = tl.where(idx.to(tl.float32) >= 0, idx.to(tl.float32), float("inf"))
+    tl.store(id_keys + row * WORLD * K + rank * K + col, key, col < K)
+    tl.store(scores + row * WORLD * K + rank * K + col, score, col < K)
 
 
 @triton.jit
@@ -97,7 +103,10 @@ def merge_packed_candidates(packed, rows: int, world_size: int, topk: int):
     count = world_size * local_k
     keys = torch.empty((rows, count), dtype=torch.float32, device=packed.device)
     values = torch.empty_like(keys)
-    _unpack_candidates[(rows, triton.cdiv(count, 256))](packed, keys, values, rows, local_k, world_size, 256)
+    block = min(2048, triton.next_power_of_2(local_k))
+    _unpack_candidates[(rows, world_size * triton.cdiv(local_k, block))](
+        packed, keys, values, rows, local_k, world_size, block
+    )
     sorted_keys, id_order = torch.sort(keys, dim=-1, stable=True)
     sorted_scores = torch.gather(values, -1, id_order)
     ordered_scores, score_order = torch.sort(sorted_scores, dim=-1, descending=True, stable=True)

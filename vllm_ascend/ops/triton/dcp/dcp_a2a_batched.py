@@ -9,6 +9,49 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _encode_dcp_lse_kernel(
+    maxima,
+    sums,
+    encoded,
+    MAX_T: tl.constexpr,
+    MAX_H: tl.constexpr,
+    SUM_T: tl.constexpr,
+    SUM_H: tl.constexpr,
+    ROWS: tl.constexpr,
+    HEADS: tl.constexpr,
+    FROM_STATS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    blocks = tl.cdiv(ROWS, BLOCK)
+    per_core = tl.cdiv(blocks, tl.num_programs(0))
+    begin = tl.program_id(0) * per_core
+    for tile in range(begin, tl.minimum(begin + per_core, blocks)):
+        row = tile * BLOCK + tl.arange(0, BLOCK)
+        token = row // HEADS
+        head = row - token * HEADS
+        lse = tl.load(maxima + token * MAX_T + head * MAX_H, row < ROWS, 0).to(tl.float32)
+        if FROM_STATS:
+            total = tl.load(sums + token * SUM_T + head * SUM_H, row < ROWS, 1).to(tl.float32)
+            lse += tl.log(total)
+        finite = tl.abs(lse) < float("inf")
+        nonzero = lse != 0.0
+        magnitude = tl.abs(lse)
+        safe = tl.where(finite & nonzero, magnitude, 1.0)
+        exponent = tl.minimum(tl.maximum(tl.floor(tl.log2(safe)), -126.0), 127.0)
+        exponent = tl.where(nonzero, exponent, 0.0)
+        significand = tl.where(finite & nonzero, magnitude * tl.exp2(23.0 - exponent), 0.0)
+        hi = tl.floor(significand / 65536.0)
+        remainder = significand - hi * 65536.0
+        mid = tl.floor(remainder / 256.0)
+        lo = remainder - mid * 256.0
+        code = tl.where(lse < 0.0, -(exponent + 128.0), exponent + 128.0)
+        code = tl.where(finite, code, 0.0)
+        values = tl.reshape(tl.join(tl.join(code, mid), tl.join(hi, lo)), (4 * BLOCK,))
+        offsets = tile * (4 * BLOCK) + tl.arange(0, 4 * BLOCK)
+        tl.store(encoded + offsets, values, offsets < 4 * ROWS)
+
+
+@triton.jit
 def _pack_dcp_output_lse_batched_kernel(
     output_ptr,
     lse_ptr,
@@ -141,8 +184,9 @@ def _fused_dcp_lse_combine_batched_kernel(
     DCP_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    HAS_LOCAL: tl.constexpr = True,
 ):
-    # The caller selects BF16, scatter-head, local-output, no-return-LSE cases.
+    # The caller selects BF16, scatter-head, no-return-LSE cases.
     # Each received row therefore ends with four packed LSE values.
     program_idx = tl.program_id(0)
     num_programs = tl.num_programs(0)
@@ -156,12 +200,15 @@ def _fused_dcp_lse_combine_batched_kernel(
 
         # Keep LSE state per row and one [BLOCK_ROWS, BLOCK_D] accumulator.
         # Stream ranks to avoid a [DCP_SIZE, BLOCK_ROWS, BLOCK_D] live buffer.
-        local_lse = tl.load(
-            local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h, mask=row_mask, other=0.0
-        ).to(tl.float32)
-        local_valid = (local_lse == local_lse) & (local_lse != float("inf")) & (local_lse != -float("inf"))
-        lse_max = tl.where(local_valid, local_lse, -float("inf"))
-        for rank_idx in tl.static_range(DCP_SIZE):
+        if HAS_LOCAL:
+            local_lse = tl.load(
+                local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h, mask=row_mask, other=0.0
+            ).to(tl.float32)
+            local_valid = (local_lse == local_lse) & (local_lse != float("inf")) & (local_lse != -float("inf"))
+            lse_max = tl.where(local_valid, local_lse, -float("inf"))
+        else:
+            lse_max = tl.full((BLOCK_ROWS, 1), -float("inf"), tl.float32)
+        for rank_idx in tl.range(0, DCP_SIZE, loop_unroll_factor=DCP_SIZE if HAS_LOCAL else 1):
             recv_base = (
                 rank_idx * recv_stride_rank + head_idx * recv_stride_scatter + token_idx * recv_stride_replicated
             )
@@ -188,10 +235,10 @@ def _fused_dcp_lse_combine_batched_kernel(
 
         any_valid_lse = lse_max != -float("inf")
         safe_lse_max = tl.where(any_valid_lse, lse_max, 0.0)
-        weight_sum = 0.0
+        weight_sum = tl.zeros((BLOCK_ROWS, 1), tl.float32)
         merged = tl.zeros([BLOCK_ROWS, BLOCK_D], dtype=tl.float32)
         d_mask = (d_offsets < head_dim) & row_mask
-        for rank_idx in tl.static_range(DCP_SIZE):
+        for rank_idx in tl.range(0, DCP_SIZE, loop_unroll_factor=DCP_SIZE if HAS_LOCAL else 1):
             recv_base = (
                 rank_idx * recv_stride_rank + head_idx * recv_stride_scatter + token_idx * recv_stride_replicated
             )
@@ -226,13 +273,14 @@ def _fused_dcp_lse_combine_batched_kernel(
             merged += partial_output * weight
             weight_sum += weight
 
-        local_weight = tl.where(local_valid, tl.exp(local_lse - safe_lse_max), 0.0)
-        local_offsets = (
-            token_idx * local_output_stride_t + head_idx * local_output_stride_h + d_offsets * local_output_stride_d
-        )
-        local_output = tl.load(local_output_ptr + local_offsets, mask=d_mask, other=0.0).to(tl.float32)
-        merged += tl.where(local_valid, local_output, 0.0) * local_weight
-        weight_sum += local_weight
+        if HAS_LOCAL:
+            local_weight = tl.where(local_valid, tl.exp(local_lse - safe_lse_max), 0.0)
+            local_offsets = (
+                token_idx * local_output_stride_t + head_idx * local_output_stride_h + d_offsets * local_output_stride_d
+            )
+            local_output = tl.load(local_output_ptr + local_offsets, mask=d_mask, other=0.0).to(tl.float32)
+            merged += tl.where(local_valid, local_output, 0.0) * local_weight
+            weight_sum += local_weight
 
         denominator = tl.where(weight_sum > 0.0, weight_sum, 1.0)
         merged /= denominator
