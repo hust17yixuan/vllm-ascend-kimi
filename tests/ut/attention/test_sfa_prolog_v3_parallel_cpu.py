@@ -255,6 +255,21 @@ def test_rope_model_still_receives_position_inputs(runtime):
     torch.testing.assert_close(args["rope_sin"], sin.view(2, 64))
 
 
+def test_nope_pd_tail_layout_must_match_on_both_roles():
+    # The deployed identity-RoPE kernel deinterleaves even/odd coordinates;
+    # doRope=false writes the raw projection. A common permutation preserves
+    # scores, but an old P cache cannot be consumed by a new raw-tail D query.
+    query = torch.arange(64, dtype=torch.float32)
+    key = query.square()
+    permutation = torch.cat((torch.arange(0, 64, 2), torch.arange(1, 64, 2)))
+    old_query, old_key = query[permutation], key[permutation]
+    torch.testing.assert_close(old_query @ old_key, query @ key, rtol=0, atol=0)
+    assert not torch.equal(query @ old_key, query @ key)
+    inverse = torch.argsort(permutation)
+    torch.testing.assert_close(old_query[inverse], query, rtol=0, atol=0)
+    torch.testing.assert_close(old_key[inverse], key, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("use_rope", [False, True])
 def test_native_q_and_k_tail_rotation_follows_model_flag(runtime, use_rope):
     impl = make_impl(runtime)

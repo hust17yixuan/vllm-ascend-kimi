@@ -35,6 +35,12 @@ score = dot(q_absorbed_512, kv_latent_512) + dot(q_tail_64, k_tail_64)
 跳过 `npu_interleave_rope`。融合路径传 `rope_sin=None, rope_cos=None`。
 普通 RoPE 模型仍传位置表并执行旋转。
 
+**PD 部署必须同时更新并重启 P/D，不能复用旧版本缓存。** 安装版旧 V3
+即使传 `cos=1,sin=0`，仍把 tail 排成偶数维在前、奇数维在后；这不是
+逐元素 identity。新 `doRope=false` 直接输出原始顺序。两端共同重排保持
+点积不变，但旧 P 的 K-tail 与新 D 的 Q-tail 混配会改变注意力打分。
+新版本 P/D 都使用原始顺序，packed K-tail 的 byte 范围仍为 `[512:640]`。
+
 V3 使用既有 NZ 权重与 MX scale，参数为 `weight_quant_mode=3`、
 `kv_cache_quant_mode=3`、`query_quant_mode=0`、`ckvkr_repo_mode=1`、
 `quant_scale_repo_mode=1`、`tile_size=128`。返回的量化 `q_c [T,1536]`
@@ -85,7 +91,7 @@ python -m pytest -p no:cacheprovider --confcutdir=tests/ut/attention \
   tests/ut/attention/test_sfa_prolog_v3_parallel_cpu.py -q
 ```
 
-- 58 项通过：8 个 DCP owner、全负 slots 但 Q 有效、跨页和 cache 哨兵、
+- 59 项通过：8 个 DCP owner、全负 slots 但 Q 有效、跨页和 cache 哨兵、
   新调度步 slots 更新、无暂存直写、TND 交换、PCP+DCP receiver slots、
   NoPE tail 保留、RoPE 模型不变、合法 view 与非法 stride、早期 Q gather。
 - 179 容器完整相关 CPU suites：422 passed，11 failed；11 个失败均在
@@ -93,6 +99,10 @@ python -m pytest -p no:cacheprovider --confcutdir=tests/ut/attention \
 - 真实安装版 CANN Meta 检查：T=8/32、N=12/96、PA/TND 的8种组合通过，
   Q/tail/q_c/scale shape 与 dtype 正确，单边 sin/cos 被拒绝。
 - CANN host C++ 扩展编译/加载成功，结束时 `npu_initialized=false`。
+- 183 的真实 NPU 单算子对照：layer 3 真实权重、T=8/32、N=12 下，Q、
+  query_norm、scale 严格一致；对旧 tail 做逆排列后逐字节一致，且新 tail
+  与独立原生 `npu_quant_matmul` 投影严格一致。负 slots、全负 slots、
+  127/128 与 255/256 页界写入、未选 cache 哨兵均通过。此项未计时。
 
-上述 CPU/Meta 证据不验证设备数值、真实多 rank 通信或 ACLGraph replay。
-后续两机减层 PD 验证及 2 秒 profiling 记录于任务验收报告。
+CPU/Meta 检查与上述单算子对照不替代真实多 rank 通信或 ACLGraph replay。
+两机减层 PD 验证及 2 秒 profiling 记录于任务验收报告。
