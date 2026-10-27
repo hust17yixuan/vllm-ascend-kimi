@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_tp_group
+from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -36,6 +36,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
 )
+from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
@@ -220,10 +221,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
         self._dsa_cp_active = enable_dsa_cp()
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
+        self._local_topk = False
         self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
+            self._local_topk = use_local_topk_output(
+                self._sharded_dcp,
+                get_pcp_group().world_size,
+                self._dsa_cp_active,
+                turboquant=get_ascend_config().enable_sparse_sfa_turboquant,
+            )
             if get_current_vllm_config().model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
                 raise ValueError("Sharded QLI's AiCore ID comparator supports at most 2**24 tokens.")
             text_config = get_current_vllm_config().model_config.hf_text_config
@@ -538,7 +546,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 indexer_metadata.local_visible_lengths,
                 topk=self.topk_tokens,
             )
-            return distributed_topk(indices, scores, get_dcp_group(), self.topk_tokens, self._dcp_interleave)
+            return distributed_topk(
+                indices,
+                scores,
+                get_dcp_group(),
+                self.topk_tokens,
+                self._dcp_interleave,
+                return_local=self._local_topk,
+            )
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,

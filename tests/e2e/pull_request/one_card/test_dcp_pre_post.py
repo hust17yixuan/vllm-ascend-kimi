@@ -18,6 +18,7 @@ from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_lengths,
     merge_packed_candidates,
     pack_local_candidates,
+    select_local_candidates,
 )
 from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
 
@@ -54,6 +55,35 @@ def test_candidate_transport(rows, world, interleave, topk, equal_scores):
     expected = merge_topk_candidates(torch.cat(ids, -1), torch.cat(values, -1), topk)
     actual = merge_packed_candidates(torch.cat(packed, 0), rows, world, topk)
     assert torch.equal(actual.cpu(), expected)
+    native_ids, native_scores = torch.cat(ids, -1).npu(), torch.cat(values, -1).npu()
+    for rank in range(world):
+        local = merge_packed_candidates(torch.cat(packed, 0), rows, world, topk, local_rank=rank, interleave=interleave)
+        reference = remap_sparse_indices_triton(actual, world, rank, interleave)
+        assert torch.equal(local.cpu(), reference.cpu())
+        native_local = merge_topk_candidates(
+            native_ids, native_scores, topk, local_rank=rank, world_size=world, interleave=interleave
+        )
+        assert torch.equal(native_local.cpu(), reference.cpu())
+
+
+def test_local_candidate_selection_graph_replay():
+    ids = torch.arange(2048, dtype=torch.int32, device="npu").reshape(1, 1, -1)
+    scores = torch.ones_like(ids, dtype=torch.float32)
+    for _ in range(3):
+        select_local_candidates(ids, scores, 8, 7, 128)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = select_local_candidates(ids, scores, 8, 7, 128)
+    for value in (-1, 7 * 128, 0):
+        ids.fill_(value)
+        graph.replay()
+        expected = remap_sparse_indices_triton(ids, 8, 7, 128)
+        assert torch.equal(actual.cpu(), expected.cpu())
+    ids.fill_(7 * 128)
+    scores.fill_(torch.nan)
+    graph.replay()
+    assert (actual.cpu() == -1).all()
+    graph.reset()
 
 
 @pytest.mark.parametrize("world,interleave", [(2, 1), (8, 128), (8, 768)])

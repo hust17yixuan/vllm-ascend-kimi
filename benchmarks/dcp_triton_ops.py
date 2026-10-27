@@ -136,6 +136,14 @@ def cases(rows):
         lambda: merge_topk_candidates(global_ids, values[:, None], topk),
         "exact",
     )
+    yield (
+        "candidate_merge_local",
+        lambda: si.merge_packed_candidates(gathered, rows, world, topk, local_rank=7, interleave=interleave),
+        lambda: remap_sparse_indices_triton(
+            si.merge_packed_candidates(gathered, rows, world, topk), world, 7, interleave
+        ),
+        "exact",
+    )
 
     for requests in sorted({min(rows, 16), rows}):
         seq = torch.full((requests,), 1048576, dtype=torch.int32, device="npu")

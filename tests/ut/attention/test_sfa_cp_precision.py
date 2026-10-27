@@ -36,6 +36,41 @@ def test_sfa_dcp_sparse_indices_are_compacted_per_owner_rank() -> None:
     )
 
 
+@pytest.mark.parametrize("local_output", [False, True])
+def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
+    from vllm_ascend.attention.context_parallel import sfa_cp
+
+    impl = _make_impl(rank=0)
+    impl._local_topk = local_output
+    impl._sharded_indexer = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.dcp_group = SimpleNamespace()
+    impl.topk_indices_buffer = torch.full((1, 8), -1, dtype=torch.int32)
+    global_ids = torch.tensor([[[0, 2, 1, 3, 4, 6, -1, 5]]], dtype=torch.int32)
+    expected = impl._remap_sparse_indices(global_ids)
+    impl._update_indexcache_topk_indices(expected if local_output else global_ids)
+    shared = impl._get_indexcache_topk_indices(1)
+    metadata = SimpleNamespace(dcp_context=SimpleNamespace(gather_context=object(), seq_lens=None, block_table=None))
+    output = torch.ones(1, 2, 4)
+    with (
+        patch.object(impl, "_has_prefill", return_value=False),
+        patch.object(impl, "_finish_dcp_gather", return_value=(None, None)),
+        patch.object(impl, "_remap_sparse_indices", wraps=impl._remap_sparse_indices) as remap,
+        patch.object(
+            sfa_cp.DeviceOperator,
+            "execute_sparse_flash_attention_process",
+            return_value=(output, torch.zeros(2, 1, 1), torch.ones(2, 1, 1)),
+        ) as execute,
+        patch.object(sfa_cp, "is_950", return_value=False),
+        patch.object(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", return_value=False),
+        patch.object(impl, "_merge_dcp_outputs", return_value=output),
+    ):
+        actual = impl._execute_sparse_flash_attention_process(None, None, (), shared, metadata, None, None)
+    assert actual is output
+    assert remap.call_count == int(not local_output)
+    assert torch.equal(execute.call_args.args[4], expected)
+
+
 @patch("torch.ops.vllm.dcp_a2a_fused")
 def test_sfa_dcp_routes_native_output_merge_to_custom_op(fused_a2a) -> None:
     impl = _make_impl(rank=1)

@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.sparse_index_remap import _a5_sort
+
 
 @triton.jit
 def _pack_candidates(
@@ -64,6 +66,9 @@ def _select_candidates(
     N: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    WORLD: tl.constexpr = 1,
+    RANK: tl.constexpr = -1,
+    INTERLEAVE: tl.constexpr = 1,
 ):
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -72,7 +77,38 @@ def _select_candidates(
     valid = tl.abs(score) < float("inf")
     # Avoid converting the invalid +inf sentinel to an integer.
     result = tl.where(valid, idx, -1).to(tl.int32)
+    if RANK >= 0:
+        # Global score/ID selection is already complete. Sort unique position
+        # keys only to compact this owner's winners without reordering ties.
+        owner = (result // INTERLEAVE) % WORLD
+        keep = (col < K) & valid & (result >= 0) & (owner == RANK)
+        local = result // (WORLD * INTERLEAVE) * INTERLEAVE + result % INTERLEAVE
+        order = _a5_sort(tl.where(keep, col.to(tl.float32), float("inf")), descending=False)
+        lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
+        selected = tl.gather(local.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+        result = tl.where(order < float("inf"), selected, -1)
     tl.store(output + row * K + col, result, col < K)
+
+
+def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int):
+    """Fuse final score masking, local remap and stable compaction on A5."""
+    output = torch.empty_like(indices, dtype=torch.int32)
+    if indices.numel() == 0:
+        return output
+    topk = indices.shape[-1]
+    rows = indices.numel() // topk
+    _select_candidates[(rows, 1)](
+        indices,
+        scores,
+        output,
+        scores.numel() // rows,
+        topk,
+        triton.next_power_of_2(topk),
+        WORLD=world_size,
+        RANK=rank,
+        INTERLEAVE=interleave,
+    )
+    return output
 
 
 def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int):
@@ -97,7 +133,9 @@ def pack_local_candidates(indices, scores, world_size: int, rank: int, interleav
     return packed
 
 
-def merge_packed_candidates(packed, rows: int, world_size: int, topk: int):
+def merge_packed_candidates(
+    packed, rows: int, world_size: int, topk: int, *, local_rank: int | None = None, interleave: int = 1
+):
     """Keep the reference's stable score/ID comparator, fusing its gathers."""
     local_k = packed.shape[1]
     count = world_size * local_k
@@ -114,6 +152,10 @@ def merge_packed_candidates(packed, rows: int, world_size: int, topk: int):
     # indices in Triton. The native gather vectorizes the remaining lookup;
     # the final kernel only reads contiguous IDs and comparator scores.
     selected_keys = torch.gather(sorted_keys, -1, score_order[:, :topk])
+    if local_rank is not None:
+        return select_local_candidates(selected_keys, ordered_scores, world_size, local_rank, interleave).view(
+            rows, 1, topk
+        )
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device)
     _select_candidates[(rows, triton.cdiv(topk, 256))](
         selected_keys,
