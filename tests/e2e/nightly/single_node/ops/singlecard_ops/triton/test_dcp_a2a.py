@@ -106,10 +106,8 @@ def _check_a5_batching_case(
 
             return tracked_launch
 
-    encode_spy = LaunchSpy(dcp_a2a._encode_dcp_lse_kernel)
     pack_spy = LaunchSpy(dcp_a2a._pack_dcp_output_lse_batched_kernel)
     combine_spy = LaunchSpy(dcp_a2a._fused_dcp_lse_combine_batched_kernel)
-    monkeypatch.setattr(dcp_a2a, "_encode_dcp_lse_kernel", encode_spy)
     monkeypatch.setattr(dcp_a2a, "_pack_dcp_output_lse_batched_kernel", pack_spy)
     monkeypatch.setattr(dcp_a2a, "_fused_dcp_lse_combine_batched_kernel", combine_spy)
     monkeypatch.setattr(dcp_a2a, "is_950", lambda: True)
@@ -128,11 +126,11 @@ def _check_a5_batching_case(
     decoded_lse = torch.where(exponent_code < 0, -1.0, 1.0) * significand * torch.exp2(exponent_code.abs() - 151)
     expected_lse = lse.reshape(num_tokens, dcp_size, local_heads, 1).permute(1, 2, 0, 3)
     torch.testing.assert_close(decoded_lse, expected_lse, atol=1e-2, rtol=1e-2)
-    expected_encode = head_dim == 512 and num_tokens >= 128
     expected_pack_batch = (
-        not expected_encode and output_stride == 1 and head_dim <= 2048 and num_tokens * num_heads >= 8 * vector_cores
+        head_dim <= 2048
+        and num_tokens * num_heads >= 8 * vector_cores
+        and (output_stride == 1 or (head_dim == 512 and num_tokens >= 128))
     )
-    assert encode_spy.calls == int(expected_encode)
     assert pack_spy.calls == int(expected_pack_batch)
     if run_combine:
         torch.testing.assert_close(batched_combined, scalar_combined, atol=2e-2, rtol=2e-2)

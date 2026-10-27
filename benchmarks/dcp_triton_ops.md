@@ -1,5 +1,20 @@
 # A5 DCP operator measurements
 
+The tables below record baseline revision `9fbf2ad20633492099a6fd66ed0e534363e4c895`.
+They do not validate the newer Triton-only routing, output-buffer or head-major
+pack changes. Their performance remains pending approved A5 execution.
+
+New comparison stages are `candidate_merge_tiled_vs_native` (post-exchange
+64-row packed merge versus the prior native tiled merge plus remap),
+`output_pack_vs_hybrid` (direct packing versus encoder/cat/transpose for T>=128),
+and `query_gather_prep`. Candidate exchange packing and HCCL are excluded from
+the tiled-merge comparison. The existing full-matrix validation runs before
+timing; boundary sizes now support one token and uneven request lengths.
+
+```bash
+python benchmarks/dcp_triton_ops.py --tokens 1 16 17 64 65 127 128 129 256 512 --only candidate_merge_tiled_vs_native output_pack_vs_hybrid query_gather_prep --output triton-only.json
+```
+
 Measured on 2026-10-27 using one managed Ascend950DT_9572 device (56 vector cores), CANN 9.2.1, torch 2.10.0+cpu with torch_npu 2.10.0.post7 and Triton 3.6.0. Paired vLLM: `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
 
 ## Scope and method

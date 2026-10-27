@@ -30,6 +30,7 @@ from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine, pack_dcp_o
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
     _encode_dcp_lse_kernel,
 )
+from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -144,15 +145,53 @@ def cases(rows):
         ),
         "exact",
     )
+    packed_tiles = [
+        gathered.view(world, rows, topk, 2)[:, start : start + 64].reshape(-1, topk, 2).contiguous()
+        for start in range(0, rows, 64)
+    ]
+
+    def tiled_merge():
+        out = torch.empty((rows, 1, topk), dtype=torch.int32, device="npu")
+        for start, tile in zip(range(0, rows, 64), packed_tiles):
+            si.merge_packed_candidates(
+                tile,
+                out[start : start + 64].shape[0],
+                world,
+                topk,
+                local_rank=7,
+                interleave=interleave,
+                out=out[start : start + 64],
+            )
+        return out
+
+    def native_merge_reference():
+        merged = torch.cat(
+            [
+                merge_topk_candidates(global_ids[start : start + 64], values[start : start + 64, None], topk)
+                for start in range(0, rows, 64)
+            ],
+            0,
+        )
+        return remap_sparse_indices_triton(merged, world, 7, interleave)
+
+    yield "candidate_merge_tiled_vs_native", tiled_merge, native_merge_reference, "exact"
+    query = torch.randn(rows, 12, 512, dtype=torch.bfloat16, device="npu")
+    rope = query[..., :0]
+    yield (
+        "query_gather_prep",
+        lambda: prep_query_head_major(query, rope),
+        lambda: torch.cat((query, rope), -1).transpose(0, 1).contiguous(),
+        "exact",
+    )
 
     for requests in sorted({min(rows, 16), rows}):
         seq = torch.full((requests,), 1048576, dtype=torch.int32, device="npu")
-        ends = torch.arange(1, requests + 1, dtype=torch.int32, device="npu") * (rows // requests)
+        ends = torch.arange(1, requests + 1, dtype=torch.int32, device="npu") * rows // requests
         key_out = torch.empty_like(seq)
         visible_out = torch.empty((rows, 1), dtype=torch.int32, device="npu")
         row_ids = torch.arange(rows, dtype=torch.int32, device="npu")
         # Request IDs are precomputed metadata in the existing torch path.
-        request_ids = (row_ids // (rows // requests)).long()
+        request_ids = torch.searchsorted(ends, row_ids, right=True).long()
 
         def metadata(seq=seq, ends=ends, key_out=key_out, visible_out=visible_out):
             si.build_local_lengths(seq, ends, key_out, visible_out, world, 7, interleave)
@@ -170,7 +209,8 @@ def cases(rows):
     for count in (31, 128, 2048, 4096):
         indices = torch.randint(0, 1048576, (rows, 1, count), dtype=torch.int32, device="npu")
         indices[0] = -1
-        indices[1, :, : count // 2] = 7 * interleave
+        if rows > 1:
+            indices[1, :, : count // 2] = 7 * interleave
         order = torch.arange(count, dtype=torch.float32, device="npu")
         yield (
             f"remap_k{count}",
@@ -197,6 +237,13 @@ def cases(rows):
     yield "lse_encode", encode, lambda: torch_encode_lse(maximum, total), "lse"
     packed_fn = lambda: pack_dcp_output_lse(output, maximum, world, 1, softmax_sum=total)
     yield "output_pack", packed_fn, lambda: torch_output_pack(output, maximum, total), "pack"
+    if rows >= 128:
+        yield (
+            "output_pack_vs_hybrid",
+            packed_fn,
+            lambda: torch.cat((output, encode()), -1).view(rows, world, 12, 516).permute(1, 2, 0, 3).contiguous(),
+            "pack",
+        )
     yield (
         "output_pack_vs_prior",
         packed_fn,
@@ -297,7 +344,13 @@ def main():
     args = parser.parse_args()
     torch.npu.set_device(0)
     root = Path(__file__).resolve().parents[1]
-    paths = ["sharded_indexer.py", "sparse_index_remap.py", "dcp/dcp_a2a.py", "dcp/dcp_a2a_batched.py"]
+    paths = [
+        "sharded_indexer.py",
+        "sparse_index_remap.py",
+        "query_gather_prep.py",
+        "dcp/dcp_a2a.py",
+        "dcp/dcp_a2a_batched.py",
+    ]
     hashes = {p: hashlib.sha256((root / "vllm_ascend/ops/triton" / p).read_bytes()).hexdigest() for p in paths}
     result = dict(
         torch=torch.__version__,

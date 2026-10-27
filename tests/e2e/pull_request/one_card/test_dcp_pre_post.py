@@ -14,6 +14,7 @@ from vllm_ascend.attention.context_parallel.sharded_indexer import (
 )
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine, pack_dcp_output_lse
+from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_lengths,
     merge_packed_candidates,
@@ -84,6 +85,48 @@ def test_local_candidate_selection_graph_replay():
     graph.replay()
     assert (actual.cpu() == -1).all()
     graph.reset()
+
+
+@pytest.mark.parametrize(
+    "rows,heads,nope,rope",
+    [(0, 12, 512, 0), (1, 12, 512, 0), (17, 12, 512, 64), (65, 12, 129, 17), (129, 12, 512, 0), (7, 12, 0, 64)],
+)
+@pytest.mark.parametrize("feature_stride", [1, 2])
+def test_query_prep_strided_views_and_graph_replay(rows, heads, nope, rope, feature_stride):
+    backing = torch.randn(rows, heads, (nope + rope) * feature_stride, dtype=torch.bfloat16, device="npu")
+    query, rope_query = backing[..., ::feature_stride].split((nope, rope), -1)
+    expected = torch.cat((query, rope_query), -1).transpose(0, 1).contiguous()
+    actual = prep_query_head_major(query, rope_query)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    if rows == 0:
+        return
+    for _ in range(3):
+        prep_query_head_major(query, rope_query)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = prep_query_head_major(query, rope_query)
+    backing.fill_(0.5)
+    graph.replay()
+    torch.testing.assert_close(actual, torch.full_like(expected, 0.5), atol=0, rtol=0)
+    graph.reset()
+
+
+@pytest.mark.parametrize("local_rank", [None, 7])
+def test_candidate_merge_writes_supplied_output_slice(local_rank):
+    rows, world, topk, interleave = 17, 8, 2048, 768
+    ids = torch.randint(0, 131072, (rows, 1, topk), dtype=torch.int32, device="npu")
+    scores = torch.randn_like(ids, dtype=torch.float32)
+    packed = torch.cat([pack_local_candidates(ids, scores, world, rank, interleave) for rank in range(world)], 0)
+    global_ids = merge_packed_candidates(packed, rows, world, topk)
+    expected = (
+        global_ids if local_rank is None else remap_sparse_indices_triton(global_ids, world, local_rank, interleave)
+    )
+    storage = torch.full((rows + 2, 1, topk), -123, dtype=torch.int32, device="npu")
+    out = storage[1:-1]
+    actual = merge_packed_candidates(packed, rows, world, topk, local_rank=local_rank, interleave=interleave, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert (storage[[0, -1]].cpu() == -123).all()
 
 
 @pytest.mark.parametrize("world,interleave", [(2, 1), (8, 128), (8, 768)])
@@ -166,6 +209,14 @@ def test_pack_from_softmax_statistics(tokens, heads, world, scatter_dim, dtype):
         atol=2e-5 if dtype == torch.float32 else 0.008,
         rtol=2e-5 if dtype == torch.float32 else 0.008,
     )
+
+
+@pytest.mark.parametrize("rows", [0, 17])
+def test_local_lengths_empty_requests(rows):
+    empty = torch.empty(0, dtype=torch.int32, device="npu")
+    visible = torch.full((rows, 1), 123, dtype=torch.int32, device="npu")
+    build_local_lengths(empty, empty, empty, visible, 8, 7, 768)
+    assert (visible.cpu() == 0).all()
 
 
 @pytest.mark.parametrize("topk", [1, 31, 128, 257, 2048, 4096])

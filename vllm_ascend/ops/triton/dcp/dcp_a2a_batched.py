@@ -77,6 +77,7 @@ def _pack_dcp_output_lse_batched_kernel(
     FROM_STATS: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    OUTPUT_HEAD_MAJOR: tl.constexpr = False,
 ):
     program_idx = tl.program_id(0)
     num_programs = tl.num_programs(0)
@@ -85,8 +86,14 @@ def _pack_dcp_output_lse_batched_kernel(
     for row_start in range(program_idx * BLOCK_ROWS, total_rows, num_programs * BLOCK_ROWS):
         linear_idx = row_start + tl.arange(0, BLOCK_ROWS)[:, None]
         row_mask = linear_idx < total_rows
-        token_idx = (linear_idx // num_heads).to(tl.int64)
-        head_idx = (linear_idx % num_heads).to(tl.int64)
+        if OUTPUT_HEAD_MAJOR:
+            # Consecutive rows write consecutive [T, D+4] payload rows.
+            num_tokens = total_rows // num_heads
+            token_idx = (linear_idx % num_tokens).to(tl.int64)
+            head_idx = (linear_idx // num_tokens).to(tl.int64)
+        else:
+            token_idx = (linear_idx // num_heads).to(tl.int64)
+            head_idx = (linear_idx % num_heads).to(tl.int64)
 
         if SCATTER_TOKENS:
             rank_idx = token_idx // local_scatter_size

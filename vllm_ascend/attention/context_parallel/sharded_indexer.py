@@ -59,43 +59,26 @@ def merge_topk_candidates(
 
 
 def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
-    # A5 measurements favor the packed transport for short decode batches.
-    # Larger tiles retain the native gather path, whose vectorized indexing
-    # is faster for Kimi's 8 x 2048 candidate matrix.
-    if getattr(indices, "is_npu", False) and indices.ndim == 3 and indices.shape[1] == 1 and indices.shape[0] <= 16:
-        from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
+    from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
 
-        rows = indices.shape[0]
-        if rows == 0:
-            return indices
-        packed = pack_local_candidates(indices, scores, group.world_size, group.rank_in_group, interleave)
-        gathered = group.all_gather(packed, dim=0)
-        return merge_packed_candidates(
-            gathered,
-            rows,
-            group.world_size,
-            topk,
-            local_rank=group.rank_in_group if return_local else None,
-            interleave=interleave,
-        )
-    global_ids = local_to_global(indices, group.world_size, group.rank_in_group, interleave)
     # Exchange candidates only. Never gather an indexer's token-history cache.
     # Bound prefill candidate workspace independently of prompt history and
     # max_num_batched_tokens. Every rank executes the same fixed row tiles.
     query_tile = 64
-    result = []
+    output = torch.empty((indices.shape[0], 1, topk), dtype=torch.int32, device=indices.device)
     for start in range(0, indices.shape[0], query_tile):
         end = start + query_tile
-        all_ids = group.all_gather(global_ids[start:end].contiguous(), dim=-1)
-        all_scores = group.all_gather(scores[start:end].contiguous(), dim=-1)
-        result.append(
-            merge_topk_candidates(
-                all_ids,
-                all_scores,
-                topk,
-                local_rank=group.rank_in_group if return_local else None,
-                world_size=group.world_size,
-                interleave=interleave,
-            )
+        packed = pack_local_candidates(
+            indices[start:end], scores[start:end], group.world_size, group.rank_in_group, interleave
         )
-    return torch.cat(result, dim=0) if result else global_ids
+        gathered = group.all_gather(packed, dim=0)
+        merge_packed_candidates(
+            gathered,
+            packed.shape[0],
+            group.world_size,
+            topk,
+            local_rank=group.rank_in_group if return_local else None,
+            interleave=interleave,
+            out=output[start:end],
+        )
+    return output
