@@ -67,12 +67,14 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQua
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    attention_calculation_stream,
     dispose_layer,
     enable_sp,
     get_potential_max_tokens,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+    npu_stream_switch,
     oproj_tp_enable,
 )
 
@@ -1926,6 +1928,23 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         return indexer_metadata
 
+    def _prepare_output_gate(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.npu.Event | None]:
+        """Start the independent gate branch before MLA/indexer work."""
+        assert self.g_proj is not None
+        if not getattr(hidden_states, "is_npu", False):
+            return torch.sigmoid(self.g_proj(hidden_states.contiguous())[0]), None
+
+        main_stream = torch.npu.current_stream()
+        gate_stream = attention_calculation_stream()
+        input_ready = main_stream.record_event()
+        hidden_states.record_stream(gate_stream)
+        with npu_stream_switch(gate_stream):
+            gate_stream.wait_event(input_ready)
+            gate = torch.sigmoid(self.g_proj(hidden_states.contiguous())[0])
+            gate_ready = gate_stream.record_event()
+        gate.record_stream(main_stream)
+        return gate, gate_ready
+
     def forward(
         self,
         layer_name,
@@ -2002,6 +2021,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 hidden_states = self._prepare_native_hidden_states(hidden_states, attn_metadata)
             if gate_hidden_states is not None:
                 gate_hidden_states = hidden_states
+
+        gate, gate_ready = None, None
+        if gate_hidden_states is not None:
+            gate, gate_ready = self._prepare_output_gate(gate_hidden_states)
 
         if fused_type != PreprocessType.NATIVE:
             # Keep the raw hidden states for the indexer's k path: the fused
@@ -2160,9 +2183,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        if gate_hidden_states is not None:
-            assert self.g_proj is not None
-            attn_output.mul_(torch.sigmoid(self.g_proj(gate_hidden_states.contiguous())[0]))
+        if gate is not None:
+            # Join the exact auxiliary tail, including sigmoid, before the
+            # dependent multiply/O-proj and before leaving graph capture.
+            if gate_ready is not None:
+                torch.npu.current_stream().wait_event(gate_ready)
+            attn_output.mul_(gate)
         if input_is_sequence_parallel:
             self._finalize_sequence_parallel_o_proj(
                 attn_output,
