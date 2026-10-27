@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +50,7 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
 )
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
 # Slots of the k / scale caches inside an indexer's own ``k_cache.kv_cache``
 # tuple (the scale slot exists only when LI C8 is enabled).
@@ -94,6 +96,9 @@ class AscendSFAIndexerMetadata:
     local_visible_lengths: torch.Tensor | None = None
     # Includes the leading zero; shared by every layer in this metadata group.
     query_start_loc: torch.Tensor | None = None
+    # V2's deferred producer fills this before the first indexer consumes it.
+    qli_metadata: torch.Tensor | None = None
+    qli_metadata_group_id: int | None = None
 
 
 class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
@@ -430,16 +435,20 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Build owner-local QLI metadata once per parameter group and forward.
+        """Consume V2's deferred result, or share one inline result per forward.
 
-        The first consuming layer rebuilds on every visit, including warmup
-        and capture using the same ForwardContext. The op therefore remains
-        in the captured graph and refreshes from device lengths on replay.
-        A fresh ForwardContext also handles a later call that skips that layer.
+        V2 joins its producer only at the first QLI consumer in each group.
+        Without a deferred producer, the first consuming layer rebuilds on
+        every visit, including warmup and capture using the same context, so
+        generation stays in the graph and refreshes from lengths on replay.
         """
         query_start_loc = indexer_metadata.query_start_loc
         seq_lens = indexer_metadata.actual_seq_lengths_key
         assert query_start_loc is not None and seq_lens is not None
+        if indexer_metadata.qli_metadata_group_id is not None:
+            assert indexer_metadata.qli_metadata is not None
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, indexer_metadata.qli_metadata_group_id)
+            return query_start_loc, seq_lens, indexer_metadata.qli_metadata
         forward_context = get_forward_context()
         cache = getattr(forward_context, "sfa_qli_metadata_cache", None)
         if cache is None:
@@ -655,6 +664,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._sharded_request_buffers: dict[object, CpuGpuBuffer] = {}
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
+        self._device_metadata_enabled = False
+        self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
         max_num_input_tokens = scheduler_config.max_num_batched_tokens
         self._rope_capacity = max_num_input_tokens
         pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
@@ -1031,6 +1042,52 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         sin_view.copy_(sin)
         return cos_view, sin_view
 
+    @contextmanager
+    def defer_device_metadata(self, *, in_graph: bool = False):
+        """Opt in only inside V2's target build scope, never its draft builders."""
+        was_enabled = self._device_metadata_enabled
+        self._device_metadata_enabled = self.use_sharded_dcp
+        try:
+            yield
+        finally:
+            self._device_metadata_enabled = was_enabled
+
+    def take_device_metadata_tasks(self) -> tuple[DeviceMetadataTask, ...]:
+        tasks = self._device_metadata_tasks
+        self._device_metadata_tasks = ()
+        return tasks
+
+    def _defer_local_qli_metadata(self, metadata: AscendSFAIndexerMetadata) -> None:
+        config = self.vllm_config.model_config.hf_text_config
+        # Kimi's indexer heads are replicated across DCP ranks. These are the
+        # same config fields used to construct every indexer in this group.
+        num_heads_q, head_dim, topk = config.index_n_heads, config.index_head_dim, config.index_topk
+        query_start_loc = metadata.query_start_loc
+        actual_seq_lengths_key = metadata.actual_seq_lengths_key
+        assert query_start_loc is not None and actual_seq_lengths_key is not None
+
+        def build_qli_metadata() -> None:
+            metadata.query_start_loc = query_start_loc.to(torch.int32)
+            metadata.actual_seq_lengths_key = actual_seq_lengths_key.to(torch.int32)
+            # Keep the operator output itself: no extra copy into a persistent
+            # output buffer. FULL capture retains this allocation and replays
+            # the producer before its consumers; eager keeps it in metadata.
+            metadata.qli_metadata = DeviceOperator.build_indexer_local_metadata(
+                metadata.query_start_loc,
+                metadata.actual_seq_lengths_key,
+                num_heads_q=num_heads_q,
+                head_dim=head_dim,
+                topk=topk,
+            )
+
+        # The builder is long-lived, so event keys do not grow with each new
+        # metadata object. All layers sharing this builder share one wait.
+        metadata.qli_metadata_group_id = id(self)
+        self._device_metadata_tasks = (
+            *self._device_metadata_tasks,
+            DeviceMetadataTask(DeviceMetadataStage.INDEXER, build_qli_metadata, id(self)),
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -1239,7 +1296,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 ),
             )
 
-        return AscendSFAIndexerMetadata(
+        metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             slot_mapping=slot_mapping,
             seq_lens=seq_lens,
@@ -1254,3 +1311,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             local_visible_lengths=local_visible,
             query_start_loc=query_start_loc,
         )
+        if self._device_metadata_enabled:
+            self._defer_local_qli_metadata(metadata)
+        return metadata

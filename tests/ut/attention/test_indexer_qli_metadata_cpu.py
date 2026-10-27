@@ -3,9 +3,11 @@
 """CPU composition checks; these do not measure or execute NPU kernels."""
 
 import ast
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -61,6 +63,8 @@ def make_metadata(query_starts=(0, 2, 4), local_lengths=(31, 65), dtype=torch.in
     return SimpleNamespace(
         query_start_loc=torch.tensor(query_starts, dtype=dtype),
         actual_seq_lengths_key=torch.tensor(local_lengths, dtype=dtype),
+        qli_metadata=None,
+        qli_metadata_group_id=None,
     )
 
 
@@ -195,3 +199,189 @@ def test_dsa_cp_query_buffer_keeps_leading_zero_and_draft_storage(runtime):
     _, _, draft_ends, _ = builder._build_dsa_cp_parallel_metadata(common, rope, rope, "draft")
     assert draft_ends.data_ptr() != ends.data_ptr()
     torch.testing.assert_close(keys, torch.tensor([0, 9, 0], dtype=torch.int32))
+
+
+@pytest.fixture
+def deferred_runtime(runtime, monkeypatch):
+    """Compose the production builder, executor and consumer with CPU streams."""
+    calls = []
+
+    class Stream:
+        def __init__(self, name="metadata"):
+            self.name = name
+
+        def wait_event(self, event):
+            calls.append((self.name, "wait", event))
+
+    class Event:
+        def record(self, stream):
+            calls.append((stream.name, "record", self))
+
+    current = SimpleNamespace(stream=Stream("main"))
+
+    @contextmanager
+    def stream_scope(stream):
+        previous, current.stream = current.stream, stream
+        try:
+            yield
+        finally:
+            current.stream = previous
+
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(Stream=Stream, Event=Event, current_stream=lambda: current.stream, stream=stream_scope),
+        raising=False,
+    )
+    path = ROOT / "vllm_ascend/worker/device_metadata.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree.body = [
+        node for node in tree.body if not (isinstance(node, ast.ImportFrom) and node.module == "vllm.forward_context")
+    ]
+    module = ModuleType("qli_device_metadata_cpu")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    module.__dict__.update(
+        BatchDescriptor=object,
+        get_forward_context=lambda: runtime.state.context,
+        is_forward_context_available=lambda: True,
+    )
+    exec(compile(tree, str(path), "exec"), module.__dict__)
+    runtime.scope.update(
+        contextmanager=contextmanager,
+        DeviceMetadataTask=module.DeviceMetadataTask,
+        DeviceMetadataStage=module.DeviceMetadataStage,
+        wait_for_device_metadata=module.wait_for_device_metadata,
+    )
+    builder_cls = load_methods(
+        INDEXER,
+        "AscendSFAIndexerMetadataBuilder",
+        ["defer_device_metadata", "take_device_metadata_tasks", "_defer_local_qli_metadata"],
+        runtime.scope,
+    )
+    builder = builder_cls()
+    builder.use_sharded_dcp = True
+    builder._device_metadata_enabled = False
+    builder._device_metadata_tasks = ()
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=2048)
+        )
+    )
+    runtime.kernel.side_effect = lambda *args, **kwargs: (
+        calls.append((current.stream.name, "kernel")),
+        torch.cat((kwargs["cu_seqlens_q"].clone(), kwargs["seqused_k"].clone())),
+    )[1]
+    target = module.TargetDeviceMetadata()
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+
+    def prepare(metadata, *, full_graph=False):
+        def build(**kwargs):
+            assert builder._device_metadata_enabled
+            builder._defer_local_qli_metadata(metadata)
+            return {f"layer{i}": metadata for i in range(24)}
+
+        result = target.run_build(build, attn_groups=groups, full_graph_mode=full_graph)
+        runtime.state.context = SimpleNamespace(attn_metadata=result)
+        return result
+
+    return SimpleNamespace(runtime=runtime, builder=builder, target=target, prepare=prepare, calls=calls, module=module)
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_v2_deferred_producer_and_single_consumer_wait(deferred_runtime, full_graph, dtype):
+    env = deferred_runtime
+    metadata = make_metadata(dtype=dtype)
+    env.prepare(metadata, full_graph=full_graph)
+    if full_graph:
+        assert metadata.qli_metadata is None
+        assert env.runtime.kernel.call_count == 0
+        env.target.begin_forward()
+    assert not env.builder._device_metadata_enabled
+    assert env.builder.take_device_metadata_tasks() == ()
+    assert ("metadata", "kernel") in env.calls
+    assert not any(call[:2] == ("main", "wait") for call in env.calls)
+    outputs = [make_layer(env.runtime, f"layer{i}")._get_local_qli_inputs(metadata) for i in range(24)]
+    assert all(output[2] is metadata.qli_metadata for output in outputs)
+    assert all(t.dtype == torch.int32 for t in outputs[0])
+    env.runtime.kernel.assert_called_once()
+    # Consumption and final join use the same frontier; no per-layer wait or
+    # additional output copy is submitted.
+    env.target.finish()
+    assert len([call for call in env.calls if call[:2] == ("main", "wait")]) == 1
+    torch.testing.assert_close(outputs[0][2], torch.tensor([0, 2, 4, 31, 65], dtype=torch.int32))
+    assert not hasattr(env.runtime.state.context, "sfa_qli_metadata_cache")
+
+
+def test_v2_warmup_capture_and_replay_do_not_resubmit_on_host(deferred_runtime):
+    env = deferred_runtime
+    query, keys = torch.tensor([0, 2, 4], dtype=torch.int32), torch.tensor([31, 65], dtype=torch.int32)
+    for step in range(3):
+        metadata = make_metadata()
+        metadata.query_start_loc, metadata.actual_seq_lengths_key = query, keys
+        keys.add_(8)
+        env.prepare(metadata, full_graph=True)
+        env.target.begin_forward()
+        # The previous first consumer may be absent from a later forward.
+        output = make_layer(env.runtime, f"first{step}")._get_local_qli_inputs(metadata)[2]
+        torch.testing.assert_close(output[-2:], keys)
+        env.target.finish()
+    assert env.runtime.kernel.call_count == 3
+    assert len(env.target.executor._stage_ready) == 1
+    env.prepare(make_metadata(), full_graph=True)
+    env.target.finish_replay()
+    assert env.runtime.kernel.call_count == 3
+    assert env.target._tasks == ()
+
+
+def test_v2_unused_producer_is_joined_and_draft_scope_restored(deferred_runtime):
+    env = deferred_runtime
+    env.prepare(make_metadata(), full_graph=True)
+    env.target.begin_forward()
+    env.target.finish()  # e.g. a profiling path did not execute QLI
+    assert len([call for call in env.calls if call[:2] == ("main", "wait")]) == 1
+    with pytest.raises(ValueError, match="build failed"), env.builder.defer_device_metadata():
+        assert env.builder._device_metadata_enabled
+        raise ValueError("build failed")
+    assert not env.builder._device_metadata_enabled
+    env.builder.use_sharded_dcp = False
+    with env.builder.defer_device_metadata():
+        assert not env.builder._device_metadata_enabled
+
+
+@pytest.mark.parametrize(
+    "a5,architecture,sharded,kv_dtype,enabled",
+    [
+        (True, "KimiK3ForConditionalGeneration", True, "fp8", True),
+        (True, "KimiK3ForConditionalGeneration", False, "fp8", False),
+        (True, "KimiK3ForConditionalGeneration", True, "fp4", False),
+        (True, "KimiK3ForConditionalGeneration", True, "auto", False),
+        (False, "KimiK3ForConditionalGeneration", True, "fp8", False),
+        (True, "DeepseekV41ForCausalLM", False, "fp8", True),
+        (False, "DeepseekV41ForCausalLM", False, "fp8", False),
+        (True, "DeepseekV3ForCausalLM", False, "fp8", False),
+    ],
+)
+def test_v2_runner_only_enables_supported_metadata_producers(a5, architecture, sharded, kv_dtype, enabled):
+    path = ROOT / "vllm_ascend/worker/v2/model_runner.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assignment = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(ast.unparse(target) == "self.model_state.device_metadata" for target in node.targets)
+    )
+    marker = object()
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(),
+        model_config=SimpleNamespace(architecture=architecture),
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=kv_dtype)),
+    )
+    scope = {
+        "self": runner,
+        "uses_a5_packed_cache": lambda: a5,
+        "enable_sfa_dcp_sharded_indexer": lambda _: sharded,
+        "TargetDeviceMetadata": lambda: marker,
+    }
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(path), "exec"), scope)
+    assert runner.model_state.device_metadata is (marker if enabled else None)
