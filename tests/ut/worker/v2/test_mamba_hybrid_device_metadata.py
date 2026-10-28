@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.kv_cache_interface import MambaSpec
 
 import vllm_ascend.worker.v2.model_states.mamba_hybrid as hybrid
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, AscendSFAIndexerMetadataBuilder
@@ -98,7 +99,48 @@ def state_env(monkeypatch):
         assert not builder._device_metadata_enabled
         return result["indexer"]
 
-    return SimpleNamespace(state=state, builder=builder, producer=producer, builds=builds, prepare=prepare)
+    return SimpleNamespace(
+        state=state, builder=builder, producer=producer, builds=builds, prepare=prepare, batch=batch, groups=groups
+    )
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("for_capture", [False, True])
+def test_pcp_local_and_global_builds_share_one_qli_producer_lifecycle(state_env, monkeypatch, mode, for_capture):
+    env = state_env
+    text_config = env.state.vllm_config.model_config.hf_text_config
+    text_config.model_type = "kimi_linear"
+    text_config.linear_attn_config = {"num_heads": 96}
+    context = SimpleNamespace(global_batch=env.batch, global_block_tables=(), global_slot_mappings=torch.empty(0))
+    env.state.pcp_manager = SimpleNamespace(build_attention_context=lambda *args: context)
+    env.groups[0][0].kv_cache_spec = object()
+    spec = MambaSpec(block_size=16, shapes=((2, 3), (2, 2)), dtypes=(torch.float16, torch.float32))
+    env.groups.append([SimpleNamespace(kv_cache_spec=spec, get_metadata_builder=lambda _: SimpleNamespace())])
+    build_indexer = hybrid.build_attn_metadata
+
+    def build(**kwargs):
+        if kwargs["attn_groups"][0]:
+            return build_indexer(**kwargs)
+        return {"kda": SimpleNamespace()}
+
+    monkeypatch.setattr(hybrid, "build_attn_metadata", build)
+    run_build = Mock(wraps=env.state.device_metadata.run_build)
+    monkeypatch.setattr(env.state.device_metadata, "run_build", run_build)
+    metadata = env.prepare(mode, for_capture=for_capture)
+    run_build.assert_called_once()
+    assert set(env.state.attn_metadata) == {"indexer", "kda"}
+    executor = env.state.device_metadata.executor
+    assert metadata.device_metadata_executor is executor
+    assert env.state.attn_metadata["kda"].device_metadata_executor is executor
+    if mode == CUDAGraphMode.FULL or for_capture:
+        env.producer.assert_not_called()
+        env.state.device_metadata.begin_forward()
+    env.producer.assert_called_once()
+    assert metadata.qli_metadata is env.producer.return_value
+    assert executor.submission_in_flight
+    env.state.device_metadata.finish()
+    assert not env.state.device_metadata._tasks
+    assert not executor.submission_in_flight
 
 
 def test_hybrid_eager_submits_qli_producer(state_env):
@@ -157,5 +199,5 @@ def test_hybrid_without_device_metadata_keeps_direct_build(state_env, mode, for_
     env.producer.assert_not_called()
     assert metadata.qli_metadata_group_id is None
     assert not hasattr(metadata, "device_metadata_executor")
-    assert "full_graph_mode" not in env.builds[-1]
+    assert env.builds[-1]["full_graph_mode"] is (mode == CUDAGraphMode.FULL)
     assert env.builds[-1]["for_cudagraph_capture"] is for_capture
