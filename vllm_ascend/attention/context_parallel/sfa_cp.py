@@ -1435,9 +1435,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             kv_sharing_target_layer_name,
             **kwargs,
         )
-        # DCP shards only the SFA KV cache. MLAPO writes the SFA KV cache
-        # internally, so keep DCP on the native path where we pass the DCP
-        # slot mapping explicitly.
+        # Legacy MLAPO has no DCP writer. K3.1 PROLOG_V3 uses the
+        # owner-masked DCP slots to write the paged cache directly.
         self.enable_mlapo = False
         self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
         self._dcp_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
@@ -1768,6 +1767,17 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if isinstance(self, AscendSFAPCPImpl) and self._has_prefill(attn_metadata):
             return slots
         return slots[: attn_metadata.num_input_tokens]
+
+    def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, attn_metadata=None):
+        # PA_BSND writes owned slots directly; -1 skips non-owned/padded rows.
+        # Queries are still computed for every token, with no temporary KV or
+        # second scatter. Preserve the native prefill cache-gather ordering.
+        result = super()._sfa_preprocess_prolog_v3(
+            hidden_states, kv_cache, cos, sin, slot_mapping, attn_metadata=attn_metadata
+        )
+        if not self._sharded_indexer:
+            self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
+        return result
 
     def _store_parallel_kv(
         self,

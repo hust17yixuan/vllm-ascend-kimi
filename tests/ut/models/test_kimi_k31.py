@@ -6,11 +6,19 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from transformers import LlamaConfig
+from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config, set_current_vllm_config
+from vllm.model_executor.model_loader import utils as loader_utils
+from vllm.model_executor.models.utils import init_vllm_registered_model
+from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
+from vllm_ascend.models import register_model
 from vllm_ascend.models.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config, KimiK31TextConfig
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
 
 def text_config(**changes):
@@ -44,6 +52,107 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
     restored = KimiK31Config(**config.to_dict())
     assert restored.text_config.dsa_config == text.dsa_config
     assert restored.text_config.is_dsa_layer(4)
+
+
+@pytest.mark.parametrize("inner_kind", ["k31_nope", "k31_rope", "kimi_linear", "llama"])
+def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatch, inner_kind):
+    # Exercise the real multimodal -> text handoff. Only the allocated model
+    # class and unrelated device/distributed services are replaced.
+    register_model()
+    config = KimiK31Config(
+        architectures=["KimiK31ForConditionalGeneration"],
+        text_config=text_config(mla_use_nope=inner_kind != "k31_rope"),
+    )
+    config.save_pretrained(tmp_path)
+    outer = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            tokenizer_mode="kimi_k3",
+            dtype="bfloat16",
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        )
+    )
+    ascend_config = SimpleNamespace(enable_sparse_sfa_c8=False, enable_sparse_sfa_turboquant=False, enable_mlapo=False)
+    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.is_pcp_decode_sharding_enabled", lambda _: False)
+    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.is_rl_weight_update_enabled", lambda _: False)
+    monkeypatch.setattr("vllm_ascend.attention.sfa_v1.enable_sp", lambda: False)
+
+    def make_impl():
+        scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        impl = AscendSFAImpl(
+            num_heads=12,
+            head_size=576,
+            scale=0.1,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            logits_soft_cap=None,
+            attn_type=None,
+            kv_sharing_target_layer_name=None,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            qk_head_dim=192,
+            v_head_dim=128,
+            q_b_proj=SimpleNamespace(_chunk_size=0),
+            fused_qkv_a_proj=SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme)),
+            kv_b_proj=object(),
+            o_proj=object(),
+            kv_a_layernorm=object(),
+            q_a_layernorm=object(),
+            indexer=SimpleNamespace(head_dim=128, wq_b=SimpleNamespace(weight_scale=torch.ones(1))),
+            layer_name="language_model.model.layers.3.self_attn",
+        )
+        # DCP supplies this group; no distributed process is needed here.
+        impl.dcp_group = object()
+        impl.enable_sparse_sfa_c8 = True
+        return impl
+
+    class CaptureInnerModel(nn.Module):
+        def __init__(self, vllm_config, prefix=""):
+            super().__init__()
+            assert get_current_vllm_config() is vllm_config
+            self.impl = make_impl()
+
+    monkeypatch.setattr(loader_utils, "get_model_architecture", lambda _: (CaptureInnerModel, "CaptureInnerModel"))
+    inner_hf = outer.model_config.hf_config.text_config
+    architectures = ["KimiLinearForCausalLM"]
+    if inner_kind == "kimi_linear":
+        inner_hf = KimiLinearConfig(**inner_hf.to_dict())
+        # An instance field must not impersonate the dedicated config class.
+        inner_hf.is_kimi_k31 = True
+    elif inner_kind == "llama":
+        inner_hf = LlamaConfig(architectures=["LlamaForCausalLM"])
+        architectures = ["LlamaForCausalLM"]
+
+    with set_current_vllm_config(outer):
+        outer_impl = make_impl()
+        assert outer_impl.is_kimi_k31
+        assert outer_impl.use_rope is (inner_kind == "k31_rope")
+        inner = init_vllm_registered_model(
+            vllm_config=outer,
+            hf_config=inner_hf,
+            architectures=architectures,
+            prefix="language_model",
+        )
+        assert get_current_vllm_config() is outer
+    assert outer.model_config.hf_config.model_type == "kimi_k31"
+    expected_k31 = inner_kind.startswith("k31_")
+    assert inner.impl.is_kimi_k31 is expected_k31
+    assert inner.impl.use_rope is (inner_kind != "k31_nope")
+    with patch.object(inner.impl, "_try_enable_type", return_value=True):
+        expected = PreprocessType.PROLOG_V3 if expected_k31 else PreprocessType.NATIVE
+        assert inner.impl._resolve_preprocess_type(torch.bfloat16) == expected
+    if inner_kind == "k31_nope":
+        tail = torch.randn(2, 12, 64, dtype=torch.bfloat16)
+        with patch("torch_npu.npu_interleave_rope", create=True) as rope:
+            assert inner.impl.rope_single(tail, None, None) is tail
+        rope.assert_not_called()
 
 
 @pytest.mark.parametrize("layers", [[0, 4], [4, 6], [3, 4]])
