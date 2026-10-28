@@ -9,7 +9,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_tp_group
+from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -39,6 +39,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
 )
+from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -230,10 +231,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
         self._dsa_cp_active = enable_dsa_cp()
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
+        self._local_topk = False
         self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
+            self._local_topk = use_local_topk_output(
+                self._sharded_dcp,
+                get_pcp_group().world_size,
+                self._dsa_cp_active,
+                turboquant=get_ascend_config().enable_sparse_sfa_turboquant,
+            )
             if get_current_vllm_config().model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
                 raise ValueError("Sharded QLI's AiCore ID comparator supports at most 2**24 tokens.")
             text_config = get_current_vllm_config().model_config.hf_text_config
@@ -752,7 +760,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 qli_metadata=qli_metadata,
                 topk=self.topk_tokens,
             )
-            return distributed_topk(indices, scores, get_dcp_group(), self.topk_tokens, self._dcp_interleave)
+            return distributed_topk(
+                indices,
+                scores,
+                get_dcp_group(),
+                self.topk_tokens,
+                self._dcp_interleave,
+                return_local=self._local_topk,
+            )
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -815,7 +830,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._dcp_block_table_buffers: dict[object, torch.Tensor] = {}
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
-        self._sharded_request_buffers: dict[object, CpuGpuBuffer] = {}
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._device_metadata_enabled = False
@@ -1374,10 +1388,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
         if self.use_sharded_dcp:
-            from vllm_ascend.attention.context_parallel.sharded_indexer import (
-                local_visible_lengths,
-                query_visible_lengths,
-            )
+            from vllm_ascend.ops.triton.sharded_indexer import build_local_lengths
 
             group = get_dcp_group()
             interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
@@ -1392,32 +1403,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 self._sharded_seq_buffers[buffer_key] = buffers
             key_buffer, visible_buffer = buffers
             actual_seq_lengths_key = key_buffer[:num_reqs]
-            actual_seq_lengths_key.copy_(
-                local_visible_lengths(seq_lens, group.world_size, group.rank_in_group, interleave)
-            )
-            # Derive causal query positions from varlen metadata, including
-            # graph replay, where common.positions may be a dummy zero view.
-            rows = torch.arange(num_input_tokens, dtype=torch.int32, device=self.device)
-            requests_buffer = self._sharded_request_buffers.get(buffer_key)
-            if requests_buffer is None:
-                requests_buffer = CpuGpuBuffer(
-                    self._slot_capacity,
-                    dtype=torch.int32,
-                    device=self.device,
-                    pin_memory=is_pin_memory_available(),
-                )
-                self._sharded_request_buffers[buffer_key] = requests_buffer
-            ends = common_attn_metadata.query_start_loc_cpu[1 : num_reqs + 1].numpy()
-            requests_buffer.np[:num_input_tokens] = np.searchsorted(
-                ends, np.arange(num_input_tokens), side="right"
-            ).clip(max=num_reqs - 1)
-            requests = requests_buffer.copy_to_gpu(num_input_tokens)
-            visible = query_visible_lengths(seq_lens, cum_query_lens, rows, requests)
             local_visible = visible_buffer[:num_input_tokens]
-            local_visible.copy_(
-                local_visible_lengths(visible, group.world_size, group.rank_in_group, interleave)
-                .to(torch.int32)
-                .view(-1, 1)
+            build_local_lengths(
+                seq_lens,
+                cum_query_lens,
+                actual_seq_lengths_key,
+                local_visible,
+                group.world_size,
+                group.rank_in_group,
+                interleave,
             )
         if self.use_dsa_cp and not self.use_pcp:
             (
