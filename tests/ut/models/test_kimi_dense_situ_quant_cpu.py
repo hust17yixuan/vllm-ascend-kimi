@@ -176,72 +176,56 @@ def test_fused_input_reaches_real_linear_once_and_preserves_sp(runtime, hardware
 
 
 @pytest.mark.parametrize("hardware", ["A3", "A5"])
-@pytest.mark.parametrize(
-    "unsupported",
-    [
-        "dtype",
-        "rank",
-        "empty",
-        "alignment",
-        "strides",
-        "scheme",
-        "subclass",
-        "input_shard",
-        "beta",
-        "linear_beta",
-        "activation",
-    ],
-)
-def test_unsupported_inputs_preserve_activation(runtime, hardware, unsupported):
-    options = {}
-    if unsupported in ("scheme", "subclass"):
-        options["scheme_kind"] = unsupported
-    elif unsupported == "input_shard":
-        options["input_shard"] = False
-    elif unsupported == "beta":
-        options["beta"] = -1.0
-    elif unsupported == "linear_beta":
-        options["linear_beta"] = 0.0
-    elif unsupported == "activation":
-        options["hidden_act"] = "silu"
-    elif unsupported == "alignment":
-        options["width"] = 63
+@pytest.mark.parametrize("unsupported", ["scheme", "subclass", "activation"])
+def test_other_schemes_and_activations_keep_original_path(runtime, hardware, unsupported):
+    options = {"hidden_act": "silu"} if unsupported == "activation" else {"scheme_kind": unsupported}
     model, _ = make_mlp(runtime, hardware, **options)
-    x = torch.zeros(4, 2 * options.get("width", 64), dtype=torch.bfloat16)
-    if unsupported == "dtype":
-        x = x.float()
-    elif unsupported == "rank":
-        x = x.unsqueeze(0)
-    elif unsupported == "empty":
-        x = x[:0]
-    elif unsupported == "strides":
-        x = torch.zeros(128, 4, dtype=x.dtype).t()
-    result = model._prepare_down_input(x)
-    assert isinstance(result, torch.Tensor)
+    assert isinstance(model._prepare_down_input(torch.zeros(4, 128, dtype=torch.bfloat16)), torch.Tensor)
     assert model.act_fn.calls == 1
     for kernel in runtime.kernels.values():
         kernel.assert_not_called()
 
 
-@pytest.mark.parametrize("unsupported", ["group_size", "scale_alg", "tp_padding"])
+@pytest.mark.parametrize("unsupported", ["group_size", "scale_alg"])
 def test_mx_quantization_contract_is_not_bypassed(runtime, unsupported):
     options = {"group_size": 64} if unsupported == "group_size" else {"scale_alg": 1}
-    if unsupported == "tp_padding":
-        # A non-group-aligned TP width cannot enter the fused path, before
-        # weight finalization even creates mxfp8_tp_padding.
-        options = {"width": 65}
     model, _ = make_mlp(runtime, **options)
-    assert isinstance(
-        model._prepare_down_input(torch.zeros(4, 2 * options.get("width", 64), dtype=torch.bfloat16)), torch.Tensor
-    )
+    assert isinstance(model._prepare_down_input(torch.zeros(4, 128, dtype=torch.bfloat16)), torch.Tensor)
     runtime.kernels["situ_mx_quant"].assert_not_called()
 
 
-@pytest.mark.parametrize("width,fused", [(16896, True), (18560, True), (18688, False), (33792, False)])
-def test_a3_whole_row_ub_bound(runtime, width, fused):
-    model, _ = make_mlp(runtime, "A3", width=width // 2)
-    result = model._prepare_down_input(torch.zeros(1, width, dtype=torch.bfloat16))
-    assert isinstance(result, runtime.scope["PreparedLinearInput"]) is fused
+@pytest.mark.parametrize("hardware", ["A3", "A5"])
+@pytest.mark.parametrize(
+    "case", ["dtype", "rank", "empty", "strides", "alignment", "wide", "beta", "linear_beta", "input_shard"]
+)
+def test_selected_kernel_owns_input_validation(runtime, hardware, case):
+    options = {}
+    if case == "alignment":
+        options["width"] = 63
+    elif case == "wide":
+        options["width"] = 16896
+    elif case == "beta":
+        options["beta"] = -1.0
+    elif case == "linear_beta":
+        options["linear_beta"] = -2.0
+    elif case == "input_shard":
+        options["input_shard"] = False
+    model, _ = make_mlp(runtime, hardware, **options)
+    x = torch.zeros(4, 2 * options.get("width", 64), dtype=torch.bfloat16)
+    if case == "dtype":
+        x = x.float()
+    elif case == "rank":
+        x = x.unsqueeze(0)
+    elif case == "empty":
+        x = x[:0]
+    elif case == "strides":
+        x = torch.zeros(128, 4, dtype=x.dtype).t()
+    kernel = runtime.kernels["situ_mx_quant" if hardware == "A5" else "dequant_situ_quant"]
+    kernel.side_effect = RuntimeError("kernel input contract")
+    with pytest.raises(RuntimeError, match="kernel input contract"):
+        model._prepare_down_input(x)
+    assert kernel.call_args.args[0] is x
+    assert model.act_fn.calls == 0
 
 
 @pytest.mark.parametrize("hardware", ["A2", "_310P", "A3", "A5"])
