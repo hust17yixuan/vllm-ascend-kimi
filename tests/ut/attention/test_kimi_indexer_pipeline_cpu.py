@@ -89,9 +89,19 @@ def runtime(monkeypatch):
     )
     tree = ast.parse((ROOT / "vllm_ascend/attention/indexer.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSFAIndexerBackend")
+    stream_nodes = [
+        n
+        for n in tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name == "_indexer_qk_stream")
+        or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == "_INDEXER_QK_STREAM")
+    ]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[future, node], type_ignores=[])), "indexer.py", "exec"),
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[future, *stream_nodes, node], type_ignores=[])),
+            "indexer.py",
+            "exec",
+        ),
         scope,
     )
     cls = scope["AscendSFAIndexerBackend"]
@@ -287,6 +297,27 @@ def test_pipeline_preparation_is_scoped_and_allocates_stream_once(runtime, monke
     assert create_stream.call_count == int(eligible)
     assert (model._q_stream is not None) is eligible
     assert (model._fused_k_cache is op) is (case == "a5")
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_indexer_layers_share_stream_across_reload_and_forward(runtime, dtype):
+    runtime.scope["get_current_vllm_config"] = lambda: SimpleNamespace(lora_config=None)
+    runtime.scope["get_current_hardware_profile"] = lambda: SimpleNamespace(supports=lambda cap: False)
+    runtime.scope["HardwareCapability"] = SimpleNamespace(INDEXER_QUANT_CACHE=object())
+    create_stream = Mock(wraps=runtime.npu.npu.Stream)
+    runtime.npu.npu.Stream = create_stream
+    layers = [runtime.make(dtype=dtype)[0] for _ in range(24)]
+    for layer in layers:
+        layer._is_kimi_k31 = True
+        layer.process_weights_after_loading()
+    assert create_stream.call_count == 1
+    assert all(layer._q_stream is layers[0]._q_stream for layer in layers)
+    x, q, metadata = inputs()
+    for _ in range(2):
+        for layer in layers:
+            layer.process_weights_after_loading()
+            layer(x, q, x, metadata)
+    assert create_stream.call_count == 1
 
 
 @pytest.mark.parametrize("overlap", [False, True])
