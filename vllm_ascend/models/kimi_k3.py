@@ -257,11 +257,6 @@ class AscendKimiMLP(KimiMLP):
 
     SITU_MX_DST_TYPE_E4M3FN = 36
     MX_GROUP_SIZE = 32
-    SITU_INPUT_ALIGNMENT = 128
-    # DequantSituQuant's BF16 kernel keeps a whole row in 192 KiB UB:
-    # 21 bytes per output element + 1024 reserved bytes + 32 output bytes.
-    # Round the bound down to a 64-element output tile.
-    SITU_INT8_MAX_OUTPUT_WIDTH = 9280
 
     def __init__(
         self,
@@ -292,23 +287,8 @@ class AscendKimiMLP(KimiMLP):
             return
         self._situ_beta = self.act_fn.beta
         self._situ_linear_beta = self.act_fn.linear_beta or 0.0
-        if not (
-            math.isfinite(self._situ_beta)
-            and self._situ_beta > 0
-            and (
-                self.act_fn.linear_beta is None
-                or (math.isfinite(self._situ_linear_beta) and self._situ_linear_beta > 0)
-            )
-            and self.down_proj.input_is_parallel
-        ):
-            return
-        width = self.down_proj.input_size_per_partition
-        if 2 * width % self.SITU_INPUT_ALIGNMENT:
-            return
         profile = get_current_hardware_profile()
         scheme = getattr(getattr(self.down_proj, "quant_method", None), "quant_method", None)
-        # RowParallelLinear starts at tp_rank * width. The alignment above
-        # makes both the prefix and suffix MX group-32 padding zero.
         self._fuse_situ_mx_quant = (
             profile.supports(HardwareCapability.SITU_MX_QUANT)
             and type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
@@ -316,33 +296,30 @@ class AscendKimiMLP(KimiMLP):
             and scheme.dynamic_mx_quant_scale_alg == 0
         )
         self._fuse_situ_int8_quant = (
-            profile.supports(HardwareCapability.DEQUANT_SITU_QUANT)
-            and type(scheme) is AscendW8A8DynamicLinearMethod
-            and width <= self.SITU_INT8_MAX_OUTPUT_WIDTH
+            profile.supports(HardwareCapability.DEQUANT_SITU_QUANT) and type(scheme) is AscendW8A8DynamicLinearMethod
         )
 
     def _prepare_down_input(self, gate_up: torch.Tensor) -> torch.Tensor | PreparedLinearInput:
-        if gate_up.dtype == torch.bfloat16 and gate_up.ndim == 2 and gate_up.numel() > 0 and gate_up.is_contiguous():
-            if self._fuse_situ_mx_quant:
-                quantized, scale = torch.ops._C_ascend.situ_mx_quant(
-                    gate_up,
-                    beta=self._situ_beta,
-                    linear_beta=self._situ_linear_beta,
-                    activate_left=True,
-                    dst_type=self.SITU_MX_DST_TYPE_E4M3FN,
-                )
-                return PreparedLinearInput(quantized, scale, gate_up.dtype)
-            if self._fuse_situ_int8_quant:
-                # BF16 input is already dequantized; all dequant inputs stay
-                # absent. This kernel quantizes the FP32 SiTU result directly.
-                quantized, scale = torch.ops._C_ascend.dequant_situ_quant(
-                    gate_up,
-                    beta=self._situ_beta,
-                    linear_beta=self._situ_linear_beta,
-                    activate_left=True,
-                    quant_mode="dynamic",
-                )
-                return PreparedLinearInput(quantized, scale, gate_up.dtype)
+        if self._fuse_situ_mx_quant:
+            quantized, scale = torch.ops._C_ascend.situ_mx_quant(
+                gate_up,
+                beta=self._situ_beta,
+                linear_beta=self._situ_linear_beta,
+                activate_left=True,
+                dst_type=self.SITU_MX_DST_TYPE_E4M3FN,
+            )
+            return PreparedLinearInput(quantized, scale, gate_up.dtype)
+        if self._fuse_situ_int8_quant:
+            # BF16 input is already dequantized; all dequant inputs stay
+            # absent. This kernel quantizes the FP32 SiTU result directly.
+            quantized, scale = torch.ops._C_ascend.dequant_situ_quant(
+                gate_up,
+                beta=self._situ_beta,
+                linear_beta=self._situ_linear_beta,
+                activate_left=True,
+                quant_mode="dynamic",
+            )
+            return PreparedLinearInput(quantized, scale, gate_up.dtype)
         return self.act_fn(gate_up)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
