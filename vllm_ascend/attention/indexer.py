@@ -312,7 +312,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _quantize_li_tensor(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply Hadamard transform and quantize for LI C8 or C4 path."""
         assert self.q_hadamard is not None
-        x = x @ self.q_hadamard
+        return self._quantize_transformed_li_tensor(x @ self.q_hadamard)
+
+    def _quantize_transformed_li_tensor(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize the BF16 Hadamard result without repeating its Cube work."""
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
         if self.enable_sparse_li_c4:
@@ -374,24 +377,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 slot_mapping,
             )
 
-    def forward_k(
+    def _project_k(
         self,
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         *,
         projected_kw: torch.Tensor | None = None,
-        quantize: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """k path: compute ``k_li`` (and ``k_li_scale`` when LI C8 is
-        enabled) from the hidden-states stage SFA hands in (raw states on
-        fused preprocess paths, prepared states on native paths). SFA then
-        persists the result through ``write_cache`` before the top-k stage
-        runs, since the top-k kernel reads the freshly written cache.
-
-        Also returns the non-K tail of the ``wk_weights_proj`` GEMM output
-        (``indexer_weights``) so the top-k stage can reuse it instead of
-        re-running the same GEMM on the same hidden states."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project K/weights, then normalize and rotate K before its Hadamard."""
         assert self.wk_weights_proj is not None
         assert self.k_norm is not None
 
@@ -423,6 +417,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
             k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
 
+        return k_li, indexer_weights
+
+    def forward_k(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        projected_kw: torch.Tensor | None = None,
+        quantize: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        k_li, indexer_weights = self._project_k(hidden_states, cos, sin, projected_kw=projected_kw)
         if self.enable_sparse_li_quant:
             if quantize:
                 k_li, k_li_scale = self._quantize_li_tensor(k_li)
@@ -485,14 +491,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scale_handle.wait()
         return k_li, k_li_scale, slot_mapping
 
-    def _forward_q(
+    def _project_q(
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Size | None]:
-        """Project, rotate and quantize Q without reading the K cache."""
+    ) -> torch.Tensor:
+        """Project and rotate Q without reading the K cache."""
         if isinstance(q_c, tuple):
             q_c_tensor, q_c_scale = q_c
             q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
@@ -534,6 +540,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li_pe = q_li_pe.squeeze(2)
             q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
 
+        return q_li
+
+    def _forward_q(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Size | None]:
+        q_li = self._project_q(hidden_states, q_c, cos, sin)
         q_li_scale = None
         q_li_shape_ori = None
         if self.enable_sparse_li_quant:
@@ -541,6 +557,49 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li, q_li_scale = self._quantize_li_tensor(q_li)
 
         return q_li, q_li_scale, q_li_shape_ori
+
+    def _forward_qk(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        k_hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        fuse_cache: bool,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Size], torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Pair Q Cube/K Vector, then Q Vector/K Cube; join before cache writes."""
+        main_stream = torch_npu.npu.current_stream()
+        q_stream = self._q_stream
+        kw, _ = self.wk_weights_proj(k_hidden_states)
+        q_stream.wait_stream(main_stream)
+        with torch_npu.npu.stream(q_stream):
+            q_li = self._project_q(hidden_states, q_c, cos, sin)
+            q_shape = q_li.shape
+            q_hadamard = q_li @ self.q_hadamard
+            for value in q_c if isinstance(q_c, tuple) else (q_c,):
+                value.record_stream(q_stream)
+        k_li, indexer_weights = self._project_k(k_hidden_states, cos, sin, projected_kw=kw)
+
+        # These two event edges form a stage boundary: both Q Hadamard and
+        # K LayerNorm must finish before Q quantization / K Hadamard begin.
+        main_stream.wait_stream(q_stream)
+        q_hadamard.record_stream(main_stream)
+        q_stream.wait_stream(main_stream)
+        with torch_npu.npu.stream(q_stream):
+            k_hadamard = k_li @ self.q_hadamard
+            k_li.record_stream(q_stream)
+        q_li, q_scale = self._quantize_transformed_li_tensor(q_hadamard)
+        main_stream.wait_stream(q_stream)
+        k_hadamard.record_stream(main_stream)
+
+        # Q is now ready on main; K Hadamard has joined before the cache
+        # epilogue. No Q-stream join is needed after IndexerQuantCache.
+        if fuse_cache:
+            k_li, k_scale = k_hadamard.view(-1, self.head_dim), None
+        else:
+            k_li, k_scale = self._quantize_transformed_li_tensor(k_hadamard)
+            k_scale = k_scale.unsqueeze(-1)
+        return (q_li, q_scale, q_shape), k_li, k_scale, indexer_weights
 
     def forward(
         self,
@@ -567,17 +626,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         q_stream = getattr(self, "_q_stream", None) if compute_topk and k_hidden_states.shape[0] > 0 else None
         q_result = None
         if q_stream is not None:
-            main_stream = torch_npu.npu.current_stream()
-            # Launch the small K/weights Cube first. Q's projection can then
-            # overlap K LayerNorm (Vector), followed by Hadamard/quant stages.
-            kw, _ = self.wk_weights_proj(k_hidden_states)
-            q_stream.wait_stream(main_stream)
-            with torch_npu.npu.stream(q_stream):
-                q_result = self._forward_q(hidden_states, q_c, cos, sin)
-                for value in q_c if isinstance(q_c, tuple) else (q_c,):
-                    value.record_stream(q_stream)
-            k_li, k_li_scale, indexer_weights = self.forward_k(
-                k_hidden_states, cos, sin, projected_kw=kw, quantize=not fuse_cache
+            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
+                hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
             )
         elif fuse_cache:
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
@@ -619,11 +669,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         if q_result is None:
             q_result = self._forward_q(hidden_states, q_c, cos, sin)
-        else:
-            main_stream.wait_stream(q_stream)
-            for value in q_result[:2]:
-                if value is not None:
-                    value.record_stream(main_stream)
         q_li, q_li_scale, q_li_shape_ori = q_result
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)

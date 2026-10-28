@@ -60,10 +60,21 @@ def runtime(monkeypatch):
         events.append(f"exit:{selected.name}")
 
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, selected: events.append(f"record:{selected.name}"))
+    matmul = torch.Tensor.__matmul__
+
+    def hadamard(x, other):
+        events.append(f"{current[0].name}:hadamard:{x.shape[1]}")
+        return matmul(x, other)
+
+    def dynamic_quant(x, dst_type):
+        events.append(f"{current[0].name}:quant:{x.shape[0]}")
+        return quantize(x, dst_type)
+
+    monkeypatch.setattr(torch.Tensor, "__matmul__", hadamard)
     npu = SimpleNamespace(
         float4_e2m1fn_x2=object(),
         float8_e8m0fnu=object(),
-        npu_dynamic_quant=Mock(side_effect=lambda x, dst_type: quantize(x, dst_type)),
+        npu_dynamic_quant=Mock(side_effect=dynamic_quant),
         npu_quant_matmul=Mock(side_effect=lambda x, *args, output_dtype, **kwargs: x.to(output_dtype)),
         npu=SimpleNamespace(current_stream=lambda: current[0], stream=stream, Stream=lambda: aux),
     )
@@ -98,6 +109,7 @@ def runtime(monkeypatch):
         model._pcp_active = model._dsa_cp_active = model._sharded_dcp = False
         model._q_stream = aux if overlap else None
         model.k_norm = nn.LayerNorm(128, dtype=torch.bfloat16)
+        model.k_norm.register_forward_hook(lambda *args: events.append(f"{current[0].name}:k_norm"))
         if paired:
             # Independent K/scale planes in each padded physical page.
             page_bytes = 4 * (128 + 4) + 64
@@ -190,8 +202,17 @@ def test_q_stream_waits_for_k_projection_and_joins_before_topk(runtime):
     events = runtime.events
     assert events.index("k_cube") < events.index("q:wait:main") < events.index("q_cube")
     assert events.index("attn_q_gather_wait") < events.index("fused_cache_write")
-    assert events.index("fused_cache_write") < events.index("main:wait:q") < events.index("topk")
-    assert "record:q" in events and events.count("record:main") == 2
+    main_waits = [i for i, event in enumerate(events) if event == "main:wait:q"]
+    aux_waits = [i for i, event in enumerate(events) if event == "q:wait:main"]
+    assert len(main_waits) == len(aux_waits) == 2
+    assert events.index("q:hadamard:2") < main_waits[0] < aux_waits[1]
+    assert events.index("main:k_norm") < main_waits[0]
+    assert aux_waits[1] < events.index("q:hadamard:1")
+    assert main_waits[0] < events.index("main:quant:8") < main_waits[1]
+    assert events.index("q:hadamard:1") < main_waits[1] < events.index("fused_cache_write")
+    assert events.index("fused_cache_write") < events.index("topk")
+    assert not any(":wait:" in event for event in events[events.index("fused_cache_write") + 1 :])
+    assert events.count("record:q") == events.count("record:main") == 2
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -302,4 +323,4 @@ def test_prequantized_latent_q_keeps_matmul_contract_and_stream_lifetime(runtime
     kwargs = runtime.npu.npu_quant_matmul.call_args.kwargs
     assert kwargs["output_dtype"] == torch.bfloat16
     assert kwargs["pertoken_scale"].shape == ((4,) if dtype == torch.int8 else (4, 4, 2))
-    assert runtime.events.count("record:q") == 2
+    assert runtime.events.count("record:q") == 3
