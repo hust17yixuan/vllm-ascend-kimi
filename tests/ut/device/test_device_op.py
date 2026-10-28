@@ -1,13 +1,37 @@
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 
-from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import (
+    A5DeviceAdaptor,
+    Ascend310PDeviceAdaptor,
+    BaseDeviceAdaptor,
+    get_device_adaptor,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_hardware_profile
+
+
+@pytest.mark.parametrize(
+    "device,adaptor",
+    [
+        (AscendDeviceType.A2, BaseDeviceAdaptor),
+        (AscendDeviceType.A3, BaseDeviceAdaptor),
+        (AscendDeviceType.A5, A5DeviceAdaptor),
+        (AscendDeviceType._310P, Ascend310PDeviceAdaptor),
+    ],
+)
+def test_sparse_adaptor_selection_is_device_scoped(device, adaptor):
+    profile = get_hardware_profile(device)
+    if device == AscendDeviceType.A3:
+        # A3 retains both the release profile and standard Base adaptor.
+        profile = replace(profile, device_adaptor_family=DeviceAdaptorFamily.STANDARD)
+    with mock.patch("vllm_ascend.device.device_op.get_current_hardware_profile", return_value=profile):
+        assert get_device_adaptor() is adaptor
 
 
 @pytest.mark.parametrize("group_size", [12, 64, 65, 96, 128])
