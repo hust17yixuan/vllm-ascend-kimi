@@ -25,7 +25,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
@@ -37,6 +37,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.utils import model_uses_kimi_kda
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -215,6 +216,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         """
         if not self._align_mode:
             return
+        pcp_manager = getattr(self, "pcp_manager", None)
+        if pcp_manager is not None and model_uses_kimi_kda(self.vllm_config.model_config):
+            context = pcp_manager.build_attention_context(input_batch, block_tables)
+            input_batch = context.global_batch
+            block_tables = context.global_block_tables
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
@@ -291,12 +297,92 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     ) -> dict[str, Any]:
         # Match the upstream Mamba contract without enabling DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
+        pcp_manager = getattr(self, "pcp_manager", None)
+        pcp_context = None
+        if pcp_manager is not None and model_uses_kimi_kda(self.vllm_config.model_config):
+            pcp_context = pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+        if pcp_context is not None:
+            # KDA owns heads of every request; SFA keeps rank-local queries.
+            local_groups = [
+                [group for group in groups if not isinstance(group.kv_cache_spec, MambaSpec)] for groups in attn_groups
+            ]
+            mamba_groups = [
+                [group for group in groups if isinstance(group.kv_cache_spec, MambaSpec)] for groups in attn_groups
+            ]
+
+            def build_pcp_metadata(**kwargs):
+                metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                    self,
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    local_groups,
+                    kv_cache_config,
+                    for_capture,
+                    use_pcp_padding=True,
+                    pcp_context=pcp_context,
+                )
+                metadata.update(
+                    AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                        self,
+                        pcp_context.global_batch,
+                        cudagraph_mode,
+                        pcp_context.global_block_tables,
+                        pcp_context.global_slot_mappings,
+                        mamba_groups,
+                        kv_cache_config,
+                        for_capture,
+                        use_pcp_padding=False,
+                        pcp_context=pcp_context,
+                    )
+                )
+                return metadata
+
+            if self.device_metadata is not None:
+                # One target step owns both local SFA and global KDA producers.
+                self.attn_metadata = self.device_metadata.run_build(
+                    build_pcp_metadata,
+                    attn_groups=attn_groups,
+                    full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+                    for_cudagraph_capture=for_capture,
+                )
+            else:
+                self.attn_metadata = build_pcp_metadata()
+        else:
+            self.attn_metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                self,
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                use_pcp_padding=False,
+                pcp_context=None,
+            )
+        return self.attn_metadata
+
+    def _build_attn_metadata_for_batch(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool,
+        *,
+        use_pcp_padding: bool,
+        pcp_context: Any,
+    ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding
         else:
             num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
+            num_tokens = input_batch.num_tokens_after_padding if use_pcp_padding else input_batch.num_tokens
 
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(input_batch.is_prefilling_np)
@@ -334,13 +420,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
         build_metadata = build_attn_metadata
-        if self.device_metadata is not None:
-            build_metadata = partial(
-                self.device_metadata.run_build,
-                build_attn_metadata,
-                full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
-            )
-        self.attn_metadata = build_metadata(
+        # PCP already owns one build scope for local SFA and global KDA.
+        if self.device_metadata is not None and pcp_context is None:
+            build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+        return build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -360,6 +443,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
+            pcp_context=pcp_context,
+            full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
         )
-        return self.attn_metadata
