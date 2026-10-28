@@ -1037,6 +1037,10 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         self.speculative_config = self.vllm_config.speculative_config
         self.is_draft_model = self.vllm_config.model_config.runner_type == "draft"
+        # DSpark retains target model_config; only its execution layout matters.
+        # A replicated MLA layer uses ordinary, non-interleaved KV.
+        if not self.pcp_enabled and not self.dcp_enabled:
+            self.supports_mtp_with_cp_non_trivial_interleave_size = True
         self.enable_mlapo = not self.is_draft_model and enabling_mlapo(self.vllm_config)
 
         self.layer_name = kwargs.get("layer_name")
