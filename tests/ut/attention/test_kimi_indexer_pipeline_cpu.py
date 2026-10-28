@@ -127,8 +127,9 @@ def runtime(monkeypatch):
 
         model.write_cache = Mock(side_effect=write)
 
-        def fused_write(k_cache, s_cache, x, slots, *, quant_mode):
+        def fused_write(k_cache, s_cache, x, slots, *, quant_mode, round_scale=True):
             assert quant_mode == "fp8" and slots.dtype == torch.int32
+            assert round_scale is False, "Preserve npu_dynamic_quant's unrounded FP8 scale"
             assert k_cache is key and s_cache is scale
             events.append("fused_cache_write")
             k, s = quantize(x, key.dtype)
