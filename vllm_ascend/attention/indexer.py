@@ -583,16 +583,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # These two event edges form a stage boundary: both Q Hadamard and
         # K LayerNorm must finish before Q quantization / K Hadamard begin.
         main_stream.wait_stream(q_stream)
+        q_hadamard.record_stream(main_stream)
         q_stream.wait_stream(main_stream)
         with torch_npu.npu.stream(q_stream):
-            q_li, q_scale = self._quantize_transformed_li_tensor(q_hadamard)
-        k_hadamard = k_li @ self.q_hadamard
+            k_hadamard = k_li @ self.q_hadamard
+            k_li.record_stream(q_stream)
+        q_li, q_scale = self._quantize_transformed_li_tensor(q_hadamard)
         main_stream.wait_stream(q_stream)
-        q_li.record_stream(main_stream)
-        q_scale.record_stream(main_stream)
+        k_hadamard.record_stream(main_stream)
 
-        # All Q work stays on the auxiliary stream; its quantization joins
-        # main before the K cache epilogue, never after IndexerQuantCache.
+        # Q is now ready on main; K Hadamard has joined before the cache
+        # epilogue. No Q-stream join is needed after IndexerQuantCache.
         if fuse_cache:
             k_li, k_scale = k_hadamard.view(-1, self.head_dim), None
         else:
