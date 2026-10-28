@@ -596,6 +596,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 k_li,
                 slot_mapping.view(-1).to(torch.int32),
                 quant_mode="fp8",
+                round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
             )
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping)
