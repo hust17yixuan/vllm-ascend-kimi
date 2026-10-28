@@ -998,6 +998,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         **kwargs,
     ):
         self.vllm_config = get_current_vllm_config()
+        # DSpark retains the target config; prefer the current layer marker.
+        self._layer_is_sparse = kwargs.get("is_sparse", enable_sfa(self.vllm_config))
         self.layerwise_kv_cache_hook: Any = None
         self._strided_kv_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.support_fp8_attention = get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
@@ -1081,7 +1083,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         # History sees all Q heads in the DCP group; current uses local heads.
         if self.pcp_enabled or self.num_heads * dcp_size not in MLA_FLASH_SUPPORTED_Q_HEADS:
             return False
-        if not supports_component_major_mla_pd(config) or enable_sfa(config):
+        if not supports_component_major_mla_pd(config) or self._layer_is_sparse:
             return False
         return get_flashmla_ops() is not None
 
@@ -1407,7 +1409,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if not isinstance(get_offloader(), NoopOffloader):
             return
         config = self.vllm_config
-        if enable_sfa(config):
+        if self._layer_is_sparse:
             return
         if not config.use_v2_model_runner and (
             hasattr(config.model_config.hf_config, "compress_ratios")
