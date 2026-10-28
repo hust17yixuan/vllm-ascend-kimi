@@ -147,6 +147,8 @@ class HardwareCapability(Enum):
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A3/CANN 9.1 path only.
     RMS_NORM_CAST = auto()
+    # Fused RMSNorm and dynamic per-token INT8 quantization on A3.
+    RMS_NORM_DYNAMIC_QUANT = auto()
     # BF16 SiTU plus per-token INT8 quantization on the A3 dense-MLP path.
     DEQUANT_SITU_QUANT = auto()
     # BF16 SiTU plus group-32 MXFP8 quantization on A5.
@@ -278,6 +280,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.DEQUANT_SITU_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.RMS_NORM_CAST,
