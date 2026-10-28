@@ -697,7 +697,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         gate = raw_gate_spec if raw_gate_non_spec is None else raw_gate_non_spec
         has_work = mixed_spec is not None or attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
         if (
-            getattr(self, "uses_mixed_projection", False)
+            self.uses_mixed_projection
             and has_work
             and (raw_gate_spec is None or raw_gate_non_spec is None)
             and gate is not None
