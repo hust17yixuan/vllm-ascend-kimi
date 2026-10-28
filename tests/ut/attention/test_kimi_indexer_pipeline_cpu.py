@@ -207,12 +207,13 @@ def test_q_stream_waits_for_k_projection_and_joins_before_topk(runtime):
     assert len(main_waits) == len(aux_waits) == 2
     assert events.index("q:hadamard:2") < main_waits[0] < aux_waits[1]
     assert events.index("main:k_norm") < main_waits[0]
-    assert aux_waits[1] < events.index("q:hadamard:1")
-    assert main_waits[0] < events.index("main:quant:8") < main_waits[1]
-    assert events.index("q:hadamard:1") < main_waits[1] < events.index("fused_cache_write")
+    assert aux_waits[1] < events.index("main:hadamard:1")
+    assert main_waits[0] < events.index("q:quant:8") < main_waits[1]
+    assert events.index("main:hadamard:1") < main_waits[1] < events.index("fused_cache_write")
     assert events.index("fused_cache_write") < events.index("topk")
     assert not any(":wait:" in event for event in events[events.index("fused_cache_write") + 1 :])
-    assert events.count("record:q") == events.count("record:main") == 2
+    assert events.count("record:q") == 1
+    assert events.count("record:main") == 2
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -323,4 +324,4 @@ def test_prequantized_latent_q_keeps_matmul_contract_and_stream_lifetime(runtime
     kwargs = runtime.npu.npu_quant_matmul.call_args.kwargs
     assert kwargs["output_dtype"] == torch.bfloat16
     assert kwargs["pertoken_scale"].shape == ((4,) if dtype == torch.int8 else (4, 4, 2))
-    assert runtime.events.count("record:q") == 3
+    assert runtime.events.count("record:q") == 2
