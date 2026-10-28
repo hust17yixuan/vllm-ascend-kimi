@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-from importlib.util import find_spec
 from typing import Any
 
 import numpy as np
@@ -39,7 +38,6 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
@@ -241,10 +239,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # its device storage is discarded and remapped empty.
         self.register_buffer("q_hadamard", None, persistent=False)
         self.register_buffer("k_hadamard", None, persistent=False)
-        hf_config = get_current_vllm_config().model_config.hf_config
-        self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
-        self._q_stream = None
-        self._fused_k_cache = None
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -259,49 +253,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.k_hadamard is None:
             hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
             self.k_hadamard = hadamard / (128**0.5)
-        if (
-            type(self) is AscendSFAIndexerBackend
-            and self._is_kimi_k31
-            and self.enable_sparse_li_c8
-            and not self.enable_sparse_li_c4
-            and self.head_dim == 128
-            and self.qk_rope_head_dim == 0
-            and get_current_vllm_config().lora_config is None
-        ):
-            if self._q_stream is None:
-                self._q_stream = torch_npu.npu.Stream()
-            if (
-                get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
-                and self.c8_k_cache_dtype == torch.float8_e4m3fn
-                and find_spec("cann_ops_transformer") is not None
-            ):
-                # Load the existing CANN entry before graph capture. It accepts
-                # separate page-strided K/scale views, unlike a packed epilogue.
-                from cann_ops_transformer import ops
-
-                self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
-
-    def _can_fuse_k_cache(self, hidden_states: torch.Tensor) -> bool:
-        if (
-            getattr(self, "_fused_k_cache", None) is None
-            or self._pcp_active
-            or self._dsa_cp_active
-            or hidden_states.dtype != torch.bfloat16
-            or hidden_states.shape[0] == 0
-            or len(self.k_cache.kv_cache) != 2
-        ):
-            return False
-        key, scale = self.k_cache.kv_cache
-        return (
-            key.dtype == torch.float8_e4m3fn
-            and scale.dtype == torch.float32
-            and key.ndim == 4
-            and scale.ndim == 4
-            and key.shape[:3] == scale.shape[:3]
-            and key.shape[2:] == (1, self.head_dim)
-            and scale.shape[2:] == (1, 1)
-            and key.stride(-1) == scale.stride(-1) == 1
-        )
 
     @property
     def num_cache_tensors(self) -> int:
@@ -312,10 +263,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _quantize_li_tensor(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply Hadamard transform and quantize for LI C8 or C4 path."""
         assert self.q_hadamard is not None
-        return self._quantize_transformed_li_tensor(x @ self.q_hadamard)
-
-    def _quantize_transformed_li_tensor(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize the BF16 Hadamard result without repeating its Cube work."""
+        x = x @ self.q_hadamard
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
         if self.enable_sparse_li_c4:
@@ -377,21 +325,25 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 slot_mapping,
             )
 
-    def _project_k(
+    def forward_k(
         self,
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        *,
-        projected_kw: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project K/weights, then normalize and rotate K before its Hadamard."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """k path: compute ``k_li`` (and ``k_li_scale`` when LI C8 is
+        enabled) from the hidden-states stage SFA hands in (raw states on
+        fused preprocess paths, prepared states on native paths). SFA then
+        persists the result through ``write_cache`` before the top-k stage
+        runs, since the top-k kernel reads the freshly written cache.
+
+        Also returns the non-K tail of the ``wk_weights_proj`` GEMM output
+        (``indexer_weights``) so the top-k stage can reuse it instead of
+        re-running the same GEMM on the same hidden states."""
         assert self.wk_weights_proj is not None
         assert self.k_norm is not None
 
-        if projected_kw is None:
-            projected_kw, _ = self.wk_weights_proj(hidden_states)
-        kw = projected_kw
+        kw, _ = self.wk_weights_proj(hidden_states)
         k_li = kw[:, : self.head_dim]
         indexer_weights = kw[:, self.head_dim :]
         k_li = self.k_norm(k_li).unsqueeze(1)
@@ -417,29 +369,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
             k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
 
-        return k_li, indexer_weights
-
-    def forward_k(
-        self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        *,
-        projected_kw: torch.Tensor | None = None,
-        quantize: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        k_li, indexer_weights = self._project_k(hidden_states, cos, sin, projected_kw=projected_kw)
         if self.enable_sparse_li_quant:
-            if quantize:
-                k_li, k_li_scale = self._quantize_li_tensor(k_li)
-                if self.enable_sparse_li_c8:
-                    k_li_scale = k_li_scale.unsqueeze(-1)
-            else:
-                # Keep the exact existing Hadamard and BF16 boundary. Only
-                # quantization and the two cache writes move into the epilogue.
-                assert self.q_hadamard is not None
-                k_li = (k_li @ self.q_hadamard).view(-1, self.head_dim)
-                k_li_scale = None
+            k_li, k_li_scale = self._quantize_li_tensor(k_li)
+            if self.enable_sparse_li_c8:
+                k_li_scale = k_li_scale.unsqueeze(-1)
         else:
             k_li_scale = None
 
@@ -491,14 +424,52 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 scale_handle.wait()
         return k_li, k_li_scale, slot_mapping
 
-    def _project_q(
+    def forward(
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> torch.Tensor:
-        """Project and rotate Q without reading the K cache."""
+        k_hidden_states: torch.Tensor,
+        indexer_metadata: AscendSFAIndexerMetadata,
+        compute_topk: bool = True,
+        attn_q_gather_handle: torch.distributed.Work | None = None,
+    ) -> torch.Tensor | None:
+        """Full indexer pipeline: k path -> cache write -> top-k selection.
+
+        The k path output is persisted first because the selection kernel
+        reads the freshly written cache. ``compute_topk=False`` (SFA layers
+        sharing top-k indices) still runs the k path and the write so the
+        cache stays up to date, and returns None.
+
+        The indexer metadata owns its RoPE tables and parallel-layout values;
+        DSA-CP metadata contains the local token shard that matches these
+        inputs."""
+        cos = indexer_metadata.cos
+        sin = indexer_metadata.sin
+        k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
+        if attn_q_gather_handle is not None:
+            # Keep the k projection overlapped with Q communication, but order
+            # the TP cache gathers after Q to avoid concurrent cross-group AIV
+            # collectives during graph replay. wait() adds a stream dependency.
+            attn_q_gather_handle.wait()
+        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        self.write_cache(k_li, k_li_scale, slot_mapping)
+        if not compute_topk:
+            return None
+
+        assert self.wk_weights_proj is not None
+        assert self.wq_b is not None
+        assert indexer_metadata.actual_seq_lengths_query is not None
+        assert indexer_metadata.actual_seq_lengths_key is not None
+
+        if hidden_states is k_hidden_states:
+            # The k path already ran wk_weights_proj on these hidden states
+            # (SFA hands both stages the same tensor); reuse its weights tail
+            # instead of duplicating the GEMM.
+            weights = indexer_weights
+        else:
+            kw, _ = self.wk_weights_proj(hidden_states)
+            weights = kw[:, self.head_dim :]
+
         if isinstance(q_c, tuple):
             q_c_tensor, q_c_scale = q_c
             q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
@@ -540,136 +511,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li_pe = q_li_pe.squeeze(2)
             q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
 
-        return q_li
-
-    def _forward_q(
-        self,
-        hidden_states: torch.Tensor,
-        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Size | None]:
-        q_li = self._project_q(hidden_states, q_c, cos, sin)
         q_li_scale = None
         q_li_shape_ori = None
         if self.enable_sparse_li_quant:
             q_li_shape_ori = q_li.shape
             q_li, q_li_scale = self._quantize_li_tensor(q_li)
-
-        return q_li, q_li_scale, q_li_shape_ori
-
-    def _forward_qk(
-        self,
-        hidden_states: torch.Tensor,
-        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        fuse_cache: bool,
-    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Size], torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """Pair Q Cube/K Vector, then Q Vector/K Cube; join before cache writes."""
-        main_stream = torch_npu.npu.current_stream()
-        q_stream = self._q_stream
-        kw, _ = self.wk_weights_proj(k_hidden_states)
-        q_stream.wait_stream(main_stream)
-        with torch_npu.npu.stream(q_stream):
-            q_li = self._project_q(hidden_states, q_c, cos, sin)
-            q_shape = q_li.shape
-            q_hadamard = q_li @ self.q_hadamard
-            for value in q_c if isinstance(q_c, tuple) else (q_c,):
-                value.record_stream(q_stream)
-        k_li, indexer_weights = self._project_k(k_hidden_states, cos, sin, projected_kw=kw)
-
-        # These two event edges form a stage boundary: both Q Hadamard and
-        # K LayerNorm must finish before Q quantization / K Hadamard begin.
-        main_stream.wait_stream(q_stream)
-        q_hadamard.record_stream(main_stream)
-        q_stream.wait_stream(main_stream)
-        with torch_npu.npu.stream(q_stream):
-            k_hadamard = k_li @ self.q_hadamard
-            k_li.record_stream(q_stream)
-        q_li, q_scale = self._quantize_transformed_li_tensor(q_hadamard)
-        main_stream.wait_stream(q_stream)
-        k_hadamard.record_stream(main_stream)
-
-        # Q is now ready on main; K Hadamard has joined before the cache
-        # epilogue. No Q-stream join is needed after IndexerQuantCache.
-        if fuse_cache:
-            k_li, k_scale = k_hadamard.view(-1, self.head_dim), None
-        else:
-            k_li, k_scale = self._quantize_transformed_li_tensor(k_hadamard)
-            k_scale = k_scale.unsqueeze(-1)
-        return (q_li, q_scale, q_shape), k_li, k_scale, indexer_weights
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor,
-        indexer_metadata: AscendSFAIndexerMetadata,
-        compute_topk: bool = True,
-        attn_q_gather_handle: torch.distributed.Work | None = None,
-    ) -> torch.Tensor | None:
-        """Full indexer pipeline: k path -> cache write -> top-k selection.
-
-        The k path output is persisted first because the selection kernel
-        reads the freshly written cache. ``compute_topk=False`` (SFA layers
-        sharing top-k indices) still runs the k path and the write so the
-        cache stays up to date, and returns None.
-
-        The indexer metadata owns its RoPE tables and parallel-layout values;
-        DSA-CP metadata contains the local token shard that matches these
-        inputs."""
-        cos = indexer_metadata.cos
-        sin = indexer_metadata.sin
-        fuse_cache = self._can_fuse_k_cache(k_hidden_states)
-        q_stream = getattr(self, "_q_stream", None) if compute_topk and k_hidden_states.shape[0] > 0 else None
-        q_result = None
-        if q_stream is not None:
-            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
-                hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
-            )
-        elif fuse_cache:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
-        else:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
-        if attn_q_gather_handle is not None:
-            # Keep the k projection overlapped with Q communication, but order
-            # the TP cache gathers after Q to avoid concurrent cross-group AIV
-            # collectives during graph replay. wait() adds a stream dependency.
-            attn_q_gather_handle.wait()
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
-        if fuse_cache:
-            self._fused_k_cache(
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                k_li,
-                slot_mapping.view(-1).to(torch.int32),
-                quant_mode="fp8",
-                round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
-            )
-        else:
-            self.write_cache(k_li, k_li_scale, slot_mapping)
-        if not compute_topk:
-            return None
-
-        assert self.wk_weights_proj is not None
-        assert self.wq_b is not None
-        assert indexer_metadata.actual_seq_lengths_query is not None
-        assert indexer_metadata.actual_seq_lengths_key is not None
-
-        if hidden_states is k_hidden_states:
-            # The k path already ran wk_weights_proj on these hidden states
-            # (SFA hands both stages the same tensor); reuse its weights tail
-            # instead of duplicating the GEMM.
-            weights = indexer_weights
-        else:
-            kw, _ = self.wk_weights_proj(hidden_states)
-            weights = kw[:, self.head_dim :]
-
-        if q_result is None:
-            q_result = self._forward_q(hidden_states, q_c, cos, sin)
-        q_li, q_li_scale, q_li_shape_ori = q_result
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
