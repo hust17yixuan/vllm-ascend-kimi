@@ -22,6 +22,7 @@ from vllm_ascend.models.kimi_k3_dspark import (
     AscendK3DSparkForCausalLM,
     AscendK3DSparkModel,
 )
+from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
 
@@ -38,9 +39,10 @@ def test_kimi_kda_marks_only_mixed_qkv_for_gmm_layout(uses_mixed_projection):
     assert getattr(attention.in_proj_qkvgfab, "_single_group_gmm_nz", False) is uses_mixed_projection
 
 
-@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+@pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
-def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
+def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, capturing, nz_layout):
     attention = kimi_k3.AscendKimiK3DeltaAttention.__new__(kimi_k3.AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     inner_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
@@ -64,6 +66,7 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
             return_value=SimpleNamespace(cudagraph_runtime_mode=runtime_mode),
         ),
         patch("vllm_ascend.models.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.torch.npu.is_current_stream_capturing", return_value=capturing),
         patch(
             "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.torch_npu.npu_grouped_matmul", return_value=[output]
         ) as grouped,
@@ -72,7 +75,7 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
         actual = attention._matmul_fused_qkv(qkv_input)
 
     torch.testing.assert_close(actual, output)
-    if runtime_mode == CUDAGraphMode.NONE:
+    if runtime_mode == CUDAGraphMode.NONE and not capturing:
         single_group.assert_called_once_with(layer, qkv_input)
         quant_method.apply.assert_not_called()
         kwargs = grouped.call_args.kwargs
@@ -86,13 +89,17 @@ def test_kimi_qkv_matmul_uses_model_dispatch(runtime_mode, nz_layout):
         quant_method.apply.assert_called_once_with(layer, qkv_input, bias=None)
 
 
-@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+@pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
-def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, nz_layout):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, capturing, nz_layout, prepared):
     layer = kimi_k3.AscendKimiK3RoutedLinear.__new__(kimi_k3.AscendKimiK3RoutedLinear)
     nn.Module.__init__(layer)
     method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
     x = torch.randn(4, 128, dtype=torch.bfloat16)
+    if prepared:
+        x = PreparedLinearInput(x.to(torch.float8_e4m3fn), torch.ones(4, 2, 2, dtype=torch.uint8), x.dtype)
     output = torch.randn(4, 192, dtype=torch.bfloat16)
     fallback_output = output.unsqueeze(0) if nz_layout else output
     quant_method = SimpleNamespace(quant_method=method, apply=MagicMock(return_value=fallback_output))
@@ -109,13 +116,14 @@ def test_kimi_routed_linear_uses_gmm_only_in_eager(runtime_mode, nz_layout):
             return_value=SimpleNamespace(cudagraph_runtime_mode=runtime_mode),
         ),
         patch("vllm_ascend.models.kimi_k3.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.models.kimi_k3.torch.npu.is_current_stream_capturing", return_value=capturing),
         patch.object(AscendW8A8MXFP8DynamicLinearMethod, "apply_single_group_gmm", return_value=output) as grouped,
     ):
         actual = layer.forward(x)
 
     torch.testing.assert_close(actual[0], output)
     assert actual[1] is None
-    if runtime_mode == CUDAGraphMode.NONE:
+    if runtime_mode == CUDAGraphMode.NONE and not capturing:
         grouped.assert_called_once_with(layer, x)
         quant_method.apply.assert_not_called()
     else:
