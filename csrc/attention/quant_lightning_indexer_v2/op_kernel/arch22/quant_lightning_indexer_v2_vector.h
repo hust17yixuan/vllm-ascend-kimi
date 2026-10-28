@@ -190,18 +190,22 @@ __aicore__ inline void ExtractIndex(const LocalTensor<uint32_t> &idxULocal, cons
   数据, 累加器出现 -inf 位型+8k 垃圾且 tile1 块整段缺失)。纯 V 回拷全程受 PipeBarrier 约束。
  */
 __aicore__ inline void MergeSortVecCopy(const LocalTensor<float> &mrgDst, int32_t mrgDstNum,
-                                        LocalTensor<float> &mrgSrc, int32_t mrgSrcNum, LocalTensor<float> &tmpTensor)
+                                        LocalTensor<float> &mrgSrc, int32_t mrgSrcNum, LocalTensor<float> &tmpTensor,
+                                        bool accumulatedFirst = false)
 {
     AscendC::MrgSort4Info params;
-    params.elementLengths[0] = mrgSrcNum;
-    params.elementLengths[1] = mrgDstNum;
+    params.elementLengths[0] = accumulatedFirst ? mrgDstNum : mrgSrcNum;
+    params.elementLengths[1] = accumulatedFirst ? mrgSrcNum : mrgDstNum;
     params.ifExhaustedSuspension = false;
     params.validBit = 0b0011;
     params.repeatTimes = 1;
 
     AscendC::MrgSortSrcList<float> srcList;
-    srcList.src1 = mrgSrc;
-    srcList.src2 = mrgDst;
+    // Private local candidates retain smaller IDs when scores tie: all IDs
+    // already accumulated precede the current S2 tile. Legacy callers keep
+    // their original source order through the default argument.
+    srcList.src1 = accumulatedFirst ? mrgDst : mrgSrc;
+    srcList.src2 = accumulatedFirst ? mrgSrc : mrgDst;
 
     AscendC::MrgSort<float>(tmpTensor, srcList, params);
     AscendC::PipeBarrier<PIPE_V>();
