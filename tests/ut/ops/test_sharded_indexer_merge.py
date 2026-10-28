@@ -14,6 +14,7 @@ import torch
 
 from vllm_ascend.attention.context_parallel.sharded_indexer import (
     MAX_GATHERED_CANDIDATE_BYTES,
+    MIN_SINGLE_TILE_ROWS,
     PACKED_PAIR_BYTES,
     distributed_topk,
     gathered_candidate_row_tile,
@@ -43,9 +44,13 @@ def test_row_tile_respects_byte_budget(rows, world_size, local_k):
     if rows == 0:
         assert tile == 0
         return
-    assert tile >= 1
-    # The gathered buffer for one tile never exceeds the budget.
-    assert tile * world_size * local_k * PACKED_PAIR_BYTES <= MAX_GATHERED_CANDIDATE_BYTES or tile == 1
+    assert tile >= MIN_SINGLE_TILE_ROWS
+    # Above the guaranteed single-tile ceiling the gathered buffer stays within
+    # budget; at or below it the floor guarantees one tile regardless of budget.
+    assert (
+        tile * world_size * local_k * PACKED_PAIR_BYTES <= MAX_GATHERED_CANDIDATE_BYTES
+        or tile == MIN_SINGLE_TILE_ROWS
+    )
 
 
 def test_row_tile_is_single_iteration_for_decode_shapes():
@@ -54,9 +59,15 @@ def test_row_tile_is_single_iteration_for_decode_shapes():
         assert gathered_candidate_row_tile(rows, 8, 2048) >= rows
 
 
-def test_row_tile_falls_back_to_one_row_when_single_row_exceeds_budget():
-    huge_k = MAX_GATHERED_CANDIDATE_BYTES  # one row alone blows the budget
-    assert gathered_candidate_row_tile(10, 8, huge_k) == 1
+def test_row_tile_guarantees_single_tile_up_to_ceiling():
+    # 32-way concurrency x 4 DSpark draft tokens -> 128 query rows, with headroom
+    # to 256. Both must run in a single all_gather + merge for every DCP size,
+    # even if the gathered workspace nominally exceeds the byte budget.
+    for world_size in (1, 2, 4, 8):
+        for rows in (1, 128, MIN_SINGLE_TILE_ROWS):
+            assert gathered_candidate_row_tile(rows, world_size, 2048) >= rows
+    # The floor binds (overrides the budget) only under extreme world * K.
+    assert gathered_candidate_row_tile(MIN_SINGLE_TILE_ROWS, 8, MAX_GATHERED_CANDIDATE_BYTES) == MIN_SINGLE_TILE_ROWS
 
 
 def test_fp32_id_key_is_exact_and_order_preserving():

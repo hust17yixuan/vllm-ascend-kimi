@@ -66,6 +66,14 @@ def merge_topk_candidates(
 MAX_GATHERED_CANDIDATE_BYTES = 256 << 20
 # int32 global id + fp32 score bits per packed candidate.
 PACKED_PAIR_BYTES = 8
+# Guaranteed single-tile query ceiling. Any batch up to this many rows always
+# runs in one all_gather + merge, even if the gathered workspace nominally
+# exceeds MAX_GATHERED_CANDIDATE_BYTES. This keeps the launch count stable for
+# decode and speculative-decode bursts (e.g. 32-way concurrency x 4 DSpark
+# draft tokens -> 128 query rows, with headroom to 256). For realistic DCP
+# sizes the byte budget already permits far more than this, so the floor only
+# binds under extreme world * K, where the per-tile workspace stays bounded.
+MIN_SINGLE_TILE_ROWS = 256
 
 
 def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int:
@@ -73,11 +81,13 @@ def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int
 
     Host-side shapes only (no device sync). All ranks share ``rows``, so the
     tile sequence is identical across ranks, keeping the collective in lockstep.
+    Batches up to ``MIN_SINGLE_TILE_ROWS`` always run in a single tile.
     """
     if rows == 0:
         return rows
     row_bytes = world_size * local_k * PACKED_PAIR_BYTES
-    return max(1, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
+    budget_tile = max(1, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
+    return max(MIN_SINGLE_TILE_ROWS, budget_tile)
 
 
 def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
