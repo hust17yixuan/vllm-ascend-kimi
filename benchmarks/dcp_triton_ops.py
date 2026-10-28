@@ -112,7 +112,9 @@ def cases(rows):
     def unpack():
         keys = torch.empty((rows, world * topk), device="npu")
         values = torch.empty_like(keys)
-        si._unpack_candidates[(rows, triton.cdiv(world * topk, 2048))](gathered, keys, values, rows, topk, world, 2048)
+        programs = si._merge_program_count(rows)
+        block = min(si.UNPACK_COL_BLOCK, triton.next_power_of_2(topk))
+        si._unpack_candidates[(programs,)](gathered, keys, values, rows, topk, world, block, programs)
         return keys, values
 
     yield "candidate_unpack", unpack, lambda: torch_unpack(gathered, rows), "exact"
@@ -121,7 +123,10 @@ def cases(rows):
 
     def select():
         result = torch.empty((rows, 1, topk), dtype=torch.int32, device="npu")
-        si._select_candidates[(rows, triton.cdiv(topk, 256))](selected, values, result, world * topk, topk, 256)
+        programs = si._merge_program_count(rows)
+        si._select_candidates[(programs,)](
+            selected, values, result, rows, world * topk, topk, triton.next_power_of_2(topk), programs
+        )
         return result
 
     yield (

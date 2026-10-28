@@ -154,9 +154,9 @@ def packed_candidate_ops(local_selector):
     return module
 
 
-@pytest.mark.parametrize("rows", [0, 1, 16, 17, 64, 65, 129])
+@pytest.mark.parametrize("rows", [0, 1, 16, 17, 63, 64, 65, 129])
 @pytest.mark.parametrize("return_local", [False, True])
-def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_local, packed_candidate_ops):
+def test_distributed_output_uses_packed_exchange_single_gather(rows, return_local, packed_candidate_ops):
     world, topk, interleave = 2, 7, 128
     indices = torch.arange(topk, dtype=torch.int32)[None, None] + torch.arange(rows)[:, None, None] * interleave
     indices = indices.to(torch.int32)
@@ -188,9 +188,49 @@ def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_lo
             else local_to_global(indices, world, 0, interleave)
         )
         assert torch.equal(actual, expected)
-        assert calls == [min(64, rows - start) for start in range(0, rows, 64)]
-    assert packed_candidate_ops.pack_local_candidates.call_count == world * ((rows + 63) // 64)
-    assert packed_candidate_ops.merge_packed_candidates.call_count == world * ((rows + 63) // 64)
+        # Candidate workspace stays far within budget: one all_gather covers it.
+        assert calls == ([rows] if rows else [])
+    tiles = 1 if rows else 0
+    assert packed_candidate_ops.pack_local_candidates.call_count == world * tiles
+    assert packed_candidate_ops.merge_packed_candidates.call_count == world * tiles
+
+
+@pytest.mark.parametrize("rows", [65, 200])
+def test_distributed_output_tiles_when_candidate_workspace_exceeds_budget(rows, monkeypatch, packed_candidate_ops):
+    import vllm_ascend.attention.context_parallel.sharded_indexer as module
+
+    world, topk, interleave = 2, 7, 128
+    # Force a tiny budget so the byte-budget tiling splits into several tiles;
+    # every rank must still walk the identical tile sequence (collective safety)
+    # and produce the full, concatenated result.
+    tile = 32
+    monkeypatch.setattr(module, "MAX_GATHERED_CANDIDATE_BYTES", tile * world * topk * module.PACKED_PAIR_BYTES)
+    indices = torch.arange(topk, dtype=torch.int32)[None, None] + torch.arange(rows)[:, None, None] * interleave
+    indices = indices.to(torch.int32)
+    scores = torch.ones_like(indices, dtype=torch.float32)
+    for rank in range(world):
+        calls = []
+        offset = 0
+
+        def all_gather(tensor, dim, calls=calls):
+            nonlocal offset
+            assert dim == 0
+            start, offset = offset, offset + tensor.shape[0]
+            calls.append(tensor.shape[0])
+            return torch.cat(
+                [
+                    packed_candidate_ops.pack_local_candidates.side_effect(
+                        indices[start:offset], scores[start:offset], world, r, interleave
+                    )
+                    for r in range(world)
+                ],
+                0,
+            )
+
+        group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=all_gather)
+        actual = distributed_topk(indices, scores, group, topk, interleave)
+        assert torch.equal(actual, local_to_global(indices, world, 0, interleave))
+        assert calls == [min(tile, rows - start) for start in range(0, rows, tile)]
 
 
 @pytest.mark.parametrize(

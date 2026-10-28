@@ -58,26 +58,50 @@ def merge_topk_candidates(
     return torch.where(torch.isfinite(selected_scores), selected_ids, -1).to(torch.int32)
 
 
+# Upper bound on the all-gathered candidate workspace (bytes). The row tiling
+# exists only to bound this buffer, whose size is rows * world * K *
+# PACKED_PAIR_BYTES. Decode and high-concurrency batches stay well within the
+# budget and run a single iteration (one all_gather, one merge); only very long
+# prefill falls back to a small number of large tiles.
+MAX_GATHERED_CANDIDATE_BYTES = 256 << 20
+# int32 global id + fp32 score bits per packed candidate.
+PACKED_PAIR_BYTES = 8
+
+
+def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int:
+    """Rows per all_gather so the gathered candidate buffer stays in budget.
+
+    Host-side shapes only (no device sync). All ranks share ``rows``, so the
+    tile sequence is identical across ranks, keeping the collective in lockstep.
+    """
+    if rows == 0:
+        return rows
+    row_bytes = world_size * local_k * PACKED_PAIR_BYTES
+    return max(1, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
+
+
 def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
     from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
 
     # Exchange candidates only. Never gather an indexer's token-history cache.
-    # Bound prefill candidate workspace independently of prompt history and
-    # max_num_batched_tokens. Every rank executes the same fixed row tiles.
-    query_tile = 64
-    output = torch.empty((indices.shape[0], 1, topk), dtype=torch.int32, device=indices.device)
-    for start in range(0, indices.shape[0], query_tile):
-        end = start + query_tile
+    rows, local_k = indices.shape[0], indices.shape[-1]
+    output = torch.empty((rows, 1, topk), dtype=torch.int32, device=indices.device)
+    if rows == 0:
+        return output
+    tile = gathered_candidate_row_tile(rows, group.world_size, local_k)
+    local_rank = group.rank_in_group if return_local else None
+    for start in range(0, rows, tile):
+        end = min(start + tile, rows)
         packed = pack_local_candidates(
             indices[start:end], scores[start:end], group.world_size, group.rank_in_group, interleave
         )
         gathered = group.all_gather(packed, dim=0)
         merge_packed_candidates(
             gathered,
-            packed.shape[0],
+            end - start,
             group.world_size,
             topk,
-            local_rank=group.rank_in_group if return_local else None,
+            local_rank=local_rank,
             interleave=interleave,
             out=output[start:end],
         )
