@@ -2391,7 +2391,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
 
 
 @pytest.mark.parametrize("indexer_dtype,indexer_scale_dim", [(torch.bfloat16, 0), (torch.int8, 1)])
-def test_sparse_hybrid_page_alignment_uses_a_common_multiple(indexer_dtype, indexer_scale_dim):
+def test_sparse_hybrid_page_alignment_preserves_native_component_pages(indexer_dtype, indexer_scale_dim):
     specs = {
         "main": AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16),
         "indexer": AscendSFAIndexerCacheSpec(
@@ -2405,12 +2405,11 @@ def test_sparse_hybrid_page_alignment_uses_a_common_multiple(indexer_dtype, inde
     }
     original = dict(specs)
     attn_utils._align_hybrid_attention_page_sizes(specs, minimum_page_size=800000)
-    assert specs["main"].page_size_bytes == specs["indexer"].page_size_bytes
-    assert specs["main"].page_size_bytes >= 800000
-    for name, spec in specs.items():
-        assert spec.page_size_bytes % original[name].page_size_bytes == 0
-        assert spec.block_size % 128 == 0
-        assert spec.page_size_padded is None
+    # PR4's paired planner aligns recurrent states to main pages separately.
+    # Enlarging token blocks to equalize MLA/indexer bytes changes ownership.
+    assert specs == original
+    assert specs["main"].page_size_bytes == 147456
+    assert specs["indexer"].page_size_bytes == (32768 if indexer_scale_dim == 0 else 16640)
 
 
 def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):

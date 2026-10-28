@@ -118,8 +118,13 @@ def _qualifies_fast_path(
         return False
     num_tokens, num_heads = ql_nope.shape[:2]
     for tensor, block in ((ql_nope, block_n), (q_pe, block_r)):
+        if tensor.stride(-1) != 1:
+            return False
         last_base = (num_tokens - 1) * tensor.stride(0) + (num_heads - 1) * tensor.stride(1)
-        if last_base + block > tensor.numel():
+        # NoPE preserves the Q-tail view into the 192-D projection. numel()
+        # counts logical elements, not its strided span in the backing storage.
+        available = tensor.untyped_storage().nbytes() // tensor.element_size() - tensor.storage_offset()
+        if last_base + block > available:
             return False
     return True
 

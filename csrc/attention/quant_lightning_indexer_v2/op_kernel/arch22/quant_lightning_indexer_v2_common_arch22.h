@@ -113,6 +113,7 @@ struct ConstInfo {
     uint32_t keyDequantScaleStride0 = 0; // k_scale 第0维真实 stride (同上)
     LI_LAYOUT outputLayout;           // 输出的格式
     bool attenMaskFlag = false;
+    bool useLocalVisibleLengths = false; // private return_value=2: FP32 values + causal local prefix
     uint32_t cmpRatio = 1; // 压缩率
 
     uint32_t actualLenQDims = 0U;     // query的actualSeqLength 的维度
