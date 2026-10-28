@@ -1,4 +1,5 @@
 import ast
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
     _align_hybrid_attention_page_sizes,
@@ -385,6 +387,7 @@ def test_kimi_pcp_uses_global_kda_and_local_sfa_metadata(graph_mode):
             )
         ),
         pcp_manager=SimpleNamespace(build_attention_context=MagicMock(return_value=context)),
+        device_metadata=None,
     )
     mamba_group = _group(_mamba_spec())
     sfa_group = SimpleNamespace(kv_cache_spec=object())
@@ -413,6 +416,48 @@ def test_kimi_pcp_uses_global_kda_and_local_sfa_metadata(graph_mode):
     assert global_.args[3] is context.global_block_tables
     assert global_.args[5] == [[], [mamba_group]]
     assert global_.kwargs == {"use_pcp_padding": False, "pcp_context": context}
+
+
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_kimi_pcp_builds_local_and_global_metadata_in_one_device_lifecycle(graph_mode):
+    owner = TargetDeviceMetadata()
+    task = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 0)
+    provider = SimpleNamespace(
+        defer_device_metadata=lambda **kwargs: nullcontext(),
+        take_device_metadata_tasks=MagicMock(return_value=(task,)),
+    )
+    groups = [
+        [SimpleNamespace(kv_cache_spec=object(), get_metadata_builder=lambda _: provider)],
+        [SimpleNamespace(kv_cache_spec=_mamba_spec(), get_metadata_builder=lambda _: provider)],
+    ]
+    context = SimpleNamespace(global_batch=object(), global_block_tables=object(), global_slot_mappings=object())
+    state = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="kimi_linear", linear_attn_config={"num_heads": 96})
+            )
+        ),
+        pcp_manager=SimpleNamespace(build_attention_context=MagicMock(return_value=context)),
+        device_metadata=owner,
+    )
+    sfa, kda = SimpleNamespace(), SimpleNamespace()
+    with patch.object(
+        AscendMambaHybridModelState, "_build_attn_metadata_for_batch", side_effect=[{"sfa": sfa}, {"kda": kda}]
+    ):
+        result = AscendMambaHybridModelState.prepare_attn(
+            state, object(), graph_mode, (), object(), groups, MagicMock()
+        )
+    assert result == {"sfa": sfa, "kda": kda}
+    assert sfa.device_metadata_executor is owner.executor
+    assert kda.device_metadata_executor is owner.executor
+    provider.take_device_metadata_tasks.assert_called_once_with()
+    if graph_mode == CUDAGraphMode.FULL:
+        assert owner._tasks == (task,)
+        owner.begin_forward()
+    assert owner.executor.submission_in_flight
+    owner.finish()
+    assert not owner._tasks
+    assert not owner.executor.submission_in_flight
 
 
 def test_prepare_attn_propagates_actual_request_count_to_metadata_builder():

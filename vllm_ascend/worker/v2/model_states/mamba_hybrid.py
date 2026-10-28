@@ -308,33 +308,46 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             mamba_groups = [
                 [group for group in groups if isinstance(group.kv_cache_spec, MambaSpec)] for groups in attn_groups
             ]
-            metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
-                self,
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                local_groups,
-                kv_cache_config,
-                for_capture,
-                use_pcp_padding=True,
-                pcp_context=pcp_context,
-            )
-            metadata.update(
-                AscendMambaHybridModelState._build_attn_metadata_for_batch(
+
+            def build_pcp_metadata(**kwargs):
+                metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
                     self,
-                    pcp_context.global_batch,
+                    input_batch,
                     cudagraph_mode,
-                    pcp_context.global_block_tables,
-                    pcp_context.global_slot_mappings,
-                    mamba_groups,
+                    block_tables,
+                    slot_mappings,
+                    local_groups,
                     kv_cache_config,
                     for_capture,
-                    use_pcp_padding=False,
+                    use_pcp_padding=True,
                     pcp_context=pcp_context,
                 )
-            )
-            self.attn_metadata = metadata
+                metadata.update(
+                    AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                        self,
+                        pcp_context.global_batch,
+                        cudagraph_mode,
+                        pcp_context.global_block_tables,
+                        pcp_context.global_slot_mappings,
+                        mamba_groups,
+                        kv_cache_config,
+                        for_capture,
+                        use_pcp_padding=False,
+                        pcp_context=pcp_context,
+                    )
+                )
+                return metadata
+
+            if self.device_metadata is not None:
+                # One target step owns both local SFA and global KDA producers.
+                self.attn_metadata = self.device_metadata.run_build(
+                    build_pcp_metadata,
+                    attn_groups=attn_groups,
+                    full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+                    for_cudagraph_capture=for_capture,
+                )
+            else:
+                self.attn_metadata = build_pcp_metadata()
         else:
             self.attn_metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
                 self,
