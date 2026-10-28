@@ -97,9 +97,10 @@ class KDARowParallelLinear(RowParallelLinear):
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
+        # Sequence parallelism defers only TP reduction to the decoder.
+        if self.pcp_group.world_size > 1:
+            output = self.pcp_group.all_reduce(output)
         if self.reduce_results:
-            if self.pcp_group.world_size > 1:
-                output = self.pcp_group.all_reduce(output)
             if self.tp_group.world_size > 1:
                 output = self.tp_group.all_reduce(output)
         if not self.return_bias:

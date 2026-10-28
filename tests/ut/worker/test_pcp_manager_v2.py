@@ -546,7 +546,10 @@ def test_attention_context_collects_global_pcp_data(dcp_world_size, is_prefillin
     num_blocks = np.arange(16, dtype=np.int32).reshape(2, 8)
     manager._global_batch = input_batch
     manager._local_batch = SimpleNamespace(
-        num_reqs=3, num_tokens=input_batch.num_tokens, idx_mapping_np=np.array([3, 3, 7], dtype=np.int32)
+        num_reqs=3,
+        num_tokens=input_batch.num_tokens,
+        num_tokens_after_padding=input_batch.num_tokens_after_padding,
+        idx_mapping_np=np.array([3, 3, 7], dtype=np.int32),
     )
     manager._local_gather_idx = torch.arange(input_batch.num_tokens + 3, dtype=torch.int64)
     manager._block_tables = SimpleNamespace(

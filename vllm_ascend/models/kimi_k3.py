@@ -90,7 +90,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.kda_parallel import get_kda_state_shape
+from vllm_ascend.ops.kda_parallel import KDARowParallelLinear, get_kda_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
@@ -744,6 +744,9 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if vllm_config.lora_config is not None:
             return False
         o_proj = self.self_attn.o_proj
+        # PCP KDA owns combined TP/PCP head shards and its own reductions.
+        if isinstance(o_proj, KDARowParallelLinear):
+            return False
         if KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is not None:
             return False
         o_proj.custom_op = KimiOProjMMReduceScatterOp(o_proj)

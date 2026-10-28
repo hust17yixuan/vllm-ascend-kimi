@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm_ascend.models import kimi_k3
 from vllm_ascend.ops import kda_parallel, kda_pcp
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
 
@@ -42,6 +43,53 @@ def test_kda_projections_cover_global_heads_once(tp, pcp):
         head_input = torch.arange(2 * width, dtype=torch.float32).view(2, width).chunk(size, dim=1)[rank]
         contributions.append(out(head_input)[0])
     torch.testing.assert_close(sum(contributions), torch.arange(2 * width).view(2, width).float() @ output_weight.T)
+
+
+@pytest.mark.parametrize("reduce_results", [False, True])
+def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_results):
+    calls = []
+
+    def reduce_pcp(value):
+        calls.append("pcp")
+        return value * 2
+
+    def reduce_tp(value):
+        calls.append("tp")
+        return value * 4
+
+    tp = SimpleNamespace(world_size=4, rank_in_group=0, all_reduce=reduce_tp)
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0, all_reduce=reduce_pcp)
+    with (
+        patch.object(kda_parallel, "get_tp_group", return_value=tp),
+        patch.object(kda_parallel, "get_pcp_group", return_value=pcp),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=4),
+    ):
+        projection = kda_parallel.KDARowParallelLinear(64, 8, bias=False, reduce_results=reduce_results)
+    projection.weight.data.fill_(1)
+    output = projection(torch.ones(3, 8))[0]
+    torch.testing.assert_close(output, torch.full((3, 8), 64.0 if reduce_results else 16.0))
+    assert calls == (["pcp", "tp"] if reduce_results else ["pcp"])
+
+
+def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
+    tp = SimpleNamespace(world_size=4, rank_in_group=0)
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0)
+    with (
+        patch.object(kda_parallel, "get_tp_group", return_value=tp),
+        patch.object(kda_parallel, "get_pcp_group", return_value=pcp),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=4),
+    ):
+        projection = kda_parallel.KDARowParallelLinear(64, 8, bias=False)
+    layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.use_sequence_parallel = True
+    layer.use_attn_residuals = True
+    layer.self_attn = SimpleNamespace(o_proj=projection)
+    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(kimi_k3, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=0))
+    assert not layer._enable_o_proj_mm_reduce_scatter(SimpleNamespace(lora_config=None))
 
 
 def make_builder(pcp_rank, capacity=16):
