@@ -8,6 +8,9 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 
 class KimiK31TextConfig(KimiLinearConfig):
+    # Preserve K3.1 identity when with_hf_config enters the kimi_linear model.
+    is_kimi_k31 = True
+
     def __init__(self, dsa_config: dict | None = None, **kwargs):
         super().__init__(**kwargs)
         self.dsa_config = dsa_config
