@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -241,7 +241,16 @@ def test_sfa_indexer_builder_defers_local_qli_only_in_target_scope(mock_cos_sin,
     config.index_n_heads, config.index_head_dim = 32, 128
     common = _make_common_metadata()
     plan = torch.empty(1024, dtype=torch.int32)
+
+    # This CPU test owns producer scheduling; length math is covered separately.
+    def build_local_lengths(seq_lens, query_lens, key_lengths, visible_lengths, *args):
+        key_lengths.copy_(torch.tensor([2, 2], dtype=key_lengths.dtype))
+        visible_lengths.zero_()
+
+    length_ops = ModuleType("vllm_ascend.ops.triton.sharded_indexer")
+    length_ops.build_local_lengths = build_local_lengths
     with (
+        patch.dict("sys.modules", {length_ops.__name__: length_ops}),
         patch(
             "vllm_ascend.attention.indexer.get_dcp_group", return_value=SimpleNamespace(world_size=2, rank_in_group=1)
         ),

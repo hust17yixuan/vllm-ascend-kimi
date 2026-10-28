@@ -7,6 +7,11 @@ import torch
 MAX_EXACT_FLOAT32_INTEGER = 1 << 24
 
 
+def use_local_topk_output(sharded_indexer: bool, pcp_size: int, dsa_cp: bool, *, turboquant: bool = False) -> bool:
+    """Keep one output coordinate system for producing and shared-index layers."""
+    return sharded_indexer and pcp_size == 1 and not dsa_cp and not turboquant
+
+
 def query_visible_lengths(seq_lens, cum_query_lens, rows, requests):
     """Global causal prefix length per varlen query, with padded rows empty."""
     visible = (seq_lens[requests] - cum_query_lens[requests] + rows + 1).clamp_min(0)
@@ -25,7 +30,9 @@ def local_to_global(indices, world_size: int, rank: int, interleave: int):
     return torch.where(indices >= 0, mapped, -1).to(torch.int32)
 
 
-def merge_topk_candidates(indices, scores, topk: int):
+def merge_topk_candidates(
+    indices, scores, topk: int, *, local_rank: int | None = None, world_size: int = 1, interleave: int = 1
+):
     """Use the QLI comparator score and global-ID ascending tie order.
 
     Scores are FP32 transport values of the native QLI comparator. Casting
@@ -44,19 +51,34 @@ def merge_topk_candidates(indices, scores, topk: int):
     score_order = torch.argsort(values, dim=-1, descending=True, stable=True)[..., :topk]
     selected_ids = torch.gather(ids, -1, score_order)
     selected_scores = torch.gather(values, -1, score_order)
+    if local_rank is not None:
+        from vllm_ascend.ops.triton.sharded_indexer import select_local_candidates
+
+        return select_local_candidates(selected_ids, selected_scores, world_size, local_rank, interleave)
     return torch.where(torch.isfinite(selected_scores), selected_ids, -1).to(torch.int32)
 
 
-def distributed_topk(indices, scores, group, topk: int, interleave: int):
-    global_ids = local_to_global(indices, group.world_size, group.rank_in_group, interleave)
+def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
+    from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
+
     # Exchange candidates only. Never gather an indexer's token-history cache.
     # Bound prefill candidate workspace independently of prompt history and
     # max_num_batched_tokens. Every rank executes the same fixed row tiles.
     query_tile = 64
-    result = []
+    output = torch.empty((indices.shape[0], 1, topk), dtype=torch.int32, device=indices.device)
     for start in range(0, indices.shape[0], query_tile):
         end = start + query_tile
-        all_ids = group.all_gather(global_ids[start:end].contiguous(), dim=-1)
-        all_scores = group.all_gather(scores[start:end].contiguous(), dim=-1)
-        result.append(merge_topk_candidates(all_ids, all_scores, topk))
-    return torch.cat(result, dim=0) if result else global_ids
+        packed = pack_local_candidates(
+            indices[start:end], scores[start:end], group.world_size, group.rank_in_group, interleave
+        )
+        gathered = group.all_gather(packed, dim=0)
+        merge_packed_candidates(
+            gathered,
+            packed.shape[0],
+            group.world_size,
+            topk,
+            local_rank=group.rank_in_group if return_local else None,
+            interleave=interleave,
+            out=output[start:end],
+        )
+    return output
