@@ -59,7 +59,24 @@ class BaseDeviceAdaptor:
         head_dim: int,
         topk: int,
     ) -> torch.Tensor:
-        raise NotImplementedError("Owner-local FP8 QLI metadata requires the A5 native QLI kernel")
+        if not uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            raise NotImplementedError("Owner-local INT8 QLI metadata requires the A3 native QLI kernel")
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            num_heads_q,
+            1,
+            head_dim,
+            topk,
+            2,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=seq_lens,
+            batch_size=seq_lens.shape[0],
+            max_seqlen_q=-1,
+            max_seqlen_k=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=0,
+            cmp_ratio=1,
+        )
 
     @staticmethod
     def indexer_select_local_candidates(
@@ -83,35 +100,17 @@ class BaseDeviceAdaptor:
             or kv_cache.dtype != torch.int8
         ):
             raise NotImplementedError("Owner-local INT8 QLI candidates require A3 INT8 query and key caches")
-        cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
-        seqused_k = actual_seq_lengths_key.to(torch.int32)
-        metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-            q_li.shape[1],
-            1,
-            q_li.shape[-1],
-            topk,
-            2,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_k=seqused_k,
-            batch_size=seqused_k.shape[0],
-            max_seqlen_q=-1,
-            max_seqlen_k=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=0,
-            cmp_ratio=1,
-        )
         return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float16).contiguous(),
             quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float16).contiguous(),
             kv_scale_cache.squeeze(2),
-            cu_seqlens_q,
-            seqused_k,
+            query_start_loc,
+            seq_lens,
             block_table,
             local_visible_lengths.to(torch.int32).reshape(-1, 1).contiguous(),
-            metadata,
+            qli_metadata,
             topk,
         )
 

@@ -50,12 +50,14 @@ def load_adaptor(native, metadata, *, native_int8=True):
     module = ast.parse(source.read_text(encoding="utf-8"))
     adaptor = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "BaseDeviceAdaptor")
     adaptor.body = [
-        n for n in adaptor.body if isinstance(n, ast.FunctionDef) and n.name == "indexer_select_local_candidates"
+        n
+        for n in adaptor.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"build_indexer_local_metadata", "indexer_select_local_candidates"}
     ]
 
     def pad(tensor, padding, value):
-        assert padding == (1, 0) and value == 0
-        return Tensor((tensor.shape[0] + 1,), tensor.dtype, data=[0, *tensor.data])
+        raise AssertionError("Producer query_start_loc already contains the leading zero")
 
     namespace = {
         "get_current_hardware_profile": lambda: None,
@@ -89,7 +91,7 @@ class TestA3QLILocalCandidates(unittest.TestCase):
             query = Tensor((1, 1, 128), query_dtype)
             key = Tensor((1, 1, 128), key_dtype)
             with self.assertRaises(NotImplementedError):
-                adaptor.indexer_select_local_candidates(query, other, key, *([other] * 6))
+                adaptor.indexer_select_local_candidates(query, other, key, *([other] * 6), qli_metadata=object())
 
     def test_other_standard_devices_do_not_enter_the_a3_int8_kernel(self):
         def unexpected(*args, **kwargs):
@@ -98,7 +100,9 @@ class TestA3QLILocalCandidates(unittest.TestCase):
         adaptor = load_adaptor(unexpected, unexpected, native_int8=False)
         tensor = Tensor((1, 1, 128), "int8")
         with self.assertRaises(NotImplementedError):
-            adaptor.indexer_select_local_candidates(*([tensor] * 9))
+            adaptor.indexer_select_local_candidates(*([tensor] * 9), qli_metadata=object())
+        with self.assertRaises(NotImplementedError):
+            adaptor.build_indexer_local_metadata(tensor, tensor, num_heads_q=32, head_dim=128, topk=2048)
 
     def test_int8_query_uses_fp16_scales_and_preserves_independent_history_views(self):
         key = Tensor((7, 128, 1, 128), "int8", stride0=16640)
@@ -110,10 +114,16 @@ class TestA3QLILocalCandidates(unittest.TestCase):
         visible = Tensor((5,), "int64", data=[0, 1, 7, 128, 1024])
         output = (object(), object())
         metadata_buffer = object()
+        query_start_loc = Tensor((3,), "int32", data=[0, 2, 5])
+        seq_lens = Tensor((2,), "int32", data=[0, 1024])
+        metadata_calls = []
 
         def metadata(*args, **kwargs):
+            metadata_calls.append((args, kwargs))
             self.assertEqual(args, (32, 1, 128, 2048, 2))
             self.assertEqual(kwargs["cu_seqlens_q"].data, [0, 2, 5])
+            self.assertIs(kwargs["cu_seqlens_q"], query_start_loc)
+            self.assertIs(kwargs["seqused_k"], seq_lens)
             self.assertEqual(kwargs["seqused_k"].dtype, "int32")
             self.assertEqual(kwargs["batch_size"], 2)
             self.assertEqual(kwargs["layout_q"], "TND")
@@ -133,6 +143,8 @@ class TestA3QLILocalCandidates(unittest.TestCase):
             self.assertEqual(args[4].stride0, 8320)
             self.assertEqual(args[4].shape, (7, 128, 1))
             self.assertEqual(args[5].data, [0, 2, 5])
+            self.assertIs(args[5], query_start_loc)
+            self.assertIs(args[6], seq_lens)
             self.assertIs(args[7], block_table)
             self.assertEqual(args[8].dtype, "int32")
             self.assertEqual(args[8].shape, (5, 1))
@@ -142,20 +154,28 @@ class TestA3QLILocalCandidates(unittest.TestCase):
             return output
 
         try:
-            result = load_adaptor(native, metadata).indexer_select_local_candidates(
-                q,
-                weights,
-                key,
-                scale,
-                block_table,
-                Tensor((2,), "int64", data=[2, 5]),
-                Tensor((2,), "int64", data=[0, 1024]),
-                q_scale,
-                visible,
+            adaptor = load_adaptor(native, metadata)
+            plan = adaptor.build_indexer_local_metadata(
+                query_start_loc, seq_lens, num_heads_q=32, head_dim=128, topk=2048
             )
+            self.assertIs(plan, metadata_buffer)
+            for _ in range(2):
+                result = adaptor.indexer_select_local_candidates(
+                    q,
+                    weights,
+                    key,
+                    scale,
+                    block_table,
+                    query_start_loc,
+                    seq_lens,
+                    q_scale,
+                    visible,
+                    qli_metadata=plan,
+                )
+                self.assertIs(result, output)
         except NotImplementedError as error:
             self.fail(str(error))
-        self.assertIs(result, output)
+        self.assertEqual(len(metadata_calls), 1)
 
 
 if __name__ == "__main__":

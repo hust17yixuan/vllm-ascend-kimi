@@ -141,8 +141,11 @@ FP32 比较值、未来高分、变长请求、图重放、长序列普通累加
   `sparse_values` 的类型由调用方张量和产品注册确定，tiling 按架构和模式校验；
   不在共享 InferDataType 中覆盖它。A3 新增的本地长度和完整 score 形状校验
   仅作用于 Arch22 私有模式。
-- A3 沿用 `BaseDeviceAdaptor`，不新增适配类，不修改工厂映射。只在 Base 的
-  `indexer_select_local_candidates` 和量化 SFA 底层封装中增加 A3 INT8 适配；
+- A3 沿用 `BaseDeviceAdaptor`，不新增适配类，不修改工厂映射。在 Base 的
+  `build_indexer_local_metadata`、`indexer_select_local_candidates` 和量化 SFA
+  底层封装中增加 A3 INT8 适配。metadata 沿用 producer 预先生成、跨层共享的
+  调用约定，直接复用含前导零的 query start 和预生成 metadata，不在每个
+  consumer 内重新 padding 或构建 metadata；
   公共 `execute_sparse_flash_attention_process` 和整个 `A5DeviceAdaptor`
   保持发布基线源码。硬件 profile 和 family 枚举同样保留基线，不新增
   `INT8_SPARSE`。现有 `device_config.py` 内的纯函数统一限定 A3 适用范围，
