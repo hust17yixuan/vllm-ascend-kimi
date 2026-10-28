@@ -55,6 +55,17 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
+_INDEXER_QK_STREAM: torch.npu.Stream | None = None
+
+
+def _indexer_qk_stream() -> torch.npu.Stream:
+    """Reuse one worker-local stream across sequential indexer layers."""
+    global _INDEXER_QK_STREAM
+    if _INDEXER_QK_STREAM is None:
+        _INDEXER_QK_STREAM = torch_npu.npu.Stream()
+    return _INDEXER_QK_STREAM
+
+
 # Slots of the k / scale caches inside an indexer's own ``k_cache.kv_cache``
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
@@ -285,7 +296,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and get_current_vllm_config().lora_config is None
         ):
             if self._q_stream is None:
-                self._q_stream = torch_npu.npu.Stream()
+                self._q_stream = _indexer_qk_stream()
             if (
                 get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
                 and self.c8_k_cache_dtype == torch.float8_e4m3fn
