@@ -170,15 +170,36 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
 
 
+# Exact, order-preserving INT32 -> normal FP32 bit encoding for non-negative
+# positions (shared with prepare_indexer_indices): [0, 2**24) maps to negative
+# keys, larger values to positive keys. No denormals, infinities or NaNs.
+_SORT_KEY_SHIFT = 1 << 23
+_NEGATIVE_SORT_KEY_BASE = 0x81800000 - (1 << 32)
+
+
+def sort_token_positions(indices: torch.Tensor) -> torch.Tensor:
+    """Sort INT32 positions ascending along the last dim, invalid (-1) last.
+
+    Ascend's INT32 sort is far slower than its FP32 sort, so sort bitcast FP32
+    keys instead. The encoding is exact for every non-negative INT32 value.
+    """
+    sentinel = torch.iinfo(torch.int32).max
+    selected = torch.where(indices >= 0, indices, sentinel).to(torch.int32)
+    key_bits = torch.where(
+        selected < 2 * _SORT_KEY_SHIFT, _NEGATIVE_SORT_KEY_BASE - selected, selected - _SORT_KEY_SHIFT
+    ).to(torch.int32)
+    key_bits = key_bits.view(torch.float32).sort(dim=-1).values.view(torch.int32)
+    selected = torch.where(key_bits < 0, _NEGATIVE_SORT_KEY_BASE - key_bits, key_bits + _SORT_KEY_SHIFT)
+    return torch.where(selected == sentinel, -1, selected).to(torch.int32)
+
+
 def sparse_mla(query, cache, indices, metadata, scale):
     """Attend to original latent KV, using the platform's NoPE operator."""
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
-        sentinel = torch.iinfo(torch.int32).max
-        sorted_indices = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
-        sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
+        sorted_indices = sort_token_positions(indices)
         if metadata.smla_sinks is None:
             raise RuntimeError("Sparse MLA requires persistent sinks owned by SparseMLAMetadataState.")
         # MTP and shared indexers can reuse selections while positions advance.

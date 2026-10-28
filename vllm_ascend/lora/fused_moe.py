@@ -103,7 +103,7 @@ def preprocess_lora_indices(
     if split_indices is None:
         return
     expanded = split_indices.repeat_interleave(topk_ids.shape[1])
-    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
+    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).to(torch.float32))
     lora_context.permuted_lora_indices = expanded[permutation]
 
 
@@ -125,7 +125,7 @@ def postprocess_lora_indices(
     exchanged = getattr(lora_context, "exchanged_lora_indices", None)
     if exchanged is None:
         return
-    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
+    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).to(torch.float32))
     lora_context.exchanged_lora_indices = exchanged[permutation]
 
 

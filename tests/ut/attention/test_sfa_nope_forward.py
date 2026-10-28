@@ -522,3 +522,31 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
     assert latent_dim != value_dim
     assert expected_values.shape[-1] == num_heads * value_dim
     assert metadata.smla_metadata is None
+
+
+def test_sort_token_positions_uses_exact_fp32_keys():
+    int32_max = torch.iinfo(torch.int32).max
+    indices = torch.tensor(
+        [
+            [5, -1, 0, (1 << 24) + 1, 1 << 24, (1 << 24) - 1, 1 << 23, int32_max - 1, 3, -1],
+            [-1, -1, 7, 2, (1 << 23) - 1, (1 << 23) + 1, 1, 0, 4, 6],
+        ],
+        dtype=torch.int32,
+    )
+    sentinel = torch.where(indices >= 0, indices, int32_max)
+    expected = sentinel.sort(dim=-1).values
+    expected = torch.where(expected == int32_max, -1, expected)
+
+    native_sort = torch.Tensor.sort
+    sorted_dtypes = []
+
+    def recording_sort(tensor, *args, **kwargs):
+        sorted_dtypes.append(tensor.dtype)
+        return native_sort(tensor, *args, **kwargs)
+
+    with patch.object(torch.Tensor, "sort", recording_sort):
+        result = sparse_mla.sort_token_positions(indices)
+
+    assert result.dtype == torch.int32
+    assert torch.equal(result, expected)
+    assert sorted_dtypes == [torch.float32]
