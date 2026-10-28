@@ -822,24 +822,34 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             maybe_save_kv_layer_to_connector("", [])
             return
 
-        # Reuse the caller-owned result buffer. FULL graphs can leave rows
-        # outside the live spec/non-spec index sets, so define them before the
-        # two index copies rather than allocating a temporary merged tensor.
-        core_attn_out[:, :num_actual_tokens].zero_()
-        if core_spec is not None and core_non_spec is not None:
-            assert spec_token_indices is not None
-            assert non_spec_token_indices is not None
-            assert spec_token_indices.numel() + non_spec_token_indices.numel() <= num_actual_tokens
-            core_attn_out[:, :num_actual_tokens].index_copy_(1, spec_token_indices, core_spec)
-            core_attn_out[:, :num_actual_tokens].index_copy_(1, non_spec_token_indices, core_non_spec)
-        elif core_spec is not None:
-            core_attn_out[:, :num_actual_tokens] = core_spec
-        elif core_non_spec is not None:
-            core_attn_out[:, :num_actual_tokens] = core_non_spec
-
-        # Keep the registered norm's parameters while writing into the
-        # caller-owned attention output directly.
         norm_out = core_attn_out[:, :num_actual_tokens]
-        self.o_norm.forward_oot(norm_out, g2, out=norm_out)
-        core_attn_out[:, num_actual_tokens:].zero_()
+        single_core = core_spec if core_non_spec is None else core_non_spec if core_spec is None else None
+        if (
+            single_core is not None
+            and single_core.shape == norm_out.shape
+            and single_core.dtype == norm_out.dtype
+            and single_core.device == norm_out.device
+            and single_core.is_contiguous()
+        ):
+            # A single full-coverage branch is already in destination order.
+            # Read it directly; clearing/copying the destination would be wasted.
+            norm_input = single_core
+        else:
+            # FULL graphs can leave holes in mixed index sets. Preserve both
+            # zero-input norm semantics and the original copy/cast ordering.
+            norm_out.zero_()
+            if core_spec is not None and core_non_spec is not None:
+                assert spec_token_indices is not None
+                assert non_spec_token_indices is not None
+                assert spec_token_indices.numel() + non_spec_token_indices.numel() <= num_actual_tokens
+                norm_out.index_copy_(1, spec_token_indices, core_spec)
+                norm_out.index_copy_(1, non_spec_token_indices, core_non_spec)
+            elif core_spec is not None:
+                norm_out.copy_(core_spec)
+            else:
+                norm_out.copy_(core_non_spec)
+            norm_input = norm_out
+
+        # The norm writes valid rows and zeroes graph padding in one launch.
+        self.o_norm.forward_oot(norm_input, g2, out=core_attn_out)
         maybe_save_kv_layer_to_connector("", [])

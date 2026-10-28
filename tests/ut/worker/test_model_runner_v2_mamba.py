@@ -330,6 +330,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(mock_build_attn_
             num_speculative_tokens=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
+        device_metadata=None,
         num_accepted_tokens_gpu=torch.tensor([2, 3], dtype=torch.int32),
         max_model_len=1024,
     )
@@ -473,7 +474,7 @@ def test_prepare_attn_propagates_actual_request_count_to_metadata_builder():
     build_call = next(
         node
         for node in ast.walk(prepare_attn)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "build_attn_metadata"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "build_metadata"
     )
     keywords = {keyword.arg: keyword.value for keyword in build_call.keywords}
 

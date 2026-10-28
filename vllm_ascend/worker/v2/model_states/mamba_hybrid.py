@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -418,7 +419,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
-        return build_attn_metadata(
+        build_metadata = build_attn_metadata
+        # PCP already owns one build scope for local SFA and global KDA.
+        if self.device_metadata is not None and pcp_context is None:
+            build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+        return build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
