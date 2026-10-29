@@ -58,7 +58,10 @@ def test_dcp128_uses_one_pack_one_collective_one_merge(monkeypatch, return_local
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("rows,world,topk", [(1, 1, 7), (65, 2, 31), (128, 8, 2048), (256, 8, 2048)])
+@pytest.mark.parametrize(
+    "rows,world,topk",
+    [(1, 1, 7), (65, 2, 31), (128, 8, 2048), (256, 8, 2048), (1, 16, 2048), (64, 16, 2048), (128, 16, 2048)],
+)
 @pytest.mark.parametrize("interleave", [128, 768])
 @pytest.mark.parametrize("local_rank", [None, 0, 7])
 @pytest.mark.parametrize("presorted", [False, True])

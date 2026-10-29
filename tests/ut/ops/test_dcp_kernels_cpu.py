@@ -149,6 +149,139 @@ def test_supported_topk_uses_fused_merge_without_chip_probe():
     probe.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "a3,rows,world,topk,local_k,presorted,expected",
+    [
+        (True, 1, 16, 2048, 2048, True, "specialized"),
+        (True, 64, 16, 2048, 2048, True, "specialized"),
+        (True, 128, 16, 2048, 2048, True, "specialized"),
+        (False, 64, 16, 2048, 2048, True, "fused"),
+        (True, 129, 16, 2048, 2048, True, "fused"),
+        (True, 256, 16, 2048, 2048, True, "fused"),
+        (True, 64, 8, 2048, 2048, True, "fused"),
+        (True, 64, 32, 2048, 2048, True, "fused"),
+        (True, 64, 16, 2048, 2048, False, "fused"),
+        (True, 64, 16, 2048, 1024, True, "fused"),
+        (True, 64, 16, 1024, 1024, True, "unpack"),
+        (True, 0, 16, 2048, 2048, True, None),
+    ],
+)
+def test_a3_presorted_merge_dispatch_and_original_fallbacks(a3, rows, world, topk, local_k, presorted, expected):
+    _, scope = load_kernels("vllm_ascend/ops/triton/sharded_indexer.py", ("merge_packed_candidates",))
+    specialized, fused, unpack, select = (MagicMock() for _ in range(4))
+    profile = object()
+    probe = Mock(return_value=profile)
+    native = Mock(return_value=a3)
+    torch = MagicMock()
+    torch.sort.return_value = (MagicMock(), MagicMock())
+    scope.update(
+        torch=torch,
+        triton=SimpleNamespace(
+            next_power_of_2=lambda value: 1 << (value - 1).bit_length(), cdiv=lambda a, b: -(-a // b)
+        ),
+        init_device_properties_triton=Mock(),
+        get_vectorcore_num=lambda: 48,
+        get_current_hardware_profile=probe,
+        uses_native_int8_sparse_adaptor=native,
+        _merge_presorted_candidates_static=specialized,
+        _merge_candidates=fused,
+        _unpack_candidates=unpack,
+        _select_candidates=select,
+    )
+    packed = SimpleNamespace(shape=(world * rows, local_k, 2), device="npu")
+    output = object()
+    assert scope["merge_packed_candidates"](packed, rows, world, topk, out=output, presorted=presorted) is output
+    for name, kernel in (("specialized", specialized), ("fused", fused), ("unpack", unpack)):
+        assert kernel.__getitem__.call_count == int(name == expected)
+    if expected == "specialized":
+        specialized.__getitem__.assert_called_once_with((min(rows, 48),))
+        args, kwargs = specialized.__getitem__.return_value.call_args
+        assert args == (packed, output, rows, topk, world, -1, 1, 11)
+        assert kwargs == {"multibuffer": False}
+    if rows and world == 16 and topk == local_k == 2048 and presorted and rows <= 128:
+        probe.assert_called_once_with()
+        native.assert_called_once_with(profile)
+    else:
+        probe.assert_not_called()
+        native.assert_not_called()
+
+
+@pytest.mark.parametrize("topk", [32, 2048])
+@pytest.mark.parametrize("local_rank", [None, 0, 15])
+@pytest.mark.parametrize("case", ["empty", "ties", "duplicate_ids", "one_rank", "random", "extremes"])
+def test_a3_presorted_merge_kernel_matches_independent_oracle(topk, local_rank, case):
+    tl, kernels = load_kernels(
+        "vllm_ascend/ops/triton/sharded_indexer.py", ("_merge_presorted_candidates_static", "_finalize_candidates")
+    )
+    kernels["_a5_sort"] = lambda value, descending=False: array(np.sort(value)[::-1] if descending else np.sort(value))
+    rng = np.random.default_rng(20261030)
+    world, rows, programs, interleave = 16, 3, 2, 768
+    ids = rng.integers(0, (1 << 24) + 1, (world, rows, topk), dtype=np.int32)
+    scores = rng.integers(-2, 3, ids.shape).astype(np.float32)
+    if case == "empty":
+        ids.fill(-1)
+    elif case == "ties":
+        scores.fill(1)
+    elif case == "duplicate_ids":
+        ids %= 32
+    elif case == "one_rank":
+        scores[-1] += 16
+    elif case == "extremes":
+        scores[...] = np.resize(
+            np.array(
+                [
+                    np.nextafter(np.float32(1), np.float32(2)),
+                    1,
+                    -0.0,
+                    0.0,
+                    np.finfo(np.float32).max,
+                    -np.finfo(np.float32).max,
+                    np.finfo(np.float32).tiny,
+                    np.nan,
+                    np.inf,
+                    -np.inf,
+                ],
+                dtype=np.float32,
+            ),
+            scores.shape,
+        )
+        ids[..., 0] = 1 << 24
+    ids[0, :, 0] = -1
+    scores[..., -3:] = [np.nan, np.inf, -np.inf]
+    valid = (ids >= 0) & np.isfinite(scores)
+    order = np.lexsort((np.where(valid, ids, np.inf), -np.where(valid, scores, -np.inf)), axis=-1)
+    packed = np.take_along_axis(np.stack((ids, scores.view(np.int32)), -1), order[..., None], axis=2)
+    # Exercise row striding and detect stores outside the supplied output slice.
+    storage = np.full(rows * topk + 4, -123, dtype=np.int32)
+    tl.grid = (programs,)
+    with np.errstate(invalid="ignore"):
+        for program in range(programs):
+            tl.pid = (program,)
+            kernels["_merge_presorted_candidates_static"](
+                Pointer(packed),
+                Pointer(storage, 2),
+                rows,
+                topk,
+                world,
+                -1 if local_rank is None else local_rank,
+                interleave,
+                topk.bit_length() - 1,
+            )
+    np.testing.assert_array_equal(storage[:2], -123)
+    np.testing.assert_array_equal(storage[-2:], -123)
+    output = storage[2:-2].reshape(rows, topk)
+    for row in range(rows):
+        keep = valid[:, row].reshape(-1)
+        row_ids, row_scores = ids[:, row].reshape(-1)[keep], scores[:, row].reshape(-1)[keep]
+        winners = row_ids[np.lexsort((row_ids, -row_scores))[:topk]]
+        if local_rank is not None:
+            winners = winners[(winners // interleave) % world == local_rank]
+            winners = winners // (world * interleave) * interleave + winners % interleave
+        expected = np.full(topk, -1, dtype=np.int32)
+        expected[: len(winners)] = winners
+        np.testing.assert_array_equal(output[row], expected)
+
+
 @pytest.mark.parametrize("rows", [0, 1, 64, 65, 128, 256, 257, 2048, 2049])
 def test_pr35_decode_ceiling_and_budget_boundaries(rows):
     _, scope = load_kernels(

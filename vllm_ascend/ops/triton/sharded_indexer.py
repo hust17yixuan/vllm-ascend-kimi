@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.sparse_index_remap import _a5_sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -12,6 +14,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 MAX_FUSED_TOPK = 2048
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
+MAX_A3_PRESORTED_MERGE_ROWS = 128
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -255,6 +258,28 @@ def merge_packed_candidates(
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
         return output
+    # Keep the validated A5 implementation and all other shapes unchanged.
+    if (
+        presorted
+        and world_size == 16
+        and topk == MAX_FUSED_TOPK
+        and local_k == topk
+        and rows <= MAX_A3_PRESORTED_MERGE_ROWS
+        and uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+    ):
+        init_device_properties_triton()
+        _merge_presorted_candidates_static[(min(rows, get_vectorcore_num()),)](
+            packed,
+            output,
+            rows,
+            topk,
+            world_size,
+            -1 if local_rank is None else local_rank,
+            interleave,
+            topk.bit_length() - 1,
+            multibuffer=False,
+        )
+        return output
     # Smaller K can trigger consolidateToTail in the A5 VF compiler.
     # Keep the existing fallback outside the validated Kimi Top-K shape.
     if topk == MAX_FUSED_TOPK:
@@ -422,3 +447,50 @@ def build_local_lengths(
         128,
         requests.bit_length(),
     )
+
+
+@triton.jit
+def _merge_presorted_candidates_static(
+    packed,
+    output,
+    ROWS,
+    K: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    LOG_BLOCK: tl.constexpr,
+):
+    """Keep PR40's single-kernel reduction; specialize its merge-only network."""
+    col = tl.arange(0, K)
+    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        first = row * (2 * K) + col * 2
+        best_ids = tl.load(packed + first).to(tl.float32)
+        best_scores = tl.load(packed + first + 1).to(tl.float32, bitcast=True)
+        valid = (best_ids >= 0) & (tl.abs(best_scores) < float("inf"))
+        best_ids = tl.where(valid, best_ids, float("inf"))
+        best_scores = tl.where(valid, best_scores, -float("inf"))
+        for rank in range(1, WORLD):
+            # Keep GM reads contiguous; reverse the incoming list inside UB.
+            source = (rank * ROWS + row) * (2 * K) + col * 2
+            ids = tl.load(packed + source).to(tl.float32)
+            scores = tl.load(packed + source + 1).to(tl.float32, bitcast=True)
+            valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+            ids = tl.where(valid, ids, float("inf"))
+            scores = tl.where(valid, scores, -float("inf"))
+            scores = tl.gather(scores, K - 1 - col, 0)
+            ids = tl.gather(ids, K - 1 - col, 0)
+            take = (scores > best_scores) | ((scores == best_scores) & (ids < best_ids))
+            scores = tl.where(take, scores, best_scores)
+            ids = tl.where(take, ids, best_ids)
+            # Partially unroll two merge steps to remain within A3 192-KiB UB.
+            for step in tl.range(LOG_BLOCK - 1, -1, -1, loop_unroll_factor=2):
+                other_scores = tl.gather(scores, col ^ (1 << step), 0)
+                other_ids = tl.gather(ids, col ^ (1 << step), 0)
+                other_better = (other_scores > scores) | ((other_scores == scores) & (other_ids < ids))
+                swap = other_better == ((col & (1 << step)) == 0)
+                scores = tl.where(swap, other_scores, scores)
+                ids = tl.where(swap, other_ids, ids)
+            best_scores = scores
+            best_ids = ids
+        result = _finalize_candidates(best_ids, best_scores, col, K, K, WORLD, RANK, INTERLEAVE)
+        tl.store(output + row * K + col, result)
