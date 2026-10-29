@@ -6,6 +6,7 @@ Run against a rebuilt plugin. A subprocess turns a native registration abort
 into a pytest failure instead of terminating the entire test worker.
 """
 
+import importlib.util
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -15,14 +16,21 @@ import pytest
 
 
 def _check_native_dispatch(fake):
-    # Match CLI initialization before the plugin imports vLLM platform helpers.
-    import vllm  # noqa: F401
-
-    # isort: split
     import torch
     import torch_npu  # noqa: F401
-    import vllm_ascend.vllm_ascend_C  # noqa: F401
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    # Load the actual library's static registrations without importing the
+    # plugin's unrelated Python platform initialization path.
+    package = importlib.util.find_spec("vllm_ascend")
+    assert package is not None and package.submodule_search_locations
+    libraries = [
+        library
+        for directory in package.submodule_search_locations
+        for library in Path(directory).glob("vllm_ascend_C*.so")
+    ]
+    assert len(libraries) == 1, libraries
+    torch.ops.load_library(str(libraries[0]))
 
     ops = torch.ops._C_ascend
     for name, count in (
@@ -94,7 +102,15 @@ def _check_native_dispatch(fake):
 def test_qli_native_registration_and_dispatch(mode):
     pytest.importorskip("torch_npu")
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), mode],
+        [
+            sys.executable,
+            "-c",
+            # Do not prepend this test's directory: its triton/ fixtures would
+            # shadow the installed Triton package used by FakeTensor.
+            "import runpy,sys; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(Path(__file__).resolve()),
+            mode,
+        ],
         capture_output=True,
         text=True,
         timeout=120,
