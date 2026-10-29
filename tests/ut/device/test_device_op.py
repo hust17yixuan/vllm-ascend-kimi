@@ -16,6 +16,76 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_hardware_profile
 
 
+@pytest.mark.parametrize("heads", [1, 12, 32, 64, 65, 96, 127, 128])
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("rope_dim", [0, 2])
+@pytest.mark.parametrize("head_major", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_a3_packed_query_preserves_head_order_without_cat(heads, kv_heads, rope_dim, head_major, return_lse):
+    query = torch.arange(3 * kv_heads * heads * (4 + rope_dim)).reshape(3, kv_heads * heads, 4 + rope_dim).float()
+    if head_major:
+        query = query.transpose(0, 1).contiguous().transpose(0, 1)
+    key = torch.empty(1, 128, kv_heads, 16, dtype=torch.int8)
+
+    def native_op(**kwargs):
+        q = kwargs["query"]
+        assert q.is_contiguous()
+        torch.testing.assert_close(q, query)
+        assert kwargs["key"] is key and kwargs["value"] is key
+        assert kwargs["rope_head_dim"] == rope_dim
+        grouped = q.unflatten(1, (kv_heads, heads))
+        return q[..., :4].contiguous(), grouped[..., 0].permute(1, 0, 2), grouped[..., 1].permute(1, 0, 2)
+
+    args = (
+        SimpleNamespace(scale=0.5, qk_rope_head_dim=rope_dim),
+        *query.split((4, rope_dim), dim=-1),
+        (key,),
+        torch.empty(3, 1, 8, dtype=torch.int32),
+        SimpleNamespace(block_table=torch.zeros(3, 1, dtype=torch.int32)),
+        torch.arange(1, 4),
+        torch.full((3,), 128),
+    )
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        mock.patch.object(
+            torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True, side_effect=native_op
+        ) as custom_op,
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+            create=True,
+            side_effect=lambda **kwargs: native_op(**kwargs)[0],
+        ) as cann_op,
+    ):
+        expected = BaseDeviceAdaptor.execute_sparse_flash_attention_process(*args, return_lse=return_lse)
+        with mock.patch("torch.cat", side_effect=AssertionError("packed query must bypass cat")):
+            actual = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+                args[0], None, None, *args[3:], return_lse=return_lse, packed_query=query
+            )
+        assert custom_op.call_count == 2
+        cann_op.assert_not_called()
+    for value, reference in zip(actual if return_lse else (actual,), expected if return_lse else (expected,)):
+        torch.testing.assert_close(value, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_packed_query_rejects_non_quantized_paths(dtype):
+    with pytest.raises(ValueError, match="quantized SFA path"):
+        BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            None,
+            None,
+            None,
+            (torch.empty(1, 128, 1, 16, dtype=dtype),),
+            None,
+            SimpleNamespace(block_table=None),
+            None,
+            None,
+            packed_query=torch.empty(2, 96, 6),
+        )
+
+
 @pytest.mark.parametrize(
     "device,adaptor",
     [
