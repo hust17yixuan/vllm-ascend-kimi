@@ -4,10 +4,12 @@
 #include "attn_res_fwd_cpu_stubs.h"
 #include "csrc/attention/attn_res_fwd/op_host/attn_res_fwd_parallel_plan.h"
 #include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_cooperative.h"
+#include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_token_group.h"
 #include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_resident.h"
 #ifdef ATTN_RES_TEST_REGBASE
   #include "attn_res_fwd_regbase_cpu_stubs.h"
   #include "csrc/attention/attn_res_fwd/op_kernel/arch35/attn_res_fwd_cooperative.h"
+  #include "csrc/attention/attn_res_fwd/op_kernel/arch35/attn_res_fwd_token_group.h"
 #endif
 
 #include <exception>
@@ -140,6 +142,8 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   tiling.scoreSplits = plan.scoreSplits;
   tiling.cooperativeTileElems = plan.tileElems;
   tiling.residentGroup = plan.residentGroup;
+  tiling.tokenGroupSize = plan.tokenGroupSize;
+  tiling.cachedRows = plan.cachedRows;
   // Guard both ends of the user workspace and poison all unwritten slots.
   constexpr size_t guardFloats = 8;
   std::vector<float> workspace(plan.workspaceBytes / sizeof(float) + 2 * guardFloats, NAN);
@@ -167,24 +171,44 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   for (uint32_t core = 0; core < plan.usedCores; ++core)
     workers.emplace_back([&, core] {
       CpuAttnTest::Context context{core, barrier, regions};
+      context.bankBegin = reinterpret_cast<uintptr_t>(bank.data());
+      context.bankEnd = context.bankBegin + bank.size() * sizeof(bfloat16_t);
       context.outputBegin = reinterpret_cast<uintptr_t>(output.data());
       context.outputEnd = context.outputBegin + output.size() * sizeof(bfloat16_t);
       CpuAttnTest::context = &context;
       try {
         AscendC::TPipe pipe;
         if (path == Path::COOPERATIVE) {
+          const auto execute = [&](auto& kernel) {
+            kernel.Init(params, reinterpret_cast<GM_ADDR>(workspace.data() + guardFloats));
+            assert(pipe.ubBytes + AttnResFwd::COOPERATIVE_UB_ALLOWANCE <= ubBytes);
+            kernel.Process();
+          };
+          if (plan.tokenGroupSize != 0) {
 #ifdef ATTN_RES_TEST_REGBASE
-          AttnResFwd::AttnResFwdCooperativeRegBase<bfloat16_t> kernel(&pipe, &tiling);
+            AttnResFwd::AttnResFwdTokenGroupRegBase<bfloat16_t> kernel(&pipe, &tiling);
 #else
-          AttnResFwd::AttnResFwdCooperative<bfloat16_t> kernel(&pipe, &tiling);
+            AttnResFwd::AttnResFwdTokenGroup<bfloat16_t> kernel(&pipe, &tiling);
 #endif
-          kernel.Init(params, reinterpret_cast<GM_ADDR>(workspace.data() + guardFloats));
-          assert(pipe.ubBytes + AttnResFwd::COOPERATIVE_UB_ALLOWANCE <= ubBytes);
-          kernel.Process();
+            execute(kernel);
+          } else {
+#ifdef ATTN_RES_TEST_REGBASE
+            AttnResFwd::AttnResFwdCooperativeRegBase<bfloat16_t> kernel(&pipe, &tiling);
+#else
+            AttnResFwd::AttnResFwdCooperative<bfloat16_t> kernel(&pipe, &tiling);
+#endif
+            execute(kernel);
+          }
           if (plan.rowParallel) {
-            assert(context.syncCount == 1);
+            assert(context.syncCount == (plan.tokenGroupSize == 1 ? 0U : 1U));
             // Every complete output row must have a distinct owning core.
             assert(context.outputWrites <= 1);
+            if (plan.tokenGroupSize != 0) {
+              const uint32_t lane = core % plan.tokenGroupSize;
+              const uint32_t owned = (c.valid + plan.tokenGroupSize - lane) / plan.tokenGroupSize;
+              const uint32_t expectedReads = lane == 0 ? owned - 1 + c.valid - plan.cachedRows : owned;
+              assert(context.bankReads == expectedReads);
+            }
           }
         } else if (path == Path::RESIDENT) {
           AttnResFwd::AttnResFwdResident<bfloat16_t, true> kernel(&pipe, &tiling);
@@ -231,6 +255,12 @@ int main() {
   const Case cases[] = {
       {1, 8, 7168, 40, true, true, false, true},
       {4, 8, 7168, 40, true, true, true, true},
+      {16, 1, 7168, 40, true, true, true, true},
+      {16, 2, 7168, 40, true, true, false, false},
+      {16, 2, 1537, 40, true, true, true, true},
+      {8, 5, 1537, 40, true, true, true, true},
+      {16, 2, 7168, 56, false, true, true, true},
+      {16, 3, 1537, 56, true, false, true, false},
       {16, 8, 7168, 40, true, true, true, true},    // Four row tasks on some A2/A3 cores.
       {16, 8, 7168, 56, true, true, false, false},  // Three row tasks on some A5 cores.
       {16, 3, 7168, 56, true, true, false, false},  // R=4 previously reused output owners.

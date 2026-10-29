@@ -32,6 +32,11 @@ def require_cooperative_custom_operator():
         (1, 1, 7168, True, False, False, False, False),
         (1, 16, 7168, False, True, True, False, False),
         (8, 8, 7168, True, True, True, True, True),
+        (16, 1, 7168, True, True, True, True, True),
+        (16, 2, 7168, False, True, False, False, False),
+        (16, 2, 1537, True, True, True, True, True),
+        (8, 5, 1537, True, True, True, True, True),
+        (16, 3, 1537, True, False, True, True, True),
         (16, 3, 7168, True, True, False, False, False),
         (16, 6, 7168, True, True, True, True, True),
         (16, 7, 7168, False, True, True, False, False),
@@ -69,7 +74,8 @@ def test_attn_res_fwd_cooperative(
     tokens, valid, hidden, with_add, with_norm, save_materialized, padded_bank, write_bank, record_property
 ):
     # Cover score-only workers, multiple tasks per core, odd H, and full-row
-    # output ownership. Every launched core joins the one readiness barrier.
+    # output ownership. Multi-worker groups join one readiness barrier; local
+    # groups keep scores in UB and skip cross-core synchronization.
     torch.manual_seed(42 + tokens + valid)
     prefix = torch.randn(tokens, hidden, device="npu", dtype=torch.bfloat16)
     addend = torch.randn_like(prefix) if with_add else None

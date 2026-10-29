@@ -50,3 +50,11 @@ entries:
     text: >-
       Retained token-parallel AttnResFwd for high-occupancy batches whose
       scoring work cannot amortize cooperative synchronization overhead.
+  - category: performance
+    hardware: [A2, A3, A5]
+    text: >-
+      Added workload-selected token groups for complete-row AttnResFwd,
+      retaining original BF16 candidate rows in UB for output reuse and
+      avoiding score workspace and global barriers for single-worker groups.
+      Uniform groups use the minimum workers preserving score waves;
+      existing global-row and H-split paths remain available.

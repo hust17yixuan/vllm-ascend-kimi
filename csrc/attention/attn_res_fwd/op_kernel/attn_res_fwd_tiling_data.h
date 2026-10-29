@@ -47,6 +47,8 @@ struct alignas(8) AttnResFwdTilingData {
     uint32_t scoreSplits;
     uint32_t cooperativeTileElems;
     uint32_t residentGroup;    // Reserved for tiling layout compatibility; always zero.
+    uint32_t tokenGroupSize;   // Whole-row group width; zero uses the strided schedule.
+    uint32_t cachedRows;       // Additional BF16 rows retained by each output owner.
 };
 #pragma pack(pop)
 } // namespace AttnResFwd
