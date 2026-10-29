@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check small-expert tiling and changing device routing under ACLGraph."""
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.utils import enable_custom_op
 
-enable_custom_op()
+@pytest.fixture(scope="module", autouse=True)
+def native_extension():
+    package = Path(next(iter(importlib.util.find_spec("vllm_ascend").submodule_search_locations)))
+    torch.ops.load_library(str(next(package.glob("vllm_ascend_C*.so"))))
 
 
 @pytest.mark.parametrize("experts", [14, 15])
@@ -62,7 +67,7 @@ def test_small_expert_gmm_situ_graph(experts, group_list_type):
             groups,
             dequant_mode=1,
             dequant_dtype=0,
-            quant_mode=1,
+            quant_mode=2,
             group_list_type=group_list_type,
             tuning_config=None,
             beta=4.0,

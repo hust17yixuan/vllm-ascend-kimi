@@ -1529,7 +1529,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             group_list=group_list,
             dequant_mode=1,
             dequant_dtype=0,
-            quant_mode=1,
+            quant_mode=2,
             group_list_type=group_list_type,
             tuning_config=None,
             beta=beta,
