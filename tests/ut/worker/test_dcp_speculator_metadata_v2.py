@@ -161,7 +161,14 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     "architecture,padded,width,full_rebuild",
     [("MLA", 2, 3, False), ("MLA", 4, 4, True), ("SFA", 4, 3, False), ("SFA", 2, 4, True)],
 )
-def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width, full_rebuild):
+@pytest.mark.parametrize("a3", [False, True])
+def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width, full_rebuild, a3):
+    import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
+    from vllm_ascend.device.device_config import AscendDeviceType
+
+    monkeypatch.setattr(
+        dspark_module, "get_ascend_device_type", lambda: AscendDeviceType.A3 if a3 else AscendDeviceType.A5
+    )
     spec, original_target, device_lengths = _speculator(monkeypatch, "dspark", architecture, width, padded, width)
     if full_rebuild:
         result = spec.build_draft_attn_metadatas(padded, spec.input_batch.seq_lens_cpu_upper_bound)[0]
@@ -183,7 +190,9 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
         assert _dcp_local_cpu(common) is None
         assert common.is_prefilling.tolist() == [False, False]
     else:
-        expected = [31 + width, 128] + [0] * (padded - 2)
+        expected = (
+            device_lengths[:padded].tolist() if architecture == "MLA" and a3 else [31 + width, 128] + [0] * (padded - 2)
+        )
         assert common.seq_lens_cpu.tolist() == expected
         assert torch.equal(common.dcp_local_seq_lens_cpu, _local(expected))
         assert common.is_prefilling.tolist() == [False] * padded
