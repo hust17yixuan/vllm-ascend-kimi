@@ -58,3 +58,9 @@ entries:
       avoiding score workspace and global barriers for single-worker groups.
       Uniform groups use the minimum workers preserving score waves;
       existing global-row and H-split paths remain available.
+  - category: performance
+    hardware: [A2, A3, A5]
+    text: >-
+      Write complete-row AttnResFwd outputs directly from their existing UB
+      buffer with explicit Vector/MTE3 fences, avoiding a staging copy while
+      retaining current core assignment, UB layout and global barrier counts.

@@ -97,7 +97,7 @@ namespace AscendC {
 enum class QuePosition { VECIN, VECOUT };
 enum class TPosition { VECCALC };
 enum class RoundMode { CAST_NONE, CAST_RINT };
-enum class HardEvent { MTE3_V, MTE2_V };
+enum class HardEvent { MTE3_V, MTE2_V, V_MTE3 };
 enum class MaskMode { COUNTER };
 enum { PIPE_V };
 struct CopyParams {

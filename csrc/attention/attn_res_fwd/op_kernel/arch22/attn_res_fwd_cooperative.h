@@ -509,6 +509,16 @@ class AttnResFwdCooperative {
   }
 
   __aicore__ inline void WriteRow(const GlobalTensor<D_IN>& gm, uint64_t offset, uint32_t count) {
+    if (scoreSplits_ == 1 && splits_ == 1) {
+      // Direct UB output: fence Vector production before MTE3 consumption.
+      const auto event = static_cast<event_t>(pipe_->FetchEventID(HardEvent::V_MTE3));
+      SetFlag<HardEvent::V_MTE3>(event);
+      WaitFlag<HardEvent::V_MTE3>(event);
+      DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(D_IN)), 0, 0, 0};
+      DataCopyPad(gm[offset], rowBf16_, copy);
+      WaitForOutput();
+      return;
+    }
     auto out = outQue_.template AllocTensor<D_IN>();
     CopyBf16(out, rowBf16_, count);
     outQue_.EnQue(out);
