@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check small-expert tiling and changing device routing under ACLGraph."""
+"""Check absent assist inputs and changing device routing under ACLGraph."""
 
 import importlib.util
 from pathlib import Path
@@ -18,8 +18,9 @@ def native_extension():
 
 @pytest.mark.parametrize("experts", [14, 15])
 @pytest.mark.parametrize("group_list_type", [0, 1])
+@pytest.mark.parametrize("form", ["list", "stacked"])
 @torch.inference_mode()
-def test_small_expert_gmm_situ_graph(experts, group_list_type):
+def test_small_expert_gmm_situ_graph(experts, group_list_type, form):
     torch.npu.set_device(0)
     if "Ascend950" not in torch.npu.get_device_name():
         pytest.skip("requires A5 MXFP8/MXFP4 grouped matmul")
@@ -28,11 +29,22 @@ def test_small_expert_gmm_situ_graph(experts, group_list_type):
     weights, scales = [], []
     for _ in range(experts):
         weight = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="npu").view(torch.float4_e2m1fn_x2)
-        torch_npu.npu_format_cast_(weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch.float4_e2m1fn_x2)
         weights.append(weight)
         scales.append(
             torch.randint(122, 126, (n, k // 64, 2), dtype=torch.uint8, device="npu").view(torch.float8_e8m0fnu)
         )
+    op = torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz
+    if form == "stacked":
+        weight_arg = torch.stack([w.view(torch.uint8) for w in weights]).view(torch.float4_e2m1fn_x2)
+        torch_npu.npu_format_cast_(
+            weight_arg, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch.float4_e2m1fn_x2
+        )
+        scale_arg = torch.stack([s.view(torch.uint8) for s in scales]).view(torch.float8_e8m0fnu)
+    else:
+        weight_arg, scale_arg = weights, scales
+        op = op.list
+    for weight in weights:
+        torch_npu.npu_format_cast_(weight, 29, customize_dtype=torch.float8_e4m3fn, input_dtype=torch.float4_e2m1fn_x2)
     x, x_scale = torch_npu.npu_dynamic_mx_quant(
         torch.randn(capacity, k, dtype=torch.bfloat16, device="npu") * 0.1,
         dst_type=torch.float8_e4m3fn,
@@ -56,10 +68,12 @@ def test_small_expert_gmm_situ_graph(experts, group_list_type):
         groups.copy_(value.npu())
 
     def fused():
-        return torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz.list(
+        # None exercises the native empty-assist descriptor workaround. It
+        # must survive capture and changing routes without becoming input data.
+        return op(
             x,
-            weights,
-            scales,
+            weight_arg,
+            scale_arg,
             None,
             None,
             x_scale,

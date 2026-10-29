@@ -44,6 +44,27 @@ unchanged; account for this when comparing whole-model performance.
 - ND wrappers convert weights to NZ. An empty input returns empty outputs
   without launching the kernel. Tuning values are forwarded to CANN.
 
+### Empty assist input compatibility
+
+Callers still pass `weight_assist_matrix=None`. The bridge represents this
+at the ACLNN boundary as a TensorList containing one zero-element FLOAT32 ND
+tensor. No assist data is allocated or used by the A5 MX computation.
+
+The supplied custom OPS package (compiler marker `9.3.0`) on CANN `9.2.1`
+registers `weight_assist_matrix` as a dynamic input. Despite its header
+documenting `nullptr` for A5, a null list fails binary-key generation with
+`Cannot find binary`, and a zero-length list fails host parameter validation.
+An empty tensor descriptor resolves both failures. Direct ACLNN execution
+and comparison with split GMM + SiTU confirm the descriptor representation;
+the compiler/runtime version difference alone does not establish causality.
+
+This resolves kernel selection, not the package's complete correctness gate.
+On that package/runtime pair, repeated direct ACLNN calls with identical
+inputs intermittently disagree with split GMM + SiTU: both zero-element and
+nonempty assist descriptors reproduce it, while the split reference is
+stable. Keep exact-byte eager and changing-route graph comparisons enabled;
+do not treat a successful launch or one matching output as deployment approval.
+
 The framework retains its existing SiTU, W4A8 MXFP, group-size-32 and positive
 `linear_beta` selection conditions. This replaces an already fused kernel
 on the normal path; it does not by itself remove another kernel launch.

@@ -172,7 +172,13 @@ std::tuple<at::Tensor, at::Tensor> RunV2Core(const at::Tensor &x, const at::Tens
 
     GmmFp4WeightList weightList{weights};
     at::TensorList weightScaleList(weightScales);
-    const std::optional<at::TensorList> noAssist;
+    // A5 does not consume an assist matrix. The supplied CANN OPS package
+    // nevertheless registers it as a dynamic FLOAT32 ND input: a nullptr
+    // cannot generate a binary-selection key, and a zero-length TensorList
+    // fails its host validation. One zero-element tensor supplies only the
+    // descriptor, without allocating assist data or changing the MX math.
+    const std::vector<at::Tensor> assistPlaceholders{at::empty({0}, x.options().dtype(at::kFloat))};
+    const at::TensorList assistList(assistPlaceholders);
     const std::optional<at::Tensor> none;
     const std::optional<at::IntArrayRef> tuning = tuningConfigOptional.has_value()
         ? std::optional<at::IntArrayRef>(*tuningConfigOptional) : std::nullopt;
@@ -181,7 +187,7 @@ std::tuple<at::Tensor, at::Tensor> RunV2Core(const at::Tensor &x, const at::Tens
     const bool activateLeft = true;
     // CANN's public ABI uses float scalars, unlike the Torch schema's double.
     EXEC_NPU_CMD(aclnnGroupedMatmulSituQuant, x, weightList, weightScaleList,
-                 noAssist, none, xScale, none, groupList, kDequantModeMx,
+                 assistList, none, xScale, none, groupList, kDequantModeMx,
                  kDequantDtypeBf16, kQuantModeMx, groupListType, tuning,
                  betaFloat, linearBetaFloat, activateLeft,
                  y, yScale);
