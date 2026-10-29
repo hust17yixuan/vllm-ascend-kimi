@@ -40,3 +40,13 @@ entries:
     text: >-
       Reject oversized zero-token bank views before stride arithmetic and
       validate BF16 dtypes before the empty-output fast return in AttnResFwd.
+  - category: bugfix
+    hardware: [A2, A3, A5]
+    text: >-
+      Assigned distinct complete-row output owners when AttnResFwd score tasks
+      wrap across cores, avoiding token serialization without adding barriers.
+  - category: performance
+    hardware: [A2, A3, A5]
+    text: >-
+      Retained token-parallel AttnResFwd for high-occupancy batches whose
+      scoring work cannot amortize cooperative synchronization overhead.

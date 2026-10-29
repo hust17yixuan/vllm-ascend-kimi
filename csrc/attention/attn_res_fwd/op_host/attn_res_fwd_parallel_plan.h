@@ -12,6 +12,11 @@ namespace AttnResFwd {
 
 constexpr uint32_t COOPERATIVE_CORE_GAIN = 2;
 constexpr uint32_t COOPERATIVE_MIN_HIDDEN = 512;
+// Above quarter-device token occupancy, the readiness barrier and duplicate
+// weight loads need more scoring work to amortize. Calibrated with H=7168.
+constexpr uint32_t COOPERATIVE_LOW_TOKEN_OCCUPANCY = 4;
+constexpr uint32_t COOPERATIVE_MIN_SCORE_SAVINGS = 2;
+constexpr uint32_t COOPERATIVE_REGBASE_MIN_SCORE_SAVINGS = 6;
 constexpr uint32_t COOPERATIVE_MAX_OUTPUT_SPLITS = 8;
 constexpr uint32_t COOPERATIVE_MAX_SCORE_SPLITS = 32;
 constexpr uint32_t COOPERATIVE_MAX_ROWS = 128;
@@ -46,6 +51,15 @@ inline uint64_t RowParallelUbBytes(uint32_t rows, uint64_t tile, bool regBase = 
          COOPERATIVE_SLOT_BYTES + COOPERATIVE_UB_ALLOWANCE + rowPadding;
 }
 
+inline bool HasRowParallelScoreSavings(uint32_t tokens, uint32_t rows, uint32_t cores, bool regBase) {
+  if (cores == 0 || tokens == 0) return false;
+  if (tokens <= cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY) return true;
+  const uint64_t tasks = static_cast<uint64_t>(tokens) * rows;
+  const uint64_t scoreWaves = (tasks + cores - 1) / cores;
+  const uint32_t minimum = regBase ? COOPERATIVE_REGBASE_MIN_SCORE_SAVINGS : COOPERATIVE_MIN_SCORE_SAVINGS;
+  return rows >= scoreWaves + minimum;
+}
+
 // Only choose cooperation when token parallelism uses at most half the AIVs.
 // Prefer whole-H output ownership when the full-row buffer budget fits UB.
 inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hidden, uint32_t cores, uint64_t ubBytes,
@@ -59,6 +73,7 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
   const uint64_t wholeTile = (static_cast<uint64_t>(hidden) + COOPERATIVE_HIDDEN_ALIGN - 1) / COOPERATIVE_HIDDEN_ALIGN *
                              COOPERATIVE_HIDDEN_ALIGN;
   if (RowParallelUbBytes(rows, wholeTile, regBase) <= ubBytes) {
+    if (!HasRowParallelScoreSavings(tokens, rows, cores, regBase)) return plan;
     plan.usedCores = static_cast<uint32_t>(std::min<uint64_t>(cores, rowTasks));
     plan.scoreSplits = 1;
     plan.outputSplits = 1;

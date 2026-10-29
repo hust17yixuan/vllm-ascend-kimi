@@ -40,6 +40,17 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   constexpr bool regBase = false;
 #endif
   auto plan = AttnResFwd::MakeParallelPlan(c.tokens, c.valid + 1, c.hidden, c.cores, ubBytes, c.norm, true, regBase);
+  // Exercise the kernel even for shapes declined by the performance guard.
+  // Dispatch decisions themselves are covered by the host planner tests.
+  if (path == Path::COOPERATIVE && plan.usedCores == 0) {
+    assert(!AttnResFwd::HasRowParallelScoreSavings(c.tokens, c.valid + 1, c.cores, regBase));
+    const uint32_t tile = (c.hidden + 63) / 64 * 64;
+    assert(AttnResFwd::RowParallelUbBytes(c.valid + 1, tile, regBase) <= ubBytes);
+    plan.usedCores = std::min(c.cores, c.tokens * (c.valid + 1));
+    plan.scoreSplits = plan.outputSplits = plan.rowParallel = 1;
+    plan.tileElems = tile;
+    plan.workspaceBytes = uint64_t(c.tokens) * (c.valid + 1) * AttnResFwd::COOPERATIVE_SLOT_BYTES;
+  }
   if (path != Path::COOPERATIVE) {
     plan = {};
     plan.usedCores = std::min(c.tokens, c.cores);
@@ -152,9 +163,12 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   std::mutex errorMutex;
   std::exception_ptr error;
   std::vector<std::thread> workers;
+  std::vector<uint32_t> outputWrites(plan.usedCores, 0);
   for (uint32_t core = 0; core < plan.usedCores; ++core)
     workers.emplace_back([&, core] {
       CpuAttnTest::Context context{core, barrier, regions};
+      context.outputBegin = reinterpret_cast<uintptr_t>(output.data());
+      context.outputEnd = context.outputBegin + output.size() * sizeof(bfloat16_t);
       CpuAttnTest::context = &context;
       try {
         AscendC::TPipe pipe;
@@ -167,7 +181,11 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
           kernel.Init(params, reinterpret_cast<GM_ADDR>(workspace.data() + guardFloats));
           assert(pipe.ubBytes + AttnResFwd::COOPERATIVE_UB_ALLOWANCE <= ubBytes);
           kernel.Process();
-          if (plan.rowParallel) assert(context.syncCount == 1);
+          if (plan.rowParallel) {
+            assert(context.syncCount == 1);
+            // Every complete output row must have a distinct owning core.
+            assert(context.outputWrites <= 1);
+          }
         } else if (path == Path::RESIDENT) {
           AttnResFwd::AttnResFwdResident<bfloat16_t, true> kernel(&pipe, &tiling);
           kernel.Init(params);
@@ -186,10 +204,16 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
         }
         barrier.Cancel();
       }
+      outputWrites[core] = context.outputWrites;
       CpuAttnTest::context = nullptr;
     });
   for (auto& worker : workers) worker.join();
   if (error) std::rethrow_exception(error);
+  if (plan.rowParallel) {
+    uint32_t totalWrites = 0;
+    for (auto count : outputWrites) totalWrites += count;
+    assert(totalWrites == c.tokens);
+  }
   CheckPrecision(output, expectedOutput);
   if (c.save) CheckPrecision(materialized, expectedMixture);
   for (size_t i = 0; i < elements; ++i) {
@@ -209,7 +233,12 @@ int main() {
       {4, 8, 7168, 40, true, true, true, true},
       {16, 8, 7168, 40, true, true, true, true},    // Four row tasks on some A2/A3 cores.
       {16, 8, 7168, 56, true, true, false, false},  // Three row tasks on some A5 cores.
-      {20, 8, 513, 40, false, true, true, true},    // Inclusive token-parallelism cutoff.
+      {16, 3, 7168, 56, true, true, false, false},  // R=4 previously reused output owners.
+      {16, 6, 7168, 56, true, true, true, true},
+      {16, 7, 7168, 56, false, true, true, false},
+      {8, 7, 7168, 56, true, true, false, true},
+      {16, 4, 7168, 40, true, true, true, true},
+      {20, 8, 513, 40, false, true, true, true},  // Inclusive token-parallelism cutoff.
       {28, 8, 513, 56, true, false, false, true},
       {4, 4, 7168, 40, false, true, false, true},
       {1, 1, 7168, 40, true, false, false, false},
@@ -219,7 +248,7 @@ int main() {
       {4, 8, 1025, 40, false, true, true, false},
       {4, 8, 7168, 40, true, false, false, false},
       {10, 4, 7168, 40, false, true, false, true},
-      {10, 7, 7168, 40, true, true, true, true},  // Several tokens share one output leader.
+      {10, 7, 7168, 40, true, true, true, true},  // Wrapped score tasks still need distinct output owners.
       {4, 1, 16384, 40, true, true, true, true},  // H slices fit the UB budget.
       {1, 64, 1024, 40, true, true, true, true},
       {1, 8, 512, 40, false, false, true, false},

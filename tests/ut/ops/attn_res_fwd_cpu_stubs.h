@@ -78,6 +78,9 @@ struct Context {
   const std::vector<Region>& regions;
   uint32_t maskCount{0};
   uint32_t syncCount{0};
+  uintptr_t outputBegin{0};
+  uintptr_t outputEnd{0};
+  uint32_t outputWrites{0};
 };
 // Thread-local fixture state exists only for one worker's kernel invocation.
 inline thread_local Context* context = nullptr;
@@ -233,6 +236,11 @@ void DataCopyPad(LocalTensor<T> dst, GlobalTensor<T> src, DataCopyExtParams copy
 template <typename T>
 void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams copy) {
   assert(copy.blocks == 1 && copy.bytes % sizeof(T) == 0);
+  if (copy.bytes != 0) {
+    const auto address = reinterpret_cast<uintptr_t>(&dst.At(0));
+    auto& context = *CpuAttnTest::context;
+    if (address >= context.outputBegin && address < context.outputEnd) ++context.outputWrites;
+  }
   for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) dst.At(i) = src.At(i);
 }
 template <typename T>
