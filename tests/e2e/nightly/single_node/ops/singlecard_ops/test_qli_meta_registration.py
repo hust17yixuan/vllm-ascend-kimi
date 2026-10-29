@@ -15,6 +15,10 @@ import pytest
 
 
 def _check_native_dispatch(fake):
+    # Match CLI initialization before the plugin imports vLLM platform helpers.
+    import vllm  # noqa: F401
+
+    # isort: split
     import torch
     import torch_npu  # noqa: F401
     import vllm_ascend.vllm_ascend_C  # noqa: F401
