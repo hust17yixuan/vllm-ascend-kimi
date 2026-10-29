@@ -52,6 +52,11 @@ def get_device_config() -> DeviceConfig:
     return DeviceConfig(_device_type=_device_type_from_build_info())
 
 
+def supports_kda_int8_quant_overlap() -> bool:
+    """Enable early INT8 KDA input preparation on A3 only."""
+    return get_device_config()._device_type is AscendDeviceType.A3
+
+
 def uses_native_int8_sparse_adaptor(profile: "HardwareProfile") -> bool:
     """Identify the A3 native INT8 sparse path without changing hardware profiles."""
     return profile._device_type is AscendDeviceType.A3
