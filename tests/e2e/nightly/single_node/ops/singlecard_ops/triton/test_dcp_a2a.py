@@ -61,9 +61,7 @@ _A5_FIXED_CASES = (
 
 @pytest.mark.parametrize("tokens", [128, 129])
 @torch.inference_mode()
-def test_a5_decode_combine_without_local(tokens):
-    if not dcp_a2a.is_950():
-        pytest.skip("Batched decode combine targets Ascend 950")
+def test_decode_combine_without_local(tokens):
     torch.manual_seed(35)
     world, heads, dim = 8, 96, 512
     outputs = torch.randn(world, tokens, heads, dim, device="npu", dtype=torch.bfloat16)

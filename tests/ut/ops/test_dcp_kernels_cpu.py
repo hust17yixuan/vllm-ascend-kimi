@@ -6,8 +6,10 @@ Triton-Ascend compilation, UB usage, scheduling, graph or HCCL correctness.
 """
 
 import ast
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -101,6 +103,50 @@ def indexer():
         "vllm_ascend/ops/triton/sharded_indexer.py",
         ("_pack_candidates", "_sort_candidate_pairs"),
     )
+
+
+def test_distributed_topk_selects_sorted_transport_without_chip_probe(monkeypatch):
+    _, scope = load_kernels(
+        "vllm_ascend/attention/context_parallel/sharded_indexer.py",
+        ("gathered_candidate_row_tile", "distributed_topk"),
+    )
+    ops = ModuleType("vllm_ascend.ops.triton.sharded_indexer")
+    ops.MAX_FUSED_TOPK = 2048
+    ops.pack_local_candidates = Mock(return_value=SimpleNamespace(shape=(128, 2048, 2)))
+    ops.merge_packed_candidates = Mock()
+    probe = Mock(return_value=False)
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.device_config", SimpleNamespace(is_950=probe))
+    output = MagicMock()
+    scope["torch"] = SimpleNamespace(empty=Mock(return_value=output), int32=np.int32)
+    indices = MagicMock(shape=(128, 1, 2048), device="npu")
+    group = SimpleNamespace(world_size=8, rank_in_group=7, all_gather=Mock())
+
+    assert scope["distributed_topk"](indices, MagicMock(), group, 2048, 768) is output
+    assert ops.pack_local_candidates.call_args.kwargs["sort_candidates"] is True
+    assert ops.merge_packed_candidates.call_args.kwargs["presorted"] is True
+    group.all_gather.assert_called_once()
+    probe.assert_not_called()
+
+
+def test_supported_topk_uses_fused_merge_without_chip_probe():
+    _, scope = load_kernels("vllm_ascend/ops/triton/sharded_indexer.py", ("merge_packed_candidates",))
+    kernel = MagicMock()
+    probe = Mock(return_value=False)
+    scope.update(
+        triton=SimpleNamespace(next_power_of_2=lambda value: 1 << (value - 1).bit_length()),
+        init_device_properties_triton=Mock(),
+        get_vectorcore_num=lambda: 64,
+        _merge_candidates=kernel,
+        is_950=probe,
+    )
+    packed = SimpleNamespace(shape=(1024, 2048, 2), device="npu")
+    output = object()
+
+    assert scope["merge_packed_candidates"](packed, 128, 8, 2048, out=output, presorted=True) is output
+    kernel.__getitem__.assert_called_once_with((64,))
+    kernel.__getitem__.return_value.assert_called_once()
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize("rows", [0, 1, 64, 65, 128, 256, 257, 2048, 2049])

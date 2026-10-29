@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A5 eager/graph validation of candidate transport and exact merge."""
+"""Eager/graph validation of candidate transport and exact merge."""
 
 import pytest
 import torch
 
 from vllm_ascend.attention.context_parallel.sharded_indexer import local_to_global, merge_topk_candidates
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack_local_candidates
 
 
 @pytest.mark.parametrize("return_local", [False, True])
 @torch.inference_mode()
 def test_dcp128_uses_one_pack_one_collective_one_merge(monkeypatch, return_local):
-    if not is_950():
-        pytest.skip("Fused candidate merge targets Ascend 950")
     from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
     from vllm_ascend.ops.triton import sharded_indexer as kernels
 
@@ -67,8 +64,6 @@ def test_dcp128_uses_one_pack_one_collective_one_merge(monkeypatch, return_local
 @pytest.mark.parametrize("presorted", [False, True])
 @torch.inference_mode()
 def test_merge_matches_cpu_reference_and_graph(rows, world, topk, interleave, local_rank, presorted):
-    if not is_950():
-        pytest.skip("Candidate transport targets Ascend 950")
     torch.manual_seed(20261028)
     ids = torch.randint(0, 16384, (world, rows, 1, topk), dtype=torch.int32)
     scores = torch.randint(-2, 3, ids.shape).bfloat16()
@@ -122,8 +117,6 @@ def test_merge_matches_cpu_reference_and_graph(rows, world, topk, interleave, lo
 @pytest.mark.parametrize("local_k,topk", [(33, 31), (2048, 2048)])
 @torch.inference_mode()
 def test_merge_preserves_fp32_scores_and_full_id_bits(near_ties, presorted, local_k, topk):
-    if not is_950():
-        pytest.skip("Candidate transport targets Ascend 950")
     world = 8
     ids = ((1 << 24) - torch.arange(world * local_k)).int().reshape(world, 1, local_k)
     scores = torch.ones(ids.shape)

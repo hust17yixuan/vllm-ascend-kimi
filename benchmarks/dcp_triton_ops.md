@@ -32,7 +32,7 @@ Merge preserves exact score-desc/ID-asc order, discards losing halves and keeps
 only the K winners in UB. LSE fields are decoded once; normalization operates
 on the small rank/row tile before output-feature accumulation.
 
-The fused merge targets A5 K=2048. Smaller K currently encounter a CANN
+The fused merge is selected by K=2048, without a chip-model check. Smaller K encountered a CANN
 `consolidateToTail` compiler error and retain the existing merge implementation.
 Shared shape-based byte-budget tiling includes the 256-row single-tile floor
 from PR35. All ranks follow the same collective boundaries.
@@ -42,6 +42,8 @@ cases, 89 topology/reference cases and 251 CPU arithmetic cases. All 40 rank
 results in the five HCCL sweep groups match independent CPU oracles. These
 operator tests do not establish full-model accuracy, throughput, DSpark
 acceptance or combined PCP+DCP model execution.
+Two additional CPU dispatch tests verify that candidate fusion does not query
+the chip model; removing those dispatch checks leaves the kernel bodies unchanged.
 
 Use the benchmark driver from this revision with separately selected baseline
 and candidate source roots. It rejects an unexpected imported checkout:

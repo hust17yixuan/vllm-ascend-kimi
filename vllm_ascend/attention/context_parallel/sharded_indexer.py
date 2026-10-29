@@ -74,7 +74,6 @@ def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int
 
 
 def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
-    from vllm_ascend.device.device_config import is_950
     from vllm_ascend.ops.triton.sharded_indexer import MAX_FUSED_TOPK, merge_packed_candidates, pack_local_candidates
 
     # Exchange candidates only. Never gather an indexer's token-history cache.
@@ -84,7 +83,7 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
         return output
     # The merge may omit local sorts only when pack established their order.
     # This contract depends on shared shapes, never rank-local candidate data.
-    presorted = is_950() and topk == MAX_FUSED_TOPK and local_k <= MAX_FUSED_TOPK
+    presorted = topk == MAX_FUSED_TOPK and local_k <= MAX_FUSED_TOPK
     query_tile = gathered_candidate_row_tile(rows, group.world_size, local_k)
     for start in range(0, rows, query_tile):
         end = min(start + query_tile, rows)

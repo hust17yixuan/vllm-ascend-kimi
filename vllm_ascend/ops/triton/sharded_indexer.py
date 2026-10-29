@@ -5,11 +5,10 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.sparse_index_remap import _a5_sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
-# Keep the validated A5 Top-K ceiling while bounding the paired-sort live set.
+# Bound the paired-sort live set to the Kimi Top-K shape.
 MAX_FUSED_TOPK = 2048
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
@@ -258,7 +257,7 @@ def merge_packed_candidates(
         return output
     # Smaller K can trigger consolidateToTail in the A5 VF compiler.
     # Keep the existing fallback outside the validated Kimi Top-K shape.
-    if is_950() and topk == MAX_FUSED_TOPK:
+    if topk == MAX_FUSED_TOPK:
         init_device_properties_triton()
         programs = min(rows, get_vectorcore_num())
         block = triton.next_power_of_2(topk)
