@@ -26,7 +26,7 @@ def _pack_candidates(
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     local = tl.load(indices + row * index_row_stride + col * index_col_stride, col < K, -1)
-    score = tl.load(scores + row * score_row_stride + col * score_col_stride, col < K, -float("inf"))
+    score = tl.load(scores + row * score_row_stride + col * score_col_stride, col < K, -float("inf")).to(tl.float32)
     valid = (local >= 0) & (tl.abs(score) < float("inf"))
     global_id = local // INTERLEAVE * (WORLD * INTERLEAVE) + RANK * INTERLEAVE + local % INTERLEAVE
     global_id = tl.where(valid, global_id, -1)
@@ -288,3 +288,30 @@ def build_local_lengths(
         128,
         requests.bit_length(),
     )
+
+
+@triton.jit
+def _local_key_lengths(
+    seq_lens,
+    key_lengths,
+    REQUESTS: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    request = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    seq = tl.load(seq_lens + request, request < REQUESTS, 0).to(tl.int32)
+    cycle = WORLD * INTERLEAVE
+    local = seq // cycle * INTERLEAVE
+    local += tl.minimum(tl.maximum(seq % cycle - RANK * INTERLEAVE, 0), INTERLEAVE)
+    tl.store(key_lengths + request, local, request < REQUESTS)
+
+
+def build_local_key_lengths(seq_lens, key_lengths, world_size: int, rank: int, interleave: int) -> None:
+    """Only per-request storage lengths remain; native QLI computes causal rows."""
+    requests = seq_lens.numel()
+    if requests:
+        _local_key_lengths[(triton.cdiv(requests, 128),)](
+            seq_lens, key_lengths, requests, world_size, rank, interleave, 128
+        )

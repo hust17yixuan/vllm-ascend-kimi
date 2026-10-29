@@ -50,6 +50,8 @@ else:
 
 
 class BaseDeviceAdaptor:
+    native_dcp_indexer = False
+
     @staticmethod
     def build_indexer_local_metadata(
         query_start_loc: torch.Tensor,
@@ -1164,6 +1166,8 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
+    native_dcp_indexer = True
+
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
         operation = getattr(torch_npu, "npu_scatter_pa_cache", None)
@@ -1835,7 +1839,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         num_heads_q: int,
         head_dim: int,
         topk: int,
+        global_seq_lens: torch.Tensor | None = None,
+        cp_world: int = 1,
+        cp_rank: int = 0,
+        cp_interleave: int = 1,
     ) -> torch.Tensor:
+        dcp_args = {}
+        if global_seq_lens is not None:
+            dcp_args = dict(
+                enable_dcp=True,
+                cp_world=cp_world,
+                cp_rank=cp_rank,
+                cp_kv_cache_interleave_size=cp_interleave,
+                causal_seqlens_kv_global=global_seq_lens,
+            )
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
             num_heads_q,
             1,
@@ -1849,8 +1866,53 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=0,
+            mask_mode=3 if dcp_args else 0,
             cmp_ratio=1,
+            **dcp_args,
+        )
+
+    @staticmethod
+    def indexer_select_dcp_candidates(
+        q_li: torch.Tensor,
+        weights: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_scale_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        quant_scale_query: torch.Tensor,
+        *,
+        global_seq_lens: torch.Tensor,
+        cp_world: int,
+        cp_rank: int,
+        cp_interleave: int,
+        qli_metadata: torch.Tensor,
+        topk: int = 2048,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+            q_li.contiguous(),
+            kv_cache,
+            weights.to(torch.float32).contiguous(),
+            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
+            kv_scale_cache.squeeze(2),
+            topk,
+            1,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=seq_lens,
+            block_table=block_table,
+            metadata=qli_metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=1,
+            output_idx_offset=None,
+            enable_dcp=True,
+            cp_world=cp_world,
+            cp_rank=cp_rank,
+            cp_kv_cache_interleave_size=cp_interleave,
+            causal_seqlens_kv_global=global_seq_lens,
         )
 
     @staticmethod

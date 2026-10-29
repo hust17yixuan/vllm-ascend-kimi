@@ -191,6 +191,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
         ConstructQuantLightningIndexerOutputTensor(query, key, topk, queryLayoutStr, keyLayoutStr, returnValue);
     at::Tensor sparseIndicesOut = std::get<0>(quantLightningIndexerOutput);
     at::Tensor sparseValuesOut = std::get<1>(quantLightningIndexerOutput);
+    if (enableDcp) {
+        // The kernel visits only rows covered by cu_seqlens_q. Graph padding
+        // must retain the local-candidate sentinel contract before exchange.
+        sparseIndicesOut.fill_(-1);
+        sparseValuesOut.fill_(-std::numeric_limits<float>::infinity());
+    }
 
     int64_t keyHeadNum = (keyLayoutStr == "TND") ? key.size(DIM_1) : key.size(DIM_2);
     at::Tensor candidateTopkIndexOut;
