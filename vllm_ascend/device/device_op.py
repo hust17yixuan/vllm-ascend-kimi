@@ -613,10 +613,13 @@ class BaseDeviceAdaptor:
             num_kv_heads = kv.shape[2]
             query_group_size = ql_nope.shape[1] // num_kv_heads
             padded_group_size = query_group_size
-            if kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                # Ascend950 FP8 SFA supports these groups, whereas Kimi uses
-                # 12 locally and 96 after DCP gathering. Pad each KV group
-                # independently and trim before the existing DCP LSE merge.
+            if (
+                kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+            ):
+                # The A5 V2 kernel accepts native query groups through 128,
+                # including Kimi's local 12 and DCP-gathered 96 heads.
+                # Keep the older kernel's padding rule on other adaptors.
                 supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
                 padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
                 if padded_group_size != query_group_size:
@@ -1269,29 +1272,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         sparse_mode: int = 3,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if return_lse or getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]) == 0:
-            # RoPE0 packed C8 is implemented by the vllm-ascend custom operator
-            # (csrc/attention/kv_quant_sparse_flash_attention_vllm). The torch_npu
-            # built-in aclnn op has no RoPE0 contract: it sizes its outputs from
-            # rope_head_dim=64 and faults while registering them. Route RoPE0 to
-            # the custom operator. LSE requests also require the custom operator;
-            # keep RoPE64 without LSE on the built-in one.
-            return BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
-                sfa_impl,
-                ql_nope,
-                q_pe,
-                kv,
-                block_table,
-                topk_indices,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                sparse_mode=sparse_mode,
-                return_lse=return_lse,
-            )
-        # torch.cat allocates a fresh contiguous output, so no extra
-        # .contiguous() pass is needed here.
+        # V2 supports native query groups, RoPE0, and DCP softmax statistics.
+        # Its package must precede older custom_transformer vendors at runtime.
         query = torch.cat([ql_nope, q_pe], dim=-1)
-        result = torch_npu.npu_kv_quant_sparse_flash_attention(
+        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(
             query=query,
             key=kv,
             value=kv,
@@ -1310,13 +1294,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
+            return_softmax_lse=return_lse,
         )
-        if return_lse:
-            raise RuntimeError(
-                "C8 sparse flash attention via torch_npu only returns attention_out; "
-                "cannot return softmax max/sum for DCP LSE merge."
-            )
-        return result
 
     @staticmethod
     def npu_moe_init_routing(

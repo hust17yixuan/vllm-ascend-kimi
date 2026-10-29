@@ -1,5 +1,31 @@
 # KvQuantSparseFlashAttentionVllm
 
+## A5 QSFA V2 接入
+
+A5 量化 SFA 通过 `_C_ascend.npu_kv_quant_sparse_flash_attention_v2` 调用
+外部 `aclnnKvQuantSparseFlashAttentionV2`。2026-10-29 的 Ascend950
+子包支持原生 12/96 个 query heads，无需框架补到 16/128；保留
+RoPE0/RoPE64 和 `(attention_out, softmax_max, softmax_sum)` 返回契约。
+DCP 继续使用 `softmax_max + log(softmax_sum)` 合并各分片。
+A2/A3 和非量化 SFA 的入口及 padding 规则保持原样。
+
+此路径要求安装提供上述 ACLNN 符号的 CANN 子包，并重新编译 vLLM-Ascend
+C++ 扩展。V2 的 ACLNN ABI 在 `actualSeqLengthsKvOptional` 后增加
+`sinksOptional`；当前绑定传入空值。Torch schema 与旧绑定相同，另有
+Meta 实现供编译和 FakeTensor 使用。
+
+将子包安装到独立目录，避免覆盖已有 vendor 中的其他算子。例如：
+
+```bash
+bash cann-ops-transformer-custom_linux-aarch64.run --install-path=/opt/qsfa-v2
+source /opt/qsfa-v2/vendors/custom_transformer/bin/set_env.bash
+```
+
+启动前确认该 vendor 位于 `ASCEND_CUSTOM_OPP_PATH` 最前面。
+该包不会随本仓库分发；缺少算子时直接保留 ACLNN 加载错误。
+更新后运行 `test_kv_quant_sparse_flash_attention_v2.py`，覆盖原生
+12/96 heads、NoPE/RoPE、空分片、DCP 统计量、Meta 和变输入图重放。
+
 ## 产品支持情况
 
 |产品      | 是否支持 |
