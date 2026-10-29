@@ -387,38 +387,37 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Fork BFG work to an auxiliary stream and join it back to main."""
+        """Keep both matmuls on main and overlap auxiliary vector work."""
         main_stream = torch.npu.current_stream()
         bfg_stream = _kda_bfg_stream()
 
         hidden_states_ready = main_stream.record_event()
+        # Submit the longer main-stream matmul first in each stage.
+        fused_bfg = self._project_bfg(hidden_states)
+        bfg_projection_ready = main_stream.record_event()
         hidden_states.record_stream(bfg_stream)
+        fused_bfg.record_stream(bfg_stream)
         with npu_stream_switch(bfg_stream):
+            # Quantization needs the input, not the BFG projection result.
             bfg_stream.wait_event(hidden_states_ready)
-            fused_bfg = self._project_bfg(hidden_states)
-            bfg_projection_ready = bfg_stream.record_event()
+            quantized_qkv = self._quantize_fused_qkv(hidden_states)
+            quant_ready = bfg_stream.record_event()
 
-        quantized_qkv = self._quantize_fused_qkv(hidden_states)
-        quant_ready = main_stream.record_event()
-
-        # Stage 1 join: DynamicQuant on main overlaps the BFG GEMM on the
-        # auxiliary stream, but the two Cube matmuls remain serialized.
-        main_stream.wait_event(bfg_projection_ready)
+        quantized_tensors = quantized_qkv if isinstance(quantized_qkv, tuple) else (quantized_qkv,)
+        for tensor in quantized_tensors:
+            tensor.record_stream(main_stream)
+        main_stream.wait_event(quant_ready)
         mixed_qkv = self._matmul_fused_qkv(quantized_qkv)
 
         with npu_stream_switch(bfg_stream):
-            # Stage 2: after both first-stage branches complete, overlap the
-            # QKV Cube matmul with beta's FP32 conversion and sigmoid vector
-            # work. Split and reshape the F/output gates here as well so all
-            # BFG output handling occurs after the QKV matmul is enqueued.
-            bfg_stream.wait_event(quant_ready)
+            # Quantization is complete on this stream. BFG postprocessing
+            # waits only for the earlier main-stream projection, not QKV.
+            bfg_stream.wait_event(bfg_projection_ready)
             beta, g1, g2 = self._postprocess_bfg(fused_bfg)
             bfg_ready = bfg_stream.record_event()
 
         for tensor in (beta, g1, g2):
             tensor.record_stream(main_stream)
-        # bfg_ready is the auxiliary stream tail. Joining that exact event is
-        # required for multi-stream ACL graph capture as well as eager reuse.
         main_stream.wait_event(bfg_ready)
         return mixed_qkv, beta, g1, g2
 
@@ -437,7 +436,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             dim=-1,
         )
         beta = beta.float().sigmoid().unsqueeze(0)
-        raw_gate = rearrange(raw_gate, "n (h d) -> 1 n h d", d=self.head_dim)
+        # Keep packing beside sigmoid on the auxiliary stream. This also
+        # copies graph padding and precedes any mixed-token index_select.
+        raw_gate = rearrange(raw_gate, "n (h d) -> 1 n h d", d=self.head_dim).contiguous()
         output_gate = rearrange(output_gate, "n (h d) -> n h d", d=self.head_dim)
         return beta, raw_gate, output_gate
 
@@ -690,54 +691,22 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             raw_gate_non_spec = g1
             beta_non_spec = beta
 
-        # Only single-branch live gates need packing: mixed index_select
-        # outputs are already contiguous. Keep runtime metadata inside this
-        # eager region instead of specializing the captured projections.
-        gate_ready = None
-        gate = raw_gate_spec if raw_gate_non_spec is None else raw_gate_non_spec
-        has_work = mixed_spec is not None or attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
-        if (
-            self.uses_mixed_projection
-            and has_work
-            and (raw_gate_spec is None or raw_gate_non_spec is None)
-            and gate is not None
-            and not gate.is_contiguous()
-        ):
-            main_stream = torch.npu.current_stream()
-            bfg_stream = _kda_bfg_stream()
-            source_ready = main_stream.record_event()
-            gate.record_stream(bfg_stream)
-            with npu_stream_switch(bfg_stream):
-                bfg_stream.wait_event(source_ready)
-                gate = gate.contiguous()
-                gate_ready = bfg_stream.record_event()
-            gate.record_stream(main_stream)
-            if raw_gate_spec is not None:
-                raw_gate_spec = gate
-            else:
-                raw_gate_non_spec = gate
-
         core_spec = None
         if mixed_spec is not None:
-            try:
-                spec_meta = attn_metadata.spec_decode_metadata
-                assert spec_meta is not None
-                spec_conv_meta = spec_meta.spec_causal_conv1d
-                mixed_spec = self._run_causal_conv1d(
-                    mixed_spec,
-                    conv_weights_t,
-                    conv_state,
-                    spec_conv_meta.query_start_loc,
-                    spec_conv_meta.cache_indices,
-                    None,
-                    run_mode=1,
-                    max_query_len=self.num_spec + 1,
-                    num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
-                )
-            finally:
-                if gate_ready is not None:
-                    main_stream.wait_event(gate_ready)
-                    gate_ready = None
+            spec_meta = attn_metadata.spec_decode_metadata
+            assert spec_meta is not None
+            spec_conv_meta = spec_meta.spec_causal_conv1d
+            mixed_spec = self._run_causal_conv1d(
+                mixed_spec,
+                conv_weights_t,
+                conv_state,
+                spec_conv_meta.query_start_loc,
+                spec_conv_meta.cache_indices,
+                None,
+                run_mode=1,
+                max_query_len=self.num_spec + 1,
+                num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
+            )
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_spec.chunk(3, dim=-1)
             )
@@ -758,37 +727,31 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         core_non_spec = None
         if mixed_non_spec is not None and mixed_non_spec.shape[0] > 0:
-            try:
-                if attn_metadata.num_prefills > 0:
-                    prefill_meta = attn_metadata.non_spec_prefill_metadata
-                    assert prefill_meta is not None
-                    mixed_non_spec = self._run_causal_conv1d(
-                        mixed_non_spec,
-                        conv_weights_t,
-                        conv_state,
-                        prefill_meta.causal_conv1d.query_start_loc,
-                        prefill_meta.causal_conv1d.cache_indices,
-                        prefill_meta.causal_conv1d.initial_state_mode,
-                        run_mode=0,
-                    )
-                elif attn_metadata.num_decodes > 0:
-                    decode_meta = attn_metadata.non_spec_decode_metadata
-                    assert decode_meta is not None
-                    mixed_non_spec = self._run_causal_conv1d(
-                        mixed_non_spec,
-                        conv_weights_t,
-                        conv_state,
-                        decode_meta.causal_conv1d.query_start_loc,
-                        decode_meta.causal_conv1d.cache_indices,
-                        None,
-                        run_mode=1,
-                        max_query_len=1,
-                    )
-
-            finally:
-                if gate_ready is not None:
-                    main_stream.wait_event(gate_ready)
-                    gate_ready = None
+            if attn_metadata.num_prefills > 0:
+                prefill_meta = attn_metadata.non_spec_prefill_metadata
+                assert prefill_meta is not None
+                mixed_non_spec = self._run_causal_conv1d(
+                    mixed_non_spec,
+                    conv_weights_t,
+                    conv_state,
+                    prefill_meta.causal_conv1d.query_start_loc,
+                    prefill_meta.causal_conv1d.cache_indices,
+                    prefill_meta.causal_conv1d.initial_state_mode,
+                    run_mode=0,
+                )
+            elif attn_metadata.num_decodes > 0:
+                decode_meta = attn_metadata.non_spec_decode_metadata
+                assert decode_meta is not None
+                mixed_non_spec = self._run_causal_conv1d(
+                    mixed_non_spec,
+                    conv_weights_t,
+                    conv_state,
+                    decode_meta.causal_conv1d.query_start_loc,
+                    decode_meta.causal_conv1d.cache_indices,
+                    None,
+                    run_mode=1,
+                    max_query_len=1,
+                )
 
             q_non_spec, k_non_spec, v_non_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_non_spec.chunk(3, dim=-1)
