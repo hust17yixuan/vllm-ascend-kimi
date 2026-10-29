@@ -84,6 +84,8 @@ struct Context {
   uintptr_t bankBegin{0};
   uintptr_t bankEnd{0};
   uint32_t bankReads{0};
+  uintptr_t scoreBegin{0}, scoreEnd{0};
+  uint32_t* scoreWriteCounts{nullptr};
 };
 // Thread-local fixture state exists only for one worker's kernel invocation.
 inline thread_local Context* context = nullptr;
@@ -248,6 +250,10 @@ void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams copy
     const auto address = reinterpret_cast<uintptr_t>(&dst.At(0));
     auto& context = *CpuAttnTest::context;
     if (address >= context.outputBegin && address < context.outputEnd) ++context.outputWrites;
+    if (address >= context.scoreBegin && address < context.scoreEnd) {
+      assert(copy.bytes == 32 && (address - context.scoreBegin) % 32 == 0);
+      ++context.scoreWriteCounts[(address - context.scoreBegin) / 32];
+    }
   }
   for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) dst.At(i) = src.At(i);
 }
