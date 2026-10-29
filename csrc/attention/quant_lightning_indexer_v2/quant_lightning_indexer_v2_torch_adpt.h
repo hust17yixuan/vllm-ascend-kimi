@@ -72,11 +72,15 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     int64_t keyStride0 = key.stride(0);
     int64_t keyScaleStride0 = keyDequantScale.stride(0);
     c10::optional<at::Tensor> none = c10::nullopt;
+    bool enableDcp = false;
+    int64_t cpWorld = 1;
+    int64_t cpRank = 0;
+    int64_t cpInterleave = 1;
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, queryDequantScale,
               keyDequantScale, cuSeqlensQ, none, none, sequsedK, none, blockTable, localVisibleLengths,
-              metadata, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
+              metadata, none, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
               QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
-              keyStride0, keyScaleStride0, indices, values, unused);
+              keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpInterleave, indices, values, unused);
     return {indices, values.to(at::kFloat)};
 }
 
