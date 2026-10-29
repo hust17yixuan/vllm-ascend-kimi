@@ -118,10 +118,12 @@ class AttnResFwdCooperative {
     const uint64_t rowTasks = static_cast<uint64_t>(tiling_->numTokens) * rows_;
     ProcessWholeScores(rowTasks);
     SyncAll<true>();
-    // The owner of each token's first task (its prefix) is also its output
-    // leader. A core can lead several tokens when row tasks wrap around C.
+    // Spread complete-row outputs over distinct cores, even when score tasks
+    // wrap. Without wrapping C == T * rows, so this remains the prefix owner.
     for (uint32_t token = 0; token < tiling_->numTokens; ++token) {
-      if ((static_cast<uint64_t>(token) * rows_) % tiling_->usedCoreNum != core_) {
+      const uint32_t outputCore =
+          static_cast<uint32_t>(static_cast<uint64_t>(token) * tiling_->usedCoreNum / tiling_->numTokens);
+      if (outputCore != core_) {
         continue;
       }
       outputToken_ = token;

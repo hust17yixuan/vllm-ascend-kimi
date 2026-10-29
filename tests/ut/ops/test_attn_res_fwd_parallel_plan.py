@@ -215,7 +215,7 @@ int main() {
         const uint64_t tasks = uint64_t(tokens) * rows;
         assert(p.usedCores == std::min<uint64_t>(cores, tasks));
         assert(p.tileElems == tile && p.workspaceBytes == tasks * COOPERATIVE_SLOT_BYTES);
-        std::vector<unsigned> scoreOwners(tasks, 0), outputOwners(tokens, 0);
+        std::vector<unsigned> scoreOwners(tasks, 0), outputOwners(tokens, 0), outputsPerCore(p.usedCores, 0);
         for (unsigned core = 0; core < p.usedCores; ++core) {
             for (uint64_t task = core; task < tasks; task += p.usedCores) {
                 const uint32_t token = task / rows, position = task % rows;
@@ -225,10 +225,14 @@ int main() {
                 assert((slot + 1) * COOPERATIVE_SLOT_BYTES <= p.workspaceBytes);
             }
             for (unsigned token = 0; token < tokens; ++token)
-                if ((uint64_t(token) * rows) % p.usedCores == core) ++outputOwners[token];
+                if (uint64_t(token) * p.usedCores / tokens == core) {
+                    ++outputOwners[token];
+                    ++outputsPerCore[core];
+                }
         }
         for (auto owners : scoreOwners) assert(owners == 1);
         for (auto owners : outputOwners) assert(owners == 1);
+        for (auto count : outputsPerCore) assert(count <= 1);
     }
     assert(COOPERATIVE_ROW_PADDING_BYTES % COOPERATIVE_SLOT_BYTES == 0);
     // Both layouts fit whole rows, but only 7168 needs the new allocation.
@@ -246,8 +250,15 @@ int main() {
         assert(batch16.rowParallel && batch16.usedCores == cores);
         assert(batch16.scoreSplits == 1 && batch16.outputSplits == 1);
         assert(batch16.workspaceBytes == uint64_t(16 * 9) * COOPERATIVE_SLOT_BYTES);
-        assert(MakeParallelPlan(cores / 2, 9, 7168, cores, 192*1024, true, true, regBase).rowParallel);
+        assert(MakeParallelPlan(cores / 2, 17, 7168, cores, 192*1024, true, true, regBase).rowParallel);
         assert(!MakeParallelPlan(cores / 2 + 1, 9, 7168, cores, 192*1024, true, true, regBase).usedCores);
+    }
+    for (uint32_t n = 1; n <= 8; ++n) {
+        auto a2 = MakeParallelPlan(16, n + 1, 7168, 40, 192*1024, true, true, false);
+        auto a5 = MakeParallelPlan(16, n + 1, 7168, 56, 192*1024, true, true, true);
+        assert(bool(a2.rowParallel) == (n >= 3));
+        assert(bool(a5.rowParallel) == (n == 8));
+        assert(MakeParallelPlan(8, n + 1, 7168, 56, 192*1024, true, true, true).rowParallel);
     }
     assert(MakeParallelPlan(1, 9, 32768, 40, 192*1024, true, true).scoreSplits > 1);
     auto large = MakeParallelPlan(4, 9, 32768, 40, 192*1024, true, true);
