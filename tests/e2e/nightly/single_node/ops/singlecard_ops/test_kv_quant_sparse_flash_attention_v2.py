@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A5 QSFA V2 native-head precision, statistics, and graph replay."""
+"""A5 QSFA V2 padded/native heads, statistics, and graph replay."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_op import A5DeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 
 pytestmark = pytest.mark.skipif(
@@ -78,27 +81,48 @@ def _check_reference(result, query, key, value, scale, return_lse):
         assert maximum.numel() == total.numel() == 0
 
 
-@pytest.mark.parametrize("heads", [12, 96])
+def _run_adaptor(inputs, return_lse, *, packed=False):
+    rope_dim = inputs["rope_head_dim"]
+    query = inputs["query"]
+    nope, rope = query.split((512, rope_dim), dim=-1)
+    return A5DeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+        SimpleNamespace(scale=inputs["scale_value"], qk_rope_head_dim=rope_dim),
+        nope,
+        rope,
+        inputs["key"],
+        inputs["block_table"],
+        inputs["sparse_indices"],
+        inputs["actual_seq_lengths_query"],
+        inputs["actual_seq_lengths_kv"],
+        sparse_mode=inputs["sparse_mode"],
+        return_lse=return_lse,
+        packed_query=query if packed else None,
+    )
+
+
+@pytest.mark.parametrize("heads", [12, 24, 96])
 @pytest.mark.parametrize("rope_dim", [0, 64])
 @pytest.mark.parametrize("query_tokens,count,sparse_mode", [(1, 0, 0), (1, 32, 3), (4, 2048, 0)])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_a5_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
+def test_a5_padded_and_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
     inputs, key, value = _make_case(heads, rope_dim, query_tokens, count)
     inputs["sparse_mode"] = sparse_mode
-    result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(**inputs, return_softmax_lse=return_lse)
+    result = _run_adaptor(inputs, return_lse)
     _check_reference(result, inputs["query"].cpu(), key, value, inputs["scale_value"], return_lse)
 
 
-@pytest.mark.parametrize("heads", [12, 96])
+@pytest.mark.parametrize("heads", [12, 24, 96])
 @pytest.mark.parametrize("rope_dim", [0, 64])
-def test_a5_native_heads_changed_input_graph_replay(heads, rope_dim):
+def test_a5_packed_query_changed_input_graph_replay(heads, rope_dim):
     inputs, key, value = _make_case(heads, rope_dim, 4, 32)
     inputs["sparse_mode"] = 0
+    storage = inputs["query"].transpose(0, 1).contiguous()
+    inputs["query"] = storage.transpose(0, 1)
     for _ in range(3):
-        torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(**inputs, return_softmax_lse=True)
+        _run_adaptor(inputs, True, packed=True)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(**inputs, return_softmax_lse=True)
+        result = _run_adaptor(inputs, True, packed=True)
     changed_query = inputs["query"].cpu().neg()
     inputs["query"].copy_(changed_query)
     graph.replay()

@@ -4,10 +4,23 @@
 
 A5 量化 SFA 通过 `_C_ascend.npu_kv_quant_sparse_flash_attention_v2` 调用
 外部 `aclnnKvQuantSparseFlashAttentionV2`。2026-10-29 的 Ascend950
-子包支持原生 12/96 个 query heads，无需框架补到 16/128；保留
-RoPE0/RoPE64 和 `(attention_out, softmax_max, softmax_sum)` 返回契约。
+更新后的子包支持原生 96 个 query heads，12/24 heads 仍被 tiling 拒绝。
+当前适配将不足 96 的 query group 沿 head 轴补到 96，算完后裁剪
+attention 输出及 max/sum，head dimension 不变。96/128 heads 不补齐。
+物理 RoPE0 仍走原有 Vllm 算子及其 padding 规则，因为新包的 A5 路径拒绝 RoPE0。
 DCP 继续使用 `softmax_max + log(softmax_sum)` 合并各分片。
 A2/A3 和非量化 SFA 的入口及 padding 规则保持原样。
+
+参考 A3 PR #31 的 `f168abd26`，A5 DCP 保留完整 packed query，
+只做一次 TND 连续化，避免将 head-major gather 结果拆成两个 strided
+view 后分别搬运、再拼接。CPU 回归检查 head 顺序、补零和统计量裁剪，
+NPU 回归检查精度及变输入 Graph replay。
+
+当前外部 V2 包仍有 DCP 精度阻塞：实际 KV 长度大于有效稀疏索引数时，
+尾部 `-1` 未从 softmax 任务长度中排除。已有 Vllm 算子的 A5 kernel
+会按有效索引裁剪 `s2LineEndIdx`，新 V2 对应 kernel 尚缺少该处理。
+本 PR 必须配合修复该契约的算子包；head padding 和 packed query
+不能解决这个算子内部问题，不应将“能执行”视为 DCP 精度验收通过。
 
 此路径要求安装提供上述 ACLNN 符号的 CANN 子包，并重新编译 vLLM-Ascend
 C++ 扩展。V2 的 ACLNN ABI 在 `actualSeqLengthsKvOptional` 后增加
@@ -23,8 +36,9 @@ source /opt/qsfa-v2/vendors/custom_transformer/bin/set_env.bash
 
 启动前确认该 vendor 位于 `ASCEND_CUSTOM_OPP_PATH` 最前面。
 该包不会随本仓库分发；缺少算子时直接保留 ACLNN 加载错误。
-更新后运行 `test_kv_quant_sparse_flash_attention_v2.py`，覆盖原生
-12/96 heads、NoPE/RoPE、空分片、DCP 统计量、Meta 和变输入图重放。
+更新后运行 `test_kv_quant_sparse_flash_attention_v2.py`，覆盖补齐后的
+12/24 heads、原生 96 heads、NoPE/RoPE、空分片、DCP 统计量、Meta
+和 packed query 变输入图重放。有效索引不足的用例保留为阻塞回归。
 
 ## 产品支持情况
 

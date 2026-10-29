@@ -19,6 +19,48 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
     return impl
 
 
+@pytest.mark.parametrize("restore_perm", [None, (1, 0, 2)])
+@pytest.mark.parametrize("force_tmajor", [False, True])
+def test_a5_dcp_passes_packed_query_without_split(restore_perm, force_tmajor):
+    from vllm_ascend.attention.context_parallel import sfa_cp
+
+    impl = _make_impl(0)
+    impl.enable_sparse_sfa_turboquant = False
+    impl._local_topk = True
+    impl.dcp_group = object()
+    query = torch.arange(3 * 96 * 6).reshape(3, 96, 6).float()
+    storage = query.transpose(0, 1).contiguous() if restore_perm else query
+    handle = Mock()
+    gather = sfa_cp.DCPGatherContext(storage, handle, restore_perm, (4, 2))
+    context = SimpleNamespace(gather_context=gather, kv_gather_block_ids=None, seq_lens=object(), block_table=object())
+    metadata = SimpleNamespace(dcp_context=context)
+    output = torch.ones(3, 96, 4)
+    with (
+        patch.object(impl, "_has_prefill", return_value=False),
+        patch.object(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", return_value=force_tmajor),
+        patch.object(sfa_cp, "is_950", return_value=True),
+        patch.object(
+            sfa_cp.DeviceOperator,
+            "execute_sparse_flash_attention_process",
+            return_value=(output, torch.zeros(1, 3, 96), torch.ones(1, 3, 96)),
+        ) as execute,
+        patch.object(impl, "_merge_dcp_outputs", return_value=output),
+        patch("torch.split", side_effect=AssertionError("packed DCP query must not be split")),
+    ):
+        actual = impl._execute_sparse_flash_attention_process(
+            None, None, (torch.empty(1, dtype=torch.float8_e4m3fn),), None, metadata, None, None
+        )
+    assert actual is output
+    handle.wait.assert_called_once()
+    assert context.gather_context is None
+    packed = execute.call_args.kwargs["packed_query"]
+    torch.testing.assert_close(packed, query)
+    if not force_tmajor:
+        assert packed.data_ptr() == storage.data_ptr()
+    assert packed.is_contiguous() == (force_tmajor or restore_perm is None)
+    assert execute.call_args.kwargs["return_lse"] is True
+
+
 @pytest.fixture(autouse=True)
 def sparse_remap(monkeypatch):
     def reference(indices, world, rank, interleave):

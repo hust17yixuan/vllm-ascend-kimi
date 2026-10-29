@@ -41,6 +41,7 @@ ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_A5_QSFA_MIN_QUERY_GROUP_SIZE = 96
 
 
 if HAS_TRITON:
@@ -595,6 +596,7 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
@@ -609,6 +611,26 @@ class BaseDeviceAdaptor:
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         )
+        if packed_query is not None:
+            if (
+                not use_kv_quant_sparse_attention
+                or get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+            ):
+                raise ValueError("Packed DCP queries require the A5 quantized SFA path.")
+            result = cls._execute_kv_quant_sparse_flash_attention_vllm(
+                sfa_impl,
+                ql_nope,
+                q_pe,
+                kv,
+                block_table,
+                topk_indices,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                sparse_mode=sparse_mode,
+                return_lse=return_lse,
+                packed_query=packed_query,
+            )
+            return result if return_lse else result[0]
         if use_kv_quant_sparse_attention:
             num_kv_heads = kv.shape[2]
             query_group_size = ql_nope.shape[1] // num_kv_heads
@@ -617,9 +639,8 @@ class BaseDeviceAdaptor:
                 kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
                 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
             ):
-                # The A5 V2 kernel accepts native query groups through 128,
-                # including Kimi's local 12 and DCP-gathered 96 heads.
-                # Keep the older kernel's padding rule on other adaptors.
+                # A5 pads the complete query in its adaptor. Other devices
+                # retain the older kernel's split-query padding rule.
                 supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
                 padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
                 if padded_group_size != query_group_size:
@@ -1271,11 +1292,39 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         *,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # V2 supports native query groups, RoPE0, and DCP softmax statistics.
-        # Its package must precede older custom_transformer vendors at runtime.
-        query = torch.cat([ql_nope, q_pe], dim=-1)
-        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(
+        # The supplied A5 V2 package supports native 96 heads, but not the
+        # local 12/24-head groups. Pad the complete query once per KV group.
+        # Packed DCP input avoids materializing two split views and cat.
+        query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
+        rope_head_dim = (
+            sfa_impl.qk_rope_head_dim
+            if packed_query is not None
+            else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
+        )
+        num_kv_heads = kv.shape[2]
+        query_group_size = query.shape[1] // num_kv_heads
+        use_v2 = rope_head_dim != 0
+        if use_v2:
+            padded_group_size = max(query_group_size, _A5_QSFA_MIN_QUERY_GROUP_SIZE)
+        else:
+            # A5 V2 rejects physical RoPE0. Preserve the existing NoPE op
+            # and its supported head groups rather than regressing it.
+            supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
+            padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
+        if padded_group_size != query_group_size:
+            query = F.pad(
+                query.unflatten(1, (num_kv_heads, query_group_size)),
+                (0, 0, 0, padded_group_size - query_group_size),
+            ).flatten(1, 2)
+        query = query.contiguous()
+        op = (
+            torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2
+            if use_v2
+            else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+        )
+        output, maximum, total = op(
             query=query,
             key=kv,
             value=kv,
@@ -1293,9 +1342,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
             key_quant_mode=2,
             value_quant_mode=2,
-            rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
+            rope_head_dim=rope_head_dim,
             return_softmax_lse=return_lse,
         )
+        if padded_group_size != query_group_size:
+            output = (
+                output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
+                .flatten(1, 2)
+                .contiguous()
+            )
+            if return_lse:
+                maximum = maximum[..., :query_group_size].contiguous()
+                total = total[..., :query_group_size].contiguous()
+        return output, maximum, total
 
     @staticmethod
     def npu_moe_init_routing(
