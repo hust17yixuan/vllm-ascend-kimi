@@ -8,13 +8,20 @@ remain outside this fusion.
 
 ## Matching runtime components
 
-The bridge uses the full `aclnnGroupedMatmulSituQuantGetWorkspaceSize` ABI:
+The bridge uses the full `aclnnGroupedMatmulSituQuantV2GetWorkspaceSize` ABI:
 `x, weight[], weightScale[], weightAssistMatrix[], bias, xScale, smoothScale,
 groupList, dequantMode, dequantDtype, quantMode, groupListType, tuningConfig,
 beta(float), linearBeta(float), activateLeft, output, outputScale`.
 
-The previous private same-name ACLNN implementation has a different ABI and
-must not satisfy this call. `build_aclnn.sh` no longer packages that legacy
+The matching package exports both `aclnnGroupedMatmulSituQuantV2GetWorkspaceSize`
+and `aclnnGroupedMatmulSituQuantV2`. Its unsuffixed compatibility entry takes
+`x, xScale, weight[], weightScale[], groupList, groupListType, beta(double),
+linearBeta(double), output, outputScale`; it cannot receive the full argument
+list above. Mixing these ABIs can report `workspaceSize or executor is nullptr`
+before any kernel runs. Rebuild the host extension when switching packages.
+
+The previous private same-name ACLNN implementation also has a different ABI.
+`build_aclnn.sh` no longer packages that legacy
 operator; the old host/kernel sources are retained only as reference. Rebuild
 the host extension and project OPS package instead of reusing a stale project
 OPS binary containing the old operator.
@@ -50,20 +57,20 @@ Callers still pass `weight_assist_matrix=None`. The bridge represents this
 at the ACLNN boundary as a TensorList containing one zero-element FLOAT32 ND
 tensor. No assist data is allocated or used by the A5 MX computation.
 
-The supplied custom OPS package (compiler marker `9.3.0`) on CANN `9.2.1`
-registers `weight_assist_matrix` as a dynamic input. Despite its header
-documenting `nullptr` for A5, a null list fails binary-key generation with
-`Cannot find binary`, and a zero-length list fails host parameter validation.
-An empty tensor descriptor resolves both failures. Direct ACLNN execution
-and comparison with split GMM + SiTU confirm the descriptor representation;
-the compiler/runtime version difference alone does not establish causality.
+The revised package handles null and empty assist lists inside its V2 entry.
+The zero-element tensor descriptor above remains accepted. The verified package
+has compiler marker `9.2.1` and SHA256
+`e93d1031f6ef8e0460879386973afb9a172e8069814a082d42237dc7c8e24a62`.
+On CANN `9.2.1`, all four assist representations passed 100 direct executions
+against a frozen split-reference fixture (`M=128, K=3584, N=6144, E=14`).
+The rebuilt bridge also passed 100 eager calls and 100 graph replays with
+exact FP8 output-byte and E8M0 scale comparisons.
 
-This resolves kernel selection, not the package's complete correctness gate.
-On that package/runtime pair, repeated direct ACLNN calls with identical
-inputs intermittently disagree with split GMM + SiTU: both zero-element and
-nonempty assist descriptors reproduce it, while the split reference is
-stable. Keep exact-byte eager and changing-route graph comparisons enabled;
-do not treat a successful launch or one matching output as deployment approval.
+The earlier package with compiler marker `9.3.0` fails null/empty-list dispatch
+and intermittently produces different bytes. It does not provide the required
+V2 ABI and is not compatible with this bridge. These results distinguish the
+two packages; they do not isolate the compiler version as the cause. Retain
+changing-route graph, GMM2 and whole-model validation before deployment.
 
 The framework retains its existing SiTU, W4A8 MXFP, group-size-32 and positive
 `linear_beta` selection conditions. This replaces an already fused kernel
