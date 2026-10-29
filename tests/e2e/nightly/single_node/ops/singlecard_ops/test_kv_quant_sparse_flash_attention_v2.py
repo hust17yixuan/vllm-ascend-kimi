@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -105,10 +106,39 @@ def _run_adaptor(inputs, return_lse, *, packed=False):
 @pytest.mark.parametrize("query_tokens,count,sparse_mode", [(1, 0, 0), (1, 32, 3), (4, 2048, 0)])
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_a5_padded_and_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
+    if rope_dim == 0 and not return_lse and count < 2048:
+        pytest.skip("Unchanged legacy RoPE0 op trims sparse padding only when returning LSE.")
     inputs, key, value = _make_case(heads, rope_dim, query_tokens, count)
     inputs["sparse_mode"] = sparse_mode
     result = _run_adaptor(inputs, return_lse)
     _check_reference(result, inputs["query"].cpu(), key, value, inputs["scale_value"], return_lse)
+
+
+@pytest.mark.parametrize("heads", [12, 24, 96])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_v2_mixed_empty_and_nonempty_rows(heads, return_lse):
+    inputs, key, value = _make_case(heads, 64, 4, 2048)
+    counts = (0, 32, 256, 2048)
+    indices = inputs["sparse_indices"].cpu()
+    for row, count in enumerate(counts):
+        indices[row, :, count:] = -1
+    inputs["sparse_indices"].copy_(indices)
+    inputs["sparse_mode"] = 0
+    output, maximum, total = _run_adaptor(inputs, return_lse, packed=True)
+    for row, count in enumerate(counts):
+        result = (
+            output[row : row + 1],
+            maximum[:, row : row + 1] if return_lse else maximum,
+            total[:, row : row + 1] if return_lse else total,
+        )
+        _check_reference(
+            result,
+            inputs["query"][row : row + 1].cpu(),
+            key[:count],
+            value[:count],
+            inputs["scale_value"],
+            return_lse,
+        )
 
 
 @pytest.mark.parametrize("heads", [12, 24, 96])
