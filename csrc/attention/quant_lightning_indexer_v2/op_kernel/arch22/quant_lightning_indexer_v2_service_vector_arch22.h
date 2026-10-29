@@ -58,7 +58,9 @@ public:
                                                   bool outputIdxOffsetValid);
     __aicore__ inline void InitVecInputTensor(GlobalTensor<half> weightsGm, GlobalTensor<half> qScaleGm,
                                               GlobalTensor<half> kScaleGm, GlobalTensor<int32_t> indiceOutGm,
-                                              GlobalTensor<int32_t> blockTableGm, GlobalTensor<float> valueOutGm);
+                                              GlobalTensor<int32_t> blockTableGm,
+                                              GlobalTensor<bfloat16_t> valueOutGm,
+                                              GlobalTensor<float> valueOutFp32Gm);
     __aicore__ inline void CleanInvalidOutput(int64_t invalidS1offset);
     __aicore__ inline int32_t AlignS2(int32_t cuS2Len);
     __aicore__ inline void AllocEventID();
@@ -73,7 +75,8 @@ protected:
     GlobalTensor<half> kScaleGm;
     GlobalTensor<half> vec0OutGm;
     GlobalTensor<int32_t> indiceOutGm;
-    GlobalTensor<float> valueOutGm;
+    GlobalTensor<bfloat16_t> valueOutGm;      // return_value=1 (DCP score): BF16 输出
+    GlobalTensor<float> valueOutFp32Gm;       // return_value=2 (A3 local candidates): FP32 输出
     GlobalTensor<int32_t> candidateTopkIndexInGm;
     GlobalTensor<int32_t> candidateTopkIndexOutGm;
     GlobalTensor<int32_t> blockTableGm;
@@ -114,6 +117,7 @@ private:
     TBuf<TPosition::VECCALC> sortOutBuf_;
     TBuf<TPosition::VECCALC> indexBuf_;
     TBuf<TPosition::VECCALC> tmpBuf_;
+    TBuf<TPosition::VECCALC> valueOutBuf_;  // return_value: BF16 分数输出中转 (8KB)
 
     // tmp buff for LD
     TBuf<> ldToBeMrgBuf_;
@@ -219,6 +223,11 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitBuffers(TPipe *pipe)
     pipe->InitBuffer(indexBuf_, s2BaseSize_ * sizeof(int32_t));                                        // 8 KB
     pipe->InitBuffer(tmpBuf_, 64 * 1024);                                                              // 64KB
     pipe->InitBuffer(sortOutBuf_, CeilDiv(s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float)); // 32KB
+    // return_value: BF16 分数输出中转, 仅 return_value=1 时分配 (DCP 必需; candidate 恒为 0, 避免 UB 超限)
+    if (constInfo_.returnValue != 0U) {
+        // [0, 8KB): FP32 抽取结果; [8KB, 12KB): BF16 转换结果 (避免原地 Cast 的读写重叠)
+        pipe->InitBuffer(valueOutBuf_, BASE_TOPK * sizeof(float) + BASE_TOPK * sizeof(bfloat16_t));     // 12 KB
+    }
 
     globalTopkIndice_ = indexBuf_.Get<int32_t>();
     globalTopkUb_ = sortOutBuf_.Get<float>();
@@ -283,13 +292,15 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitVecInputTensor(GlobalTensor<half
                                                                GlobalTensor<half> qScaleGm, GlobalTensor<half> kScaleGm,
                                                                GlobalTensor<int32_t> indiceOutGm,
                                                                GlobalTensor<int32_t> blockTableGm,
-                                                               GlobalTensor<float> valueOutGm)
+                                                               GlobalTensor<bfloat16_t> valueOutGm,
+                                                               GlobalTensor<float> valueOutFp32Gm)
 {
     this->weightsGm = weightsGm;
     this->qScaleGm = qScaleGm;
     this->kScaleGm = kScaleGm;
     this->indiceOutGm = indiceOutGm;
     this->valueOutGm = valueOutGm;
+    this->valueOutFp32Gm = valueOutFp32Gm;
     this->blockTableGm = blockTableGm;
 }
 
@@ -338,10 +349,20 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::CleanInvalidOutput(int64_t invalidS1
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
         Duplicate(valueULocal.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF, constInfo_.sparseCount);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-        QLIV2ServiceVec::CopyOut(valueOutGm[invalidS1offset], valueULocal, constInfo_.sparseCount);
+        QLIV2ServiceVec::CopyOut(valueOutFp32Gm[invalidS1offset], valueULocal, constInfo_.sparseCount);
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     }
     outQueue_.FreeTensor(valueULocal);
+    // return_value: 无效行同步输出 BF16 -inf
+    if (constInfo_.returnValue != 0U && !constInfo_.useLocalVisibleLengths) {
+        LocalTensor<uint16_t> valU16 = valueOutBuf_.Get<uint16_t>();
+        Duplicate(valU16, static_cast<uint16_t>(QLIV2Common::ConstInfo::NEG_INF_BFLOAT),
+                  static_cast<int32_t>(constInfo_.sparseCount));
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        QLIV2ServiceVec::CopyOut(valueOutGm[invalidS1offset], valU16.template ReinterpretCast<bfloat16_t>(),
+                                 static_cast<int64_t>(constInfo_.sparseCount));
+        SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    }
     // mode=1: candidate_topk_index 同步填 -1 (行偏移 = sparse 偏移 / sparseCount * candidateTopkBlocks)
     if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
         uint64_t candOffset = static_cast<uint64_t>(invalidS1offset) / constInfo_.sparseCount *
@@ -725,12 +746,12 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec0(const QLIV2Common::RunInfo &info)
 {
     // 只需要一个v核做
-    if (blockId_ % 2 != 0) {
+    if ((blockId_ & 1) != 0) {
         return;
     }
     int32_t cuBaseS1Idx = info.gS1Idx * s1BaseSize_;
     // 计算输出w基地址偏移 偶数循环 -> 0 + aic_offset  奇数循环 -> 4*64 + aic_offset
-    int64_t vec0OutGmOffset = (info.loop % 2) * ((s1BaseSize_ * gSize_ * BLOCK_CUBE));
+    int64_t vec0OutGmOffset = ((info.loop & 1)) * ((s1BaseSize_ * gSize_ * BLOCK_CUBE));
     // 计算输入weight的地址偏移，qScale的地址偏移与weight相同
     int64_t weightGmOffset = info.tensorWeightsOffset + cuBaseS1Idx * qHeadNum_;
     // 当前需要计算的S1行数，处理尾块场景
@@ -790,17 +811,17 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     int32_t cuBaseS2Idx = info.s2Idx * s2BaseSize_;
 
     // 计算基本块基地址偏移 偶数循环 -> 0 + aic_offset  奇数循环 -> 4*2048 + aic_offset
-    int64_t mmGmOffset = (info.loop % 2) * (s1BaseSize_ * s2BaseSize_);
+    int64_t mmGmOffset = ((info.loop & 1)) * (s1BaseSize_ * s2BaseSize_);
 
     // cuS1BeginIdxPerAiv: 每个AIV的S1起始偏移
     int32_t cuS1BeginIdxPerAiv = cuBaseS1Idx;
     int32_t cuS1ProcNum =
         cuS1BeginIdxPerAiv + s1BaseSize_ > info.actS1Size ? info.actS1Size % s1BaseSize_ : s1BaseSize_;
     // cuS1ProcNumPerAiv: 每个AIv的S1计算量
-    int32_t cuS1ProcNumPerAiv = blockId_ % 2 == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
-    cuS1BeginIdxPerAiv += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2);
+    int32_t cuS1ProcNumPerAiv = (blockId_ & 1) == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
+    cuS1BeginIdxPerAiv += ((blockId_ & 1)) * CeilDiv(cuS1ProcNum, 2);
     // 基本块基地址偏移奇数核加一个S1地址偏移
-    mmGmOffset += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2) * s2BaseSize_;
+    mmGmOffset += ((blockId_ & 1)) * CeilDiv(cuS1ProcNum, 2) * s2BaseSize_;
     // 非首个基本块, M(S1)轴发生切换需要初始化
     if (info.loop != 0 && info.s2Idx == 0) {
         // globalTopkUb_ value,index=-inf,-1
@@ -822,9 +843,18 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     int32_t cuRealAcSeqIni = cuRealAcSeq;
 
     // LD输出S1方向偏移，保证2个Vector输出的内容连续
-    uint32_t ldS1Offset = (blockId_ % 2 == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
+    uint32_t ldS1Offset = ((blockId_ & 1) == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
     for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
-        if (constInfo_.attenMaskFlag) {
+        if (constInfo_.dcpEnable && constInfo_.attenMaskFlag) {
+            // DCP (Decode Context Parallel, 解码上下文并行): mask_mode=3 时每行现算
+            // u = C - Q_len + rowIdx + 1, 再用闭式公式求本 rank 可见长度。
+            int64_t uSigned = static_cast<int64_t>(info.causalGlobalLen) -
+                              static_cast<int64_t>(info.actS1Size) +
+                              static_cast<int64_t>(cuS1BeginIdxPerAiv + innerS1Idx) + 1;
+            uint32_t u = (uSigned <= 0) ? 0U : static_cast<uint32_t>(uSigned);
+            cuRealAcSeq = static_cast<int32_t>(QLIV2Common::CalcDcpVisibleLen(
+                u, info.actS2Size, constInfo_.cpWorld, constInfo_.cpRank, constInfo_.cpInterleaveSize));
+        } else if (constInfo_.attenMaskFlag) {
             cuRealAcSeqCount += 1;
             cuRealAcSeq = (cuRealAcSeqCount + cuRealAcSeqIni) / static_cast<int32_t>(constInfo_.cmpRatio);
         }
@@ -926,6 +956,15 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                                  BASE_TOPK);
                 }
                 PipeBarrier<PIPE_V>();
+                // return_value: 同一排序缓冲里抽取偶数 lane 的分数 (无效槽 padding 即 -inf)
+                LocalTensor<float> valueUb;
+                if (constInfo_.returnValue != 0U && !constInfo_.useLocalVisibleLengths) {
+                    valueUb = valueOutBuf_.Get<float>();
+                    ExtractValue(valueUb.template ReinterpretCast<uint32_t>(),
+                                 globalTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE]
+                                     .template ReinterpretCast<uint32_t>(),
+                                 BASE_TOPK);
+                }
                 // A15: output_idx_offset — 输出拷 GM 前逐元素加行偏移 (对齐 arch35 IndicesAddOffset;
                 // 零偏移零开销; GM 标量读无 V_S 竞态; int32 整数域 Adds 位精确, -1 槽 +0 不变。
                 // candidate_topk_index 不加 (相对块号契约, §11.6))
@@ -933,11 +972,22 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                     int32_t rowOff = outputIdxOffsetGm_.GetValue(info.outputIdxOffsetCoreOffset +
                                                                  cuS1Idx * kHeadNum_);
                     if (rowOff != 0) {
+                        // A16: offset 只作用于有效 index, [validNum, sparseCount) 的 padding 保持 -1。
+                        // validNum = 本行真实候选数 = min(topk, 可见长度); 不能用扫描 -1 反推,
+                        // 因为加偏移后 -1 已不可辨。只写有效前缀, 尾部自然保持 Extract 时的 -1,
+                        // 避免从非 32B 对齐地址做 Duplicate (会触发 aicore 异常)。
+                        int32_t validNum = Min(static_cast<int32_t>(constInfo_.sparseCount), Max(cuRealAcSeq, 0));
                         LocalTensor<int32_t> idxI32 = idxULocal.template ReinterpretCast<int32_t>();
-                        for (int32_t off = 0; off < constInfo_.sparseCount; off += 64) {
+                        int32_t off = 0;
+                        for (; off + 64 <= validNum; off += 64) {
                             Adds(idxI32[off], idxI32[off], rowOff, 64);
                         }
-                        PipeBarrier<PIPE_V>();
+                        if (off < validNum) {
+                            Adds(idxI32[off], idxI32[off], rowOff, validNum - off);
+                        }
+                        if (validNum > 0) {
+                            PipeBarrier<PIPE_V>();
+                        }
                     }
                 }
                 InitSortOutBuf(globalTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE], BASE_TOPK_VALUE_IDX_SIZE);
@@ -947,12 +997,22 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                                          idxULocal.template ReinterpretCast<int32_t>(), constInfo_.sparseCount);
                 if (constInfo_.useLocalVisibleLengths) {
                     SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-                    QLIV2ServiceVec::CopyOut(valueOutGm[info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount],
+                    QLIV2ServiceVec::CopyOut(valueOutFp32Gm[info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount],
                                              valueLocal, constInfo_.sparseCount);
                     // Next row's sort reuses tmpBuf_.
                     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                 }
                 outQueue_.FreeTensor(idxULocal);
+                // return_value: BF16 分数与 index 同偏移写出; Cast 目标放在 FP32 源之后避免读写重叠
+                if (constInfo_.returnValue != 0U && !constInfo_.useLocalVisibleLengths) {
+                    LocalTensor<bfloat16_t> valueBf16 = valueUb[BASE_TOPK].template ReinterpretCast<bfloat16_t>();
+                    Cast(valueBf16, valueUb, RoundMode::CAST_ROUND, static_cast<int32_t>(constInfo_.sparseCount));
+                    PipeBarrier<PIPE_V>();
+                    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    QLIV2ServiceVec::CopyOut(valueOutGm[info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount],
+                                             valueBf16, static_cast<int64_t>(constInfo_.sparseCount));
+                    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                }
                 // mode=1: 块级 topk 直出 candidate_topk_index
                 if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
                     CopyOutCandTopkIndex(info, cuS1Idx, innerS1Idx);
@@ -1004,8 +1064,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
         int32_t invalidS1Num = constInfo_.qSeqSize - info.actS1Size;
         // blockS2StartIdx_ == 0 控制S2从开始的核去做冗余清理
         if (invalidS1Num > 0 && isS1LoopEnd && blockS2StartIdx_ == 0) {
-            int32_t s1NumPerAiv = blockId_ % 2 == 0 ? CeilDiv(invalidS1Num, 2) : (invalidS1Num / 2);
-            int32_t s1OffsetPerAiv = info.actS1Size + (blockId_ % 2) * CeilDiv(invalidS1Num, 2);
+            int32_t s1NumPerAiv = (blockId_ & 1) == 0 ? CeilDiv(invalidS1Num, 2) : (invalidS1Num / 2);
+            int32_t s1OffsetPerAiv = info.actS1Size + ((blockId_ & 1)) * CeilDiv(invalidS1Num, 2);
             for (int innerS1Idx = 0; innerS1Idx < s1NumPerAiv; innerS1Idx++) {
                 CleanInvalidOutput(info.indiceOutOffset + (s1OffsetPerAiv + innerS1Idx) * constInfo_.sparseCount);
             }
@@ -1013,8 +1073,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
 
         int32_t invalidS1Num2 = info.actS1Size - info.actS2SizeOrig;
         if (invalidS1Num2 > 0 && isS1LoopEnd && blockS2StartIdx_ == 0 && constInfo_.attenMaskFlag) {
-            int32_t s1NumPerAiv = blockId_ % 2 == 0 ? CeilDiv(invalidS1Num2, 2) : (invalidS1Num2 / 2);
-            int32_t s1OffsetPerAiv = (blockId_ % 2) * CeilDiv(invalidS1Num2, 2);
+            int32_t s1NumPerAiv = (blockId_ & 1) == 0 ? CeilDiv(invalidS1Num2, 2) : (invalidS1Num2 / 2);
+            int32_t s1OffsetPerAiv = ((blockId_ & 1)) * CeilDiv(invalidS1Num2, 2);
             for (int innerS1Idx = 0; innerS1Idx < s1NumPerAiv; innerS1Idx++) {
                 CleanInvalidOutput((info.bN2Idx * constInfo_.qSeqSize + s1OffsetPerAiv + innerS1Idx) *
                                    constInfo_.sparseCount);
@@ -1147,10 +1207,25 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             int32_t rowOff = outputIdxOffsetGm_.GetValue(
                 ldInfo_.indiceOutCoreOffset / constInfo_.sparseCount + rowGlobal * constInfo_.kHeadNum);
             if (rowOff != 0) {
-                for (int32_t off = 0; off < constInfo_.sparseCount; off += 64) {
+                // A16: 与 ProcessVec1 同口径 — 只对有效前缀加偏移, 尾部保持 -1。
+                // LD 当前在 arch22 不触发 (metadata 的 s2End 恒为 0), 该扫描不影响主路径性能。
+                int32_t validNum = static_cast<int32_t>(constInfo_.sparseCount);
+                for (int32_t i = 0; i < static_cast<int32_t>(constInfo_.sparseCount); ++i) {
+                    if (idxULocal1.GetValue(i) < 0) {
+                        validNum = i;
+                        break;
+                    }
+                }
+                int32_t off = 0;
+                for (; off + 64 <= validNum; off += 64) {
                     Adds(idxULocal1[off], idxULocal1[off], rowOff, 64);
                 }
-                PipeBarrier<PIPE_V>();
+                if (off < validNum) {
+                    Adds(idxULocal1[off], idxULocal1[off], rowOff, validNum - off);
+                }
+                if (validNum > 0) {
+                    PipeBarrier<PIPE_V>();
+                }
             }
         }
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
@@ -1158,9 +1233,23 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             ldInfo_.indiceOutCoreOffset + (ldInfo_.mStart + j) * constInfo_.kHeadNum * constInfo_.sparseCount;
         AscendC::DataCopyPad(indiceOutGm[outOffset], idxULocal1, copyOutParams);
         if (constInfo_.useLocalVisibleLengths) {
-            AscendC::DataCopyPad(valueOutGm[outOffset], outValueUb, copyOutParams);
+            AscendC::DataCopyPad(valueOutFp32Gm[outOffset], outValueUb, copyOutParams);
         }
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+        // return_value: LD 路径同样输出 BF16 分数 (复用已拷出的 index 缓冲作 Cast 目标)
+        if (constInfo_.returnValue != 0U && !constInfo_.useLocalVisibleLengths) {
+            LocalTensor<bfloat16_t> valueBf16 = outIdxUb.template ReinterpretCast<bfloat16_t>();
+            Cast(valueBf16, outValueUb, RoundMode::CAST_ROUND, static_cast<int32_t>(constInfo_.sparseCount));
+            PipeBarrier<PIPE_V>();
+            SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+            AscendC::DataCopyParams valueCopyParams;
+            valueCopyParams.blockCount = 1;
+            valueCopyParams.blockLen = constInfo_.sparseCount * sizeof(bfloat16_t);
+            valueCopyParams.srcStride = 0;
+            valueCopyParams.dstStride = 0;
+            AscendC::DataCopyPad(valueOutGm[outOffset], valueBf16, valueCopyParams);
+            SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+        }
     }
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
 }
