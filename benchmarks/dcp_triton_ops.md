@@ -1,5 +1,63 @@
 # A5 DCP operator measurements
 
+## Fused DCP candidate exchange and LSE combine: 2026-10-29
+
+Measured on Ascend950DT_9581 with eight NPUs, 64 vector cores, CANN 9.2.0,
+torch 2.10.0+cpu, torch_npu 2.10.0.post7 and Triton 3.6.0. The release baseline
+is `4edde6e1ceea71426f8243676919a76cb62c2f9a`; paired vLLM remains unmodified
+at `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
+
+The workload uses 128 query rows, DCP8, K=2048 and interleave=768. Input
+indices/scores are `[128,1,2048]` INT32/BF16, packed candidates are
+`[128,2048,2]`, and the gathered buffer is `[1024,2048,2]`. The 128 dimension
+counts query rows, not requests. LSE combine output is `[128,12,512]` BF16.
+
+| Real eight-rank HCCL candidate path | Release | Fused path |
+| --- | ---: | ---: |
+| Graph latency, median rank medians | 364.63 us | 226.84 us |
+| Peak temporary allocation | 83 MiB | 19 MiB |
+
+Candidate-path latency decreases 37.8%. Measurements use nine samples of ten
+calls per mode and rank, in a same-host release/previous/final/previous/release
+sweep; compilation, graph capture and profiling are excluded. Individually
+measured graph medians are 53.95 us for sorted pack, 90.95 us for global merge,
+105.52 us for owner-local merge and 26.16 us for LSE combine. These component
+measurements must not be added to the complete-path improvement; LSE combine
+is outside the candidate path.
+
+Profiling confirms one Triton pack/local-sort, one logical AllGather and one
+Triton merge/finalize per call, without standalone cast, sort or gather
+computation. Packing converts native BF16 comparison scores losslessly to FP32.
+Merge preserves exact score-desc/ID-asc order, discards losing halves and keeps
+only the K winners in UB. LSE fields are decoded once; normalization operates
+on the small rank/row tile before output-feature accumulation.
+
+The fused merge targets A5 K=2048. Smaller K currently encounter a CANN
+`consolidateToTail` compiler error and retain the existing merge implementation.
+Shared shape-based byte-budget tiling includes the 256-row single-tile floor
+from PR35. All ranks follow the same collective boundaries.
+
+Validation passed 58 device transport/merge/graph cases, 104 device DCP pack/LSE
+cases, 89 topology/reference cases and 251 CPU arithmetic cases. All 40 rank
+results in the five HCCL sweep groups match independent CPU oracles. These
+operator tests do not establish full-model accuracy, throughput, DSpark
+acceptance or combined PCP+DCP model execution.
+
+Use the benchmark driver from this revision with separately selected baseline
+and candidate source roots. It rejects an unexpected imported checkout:
+
+```bash
+PYTHONPATH="$CANDIDATE:$PAIRED_VLLM" torchrun --standalone --nnodes=1 --nproc-per-node=8 \
+  "$CANDIDATE/benchmarks/dcp_four_point_ab.py" \
+  --expected-source-root "$CANDIDATE" --variant candidate --distributed \
+  --only distributed_topk_local --output 'candidate-rank{rank}.json'
+```
+
+For the release comparison, select `$BASELINE` in `PYTHONPATH` and
+`--expected-source-root`, and use `--variant baseline` with the same driver.
+An image's `.pth` must not override the selected source checkout.
+The sections below retain measurements of earlier source revisions.
+
 ## Triton-only follow-up
 
 Measured on 2026-10-27 on one user-approved Ascend950DT_9582 device with 64 vector
