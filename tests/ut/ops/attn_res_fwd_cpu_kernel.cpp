@@ -168,6 +168,8 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   std::exception_ptr error;
   std::vector<std::thread> workers;
   std::vector<uint32_t> outputWrites(plan.usedCores, 0);
+  const size_t scoreSlots = static_cast<size_t>(c.tokens) * (c.valid + 1);
+  std::vector<uint32_t> scoreWriteCounts(plan.usedCores * scoreSlots, 0);
   for (uint32_t core = 0; core < plan.usedCores; ++core)
     workers.emplace_back([&, core] {
       CpuAttnTest::Context context{core, barrier, regions};
@@ -175,6 +177,11 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
       context.bankEnd = context.bankBegin + bank.size() * sizeof(bfloat16_t);
       context.outputBegin = reinterpret_cast<uintptr_t>(output.data());
       context.outputEnd = context.outputBegin + output.size() * sizeof(bfloat16_t);
+      if (path == Path::COOPERATIVE && plan.rowParallel && plan.tokenGroupSize != 1) {
+        context.scoreBegin = reinterpret_cast<uintptr_t>(workspace.data() + guardFloats);
+        context.scoreEnd = context.scoreBegin + scoreSlots * 32;
+        context.scoreWriteCounts = scoreWriteCounts.data() + core * scoreSlots;
+      }
       CpuAttnTest::context = &context;
       try {
         AscendC::TPipe pipe;
@@ -233,6 +240,13 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
     });
   for (auto& worker : workers) worker.join();
   if (error) std::rethrow_exception(error);
+  if (path == Path::COOPERATIVE && plan.rowParallel) {
+    for (size_t slot = 0; slot < scoreSlots; ++slot) {
+      uint32_t writes = 0;
+      for (uint32_t core = 0; core < plan.usedCores; ++core) writes += scoreWriteCounts[core * scoreSlots + slot];
+      assert(writes == (plan.tokenGroupSize == 1 ? 0U : 1U));
+    }
+  }
   if (plan.rowParallel) {
     uint32_t totalWrites = 0;
     for (auto count : outputWrites) totalWrites += count;
@@ -253,6 +267,13 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
 
 int main() {
   const Case cases[] = {
+      {16, 3, 7168, 40, true, true, true, true},
+      {16, 3, 7168, 40, false, true, false, false},
+      {16, 6, 1535, 56, true, true, true, true},
+      {16, 6, 1536, 56, false, true, false, false},
+      {16, 6, 1537, 56, true, true, true, true},
+      {16, 6, 1600, 56, true, true, false, true},
+      {16, 6, 1601, 56, false, true, true, false},
       {1, 8, 7168, 40, true, true, false, true},
       {4, 8, 7168, 40, true, true, true, true},
       {16, 1, 7168, 40, true, true, true, true},
@@ -261,6 +282,8 @@ int main() {
       {8, 5, 1537, 40, true, true, true, true},
       {16, 2, 7168, 56, false, true, true, true},
       {16, 3, 1537, 56, true, false, true, false},
+      {16, 7, 7168, 40, false, true, true, true},
+      {16, 4, 7168, 40, true, true, false, true},
       {16, 8, 7168, 40, true, true, true, true},    // Four row tasks on some A2/A3 cores.
       {16, 8, 7168, 56, true, true, false, false},  // Three row tasks on some A5 cores.
       {16, 3, 7168, 56, true, true, false, false},  // R=4 previously reused output owners.

@@ -62,6 +62,30 @@ inline bool HasRowParallelScoreSavings(uint32_t tokens, uint32_t rows, uint32_t 
   return rows >= scoreWaves + minimum;
 }
 
+// A5 emits the reusable BF16 row directly, so token groups need no output queue.
+// A one-worker group also skips the GM score queues.
+inline uint64_t TokenGroupUbBytes(uint32_t rows, uint64_t tile, bool regBase, uint32_t group) {
+  if (!regBase) return RowParallelUbBytes(rows, tile, regBase);
+  uint64_t bytes = RowParallelUbBytes(rows, tile, regBase) - tile * sizeof(uint16_t);
+  if (group == 1) {
+    const uint64_t metaAlign =
+        (static_cast<uint64_t>(rows) + COOPERATIVE_FLOAT_BLOCK - 1) / COOPERATIVE_FLOAT_BLOCK * COOPERATIVE_FLOAT_BLOCK;
+    bytes -= (metaAlign + 1) * COOPERATIVE_SLOT_BYTES;
+  }
+  return bytes;
+}
+
+// Called only after the conservative whole-row budget fits UB.
+inline ParallelPlan MakeLocalRowPlan(uint32_t tokens, uint32_t rows, uint64_t tile, uint64_t ubBytes, bool regBase) {
+  ParallelPlan plan;
+  plan.usedCores = tokens;
+  plan.outputSplits = plan.scoreSplits = plan.rowParallel = plan.tokenGroupSize = 1;
+  plan.tileElems = static_cast<uint32_t>(tile);
+  const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, tile, regBase, 1);
+  plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(rows - 1, spare / (tile * sizeof(uint16_t))));
+  return plan;
+}
+
 // Only choose cooperation when token parallelism uses at most half the AIVs.
 // Prefer whole-H output ownership when the full-row buffer budget fits UB.
 inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hidden, uint32_t cores, uint64_t ubBytes,
@@ -75,6 +99,13 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
   const uint64_t wholeTile = (static_cast<uint64_t>(hidden) + COOPERATIVE_HIDDEN_ALIGN - 1) / COOPERATIVE_HIDDEN_ALIGN *
                              COOPERATIVE_HIDDEN_ALIGN;
   if (RowParallelUbBytes(rows, wholeTile, regBase) <= ubBytes) {
+    // When cooperation saves at most two scoring rows, keep the complete token
+    // local and reuse cached BF16 candidates instead of paying the readiness barrier.
+    const uint64_t scoreWaves = (rowTasks + cores - 1) / cores;
+    if (!regBase && tokens > cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY &&
+        rows <= scoreWaves + COOPERATIVE_MIN_SCORE_SAVINGS) {
+      return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
+    }
     const uint32_t maxGroup = std::min(rows, cores / tokens);
     const uint32_t groupWaves = (rows + maxGroup - 1) / maxGroup;
     const uint64_t globalWaves = (rowTasks + cores - 1) / cores;
@@ -90,7 +121,7 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
         plan.tokenGroupSize = group;
         const uint32_t ownedRows = (rows + group - 1) / group;
         const uint64_t rowBytes = wholeTile * sizeof(uint16_t);
-        const uint64_t spare = ubBytes - RowParallelUbBytes(rows, wholeTile, regBase);
+        const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, wholeTile, regBase, group);
         plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(ownedRows - 1, spare / rowBytes));
         // Keep global scheduling unless grouping actually saves worker loads.
         // A2/A3 high-occupancy multi-worker groups did not amortize their barrier.
@@ -101,11 +132,12 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
         if (!worthwhile) {
           plan.tokenGroupSize = 0;
           plan.cachedRows = 0;
-          if (!HasRowParallelScoreSavings(tokens, rows, cores, regBase)) return ParallelPlan{};
+          if (!HasRowParallelScoreSavings(tokens, rows, cores, regBase))
+            return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
         }
       }
     } else if (!HasRowParallelScoreSavings(tokens, rows, cores, regBase)) {
-      return plan;
+      return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
     }
     plan.usedCores = plan.tokenGroupSize != 0 ? tokens * plan.tokenGroupSize
                                               : static_cast<uint32_t>(std::min<uint64_t>(cores, rowTasks));

@@ -26,6 +26,20 @@ void WeightedAdd(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<T> src, A
     dst.At(i) += product;
   }
 }
+template <typename T>
+void ResidentWeightedSum(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<T> candidates,
+                         AscendC::LocalTensor<T> prefix, AscendC::LocalTensor<float> weights, uint32_t rows,
+                         uint32_t rowStride, uint32_t count) {
+  for (uint32_t h = 0; h < count; ++h) {
+    float sum = 0;
+    for (uint32_t n = 0; n < rows; ++n) {
+      const float product = static_cast<float>(candidates.At(n * rowStride + h)) * weights.At(n * 8);
+      sum += product;
+    }
+    const float product = static_cast<float>(prefix.At(h)) * weights.At(rows * 8);
+    dst.At(h) = sum + product;
+  }
+}
 inline void Softmax(AscendC::LocalTensor<float> scores, AscendC::LocalTensor<float> scalar, uint32_t count) {
   float maximum = -INFINITY;
   for (uint32_t i = 0; i < count; ++i) maximum = std::max(maximum, scores.At(i));

@@ -45,7 +45,6 @@ class AttnResFwdTokenGroupRegBase {
     workspace_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace));
 
     pipe_->InitBuffer(inQue_, 2, tileElems_ * sizeof(D_IN));
-    pipe_->InitBuffer(outQue_, 1, tileElems_ * sizeof(D_IN));
     if (groupSize_ > 1) {
       pipe_->InitBuffer(statQue_, 1, FLOAT_BLOCK_ELEMS * sizeof(float));
       pipe_->InitBuffer(metaQue_, 1, slotCount * FLOAT_BLOCK_ELEMS * sizeof(float));
@@ -345,7 +344,11 @@ class AttnResFwdTokenGroupRegBase {
   }
 
   __aicore__ inline void WeightedOutput(bool cachedPrefix) {
-    if (cachedRows_ == 0) {
+    if (groupSize_ == 1 && cachedRows_ >= tiling_->numBlocks && cachedPrefix) {
+      CooperativeRegBase::ResidentWeightedSum(acc_, cachedRowsData_, rowBf16_, broadcast_, tiling_->numBlocks,
+                                              tileElems_, outputCount_);
+      PipeBarrier<PIPE_V>();
+    } else if (cachedRows_ == 0) {
       WeightedOutputDoubleBuffer(cachedPrefix);
     } else {
       WeightedOutputCachedRows(cachedPrefix);
@@ -396,7 +399,6 @@ class AttnResFwdTokenGroupRegBase {
   GlobalTensor<float> workspace_;
   TQue<QuePosition::VECIN, 1> inQue_;
   TQue<QuePosition::VECIN, 1> metaQue_;
-  TQue<QuePosition::VECOUT, 1> outQue_;
   TQue<QuePosition::VECOUT, 1> statQue_;
   TBuf<TPosition::VECCALC> rowBf16Buf_;
   TBuf<TPosition::VECCALC> cachedRowsBuf_;

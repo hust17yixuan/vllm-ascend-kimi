@@ -216,7 +216,7 @@ int main() {
         if (p.tokenGroupSize) {
             assert(p.usedCores == tokens * p.tokenGroupSize);
             assert(p.cachedRows < (rows + p.tokenGroupSize - 1) / p.tokenGroupSize);
-            assert(RowParallelUbBytes(rows, tile, regBase) + uint64_t(p.cachedRows) * tile * 2 <= ub);
+            assert(TokenGroupUbBytes(rows, tile, regBase, p.tokenGroupSize) + uint64_t(p.cachedRows) * tile * 2 <= ub);
             if (p.tokenGroupSize > 1)
                 assert((rows + p.tokenGroupSize - 1) / p.tokenGroupSize == (tasks + cores - 1) / cores);
         } else {
@@ -272,7 +272,7 @@ int main() {
         auto a2 = MakeParallelPlan(16, n + 1, 7168, 40, 192*1024, true, true, false);
         auto a5 = MakeParallelPlan(16, n + 1, 7168, 56, 192*1024, true, true, true);
         assert(a2.rowParallel);
-        assert(bool(a5.rowParallel) == (n != 4 && n != 6));
+        assert(bool(a5.rowParallel));
         assert(MakeParallelPlan(8, n + 1, 7168, 56, 192*1024, true, true, true).rowParallel);
     }
     auto group = MakeParallelPlan(16, 4, 7168, 56, 192*1024, true, true, true);
