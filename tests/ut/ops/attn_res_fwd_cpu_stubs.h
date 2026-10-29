@@ -81,6 +81,9 @@ struct Context {
   uintptr_t outputBegin{0};
   uintptr_t outputEnd{0};
   uint32_t outputWrites{0};
+  uintptr_t bankBegin{0};
+  uintptr_t bankEnd{0};
+  uint32_t bankReads{0};
 };
 // Thread-local fixture state exists only for one worker's kernel invocation.
 inline thread_local Context* context = nullptr;
@@ -94,7 +97,7 @@ namespace AscendC {
 enum class QuePosition { VECIN, VECOUT };
 enum class TPosition { VECCALC };
 enum class RoundMode { CAST_NONE, CAST_RINT };
-enum class HardEvent { MTE3_V };
+enum class HardEvent { MTE3_V, MTE2_V };
 enum class MaskMode { COUNTER };
 enum { PIPE_V };
 struct CopyParams {
@@ -231,6 +234,11 @@ void SetVectorMask(uint32_t count) {
 template <typename T>
 void DataCopyPad(LocalTensor<T> dst, GlobalTensor<T> src, DataCopyExtParams copy, DataCopyPadExtParams<T>) {
   assert(copy.blocks == 1 && copy.bytes % sizeof(T) == 0);
+  if (copy.bytes != 0) {
+    const auto address = reinterpret_cast<uintptr_t>(&src.At(0));
+    auto& context = *CpuAttnTest::context;
+    if (address >= context.bankBegin && address < context.bankEnd) ++context.bankReads;
+  }
   for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) dst.At(i) = src.At(i);
 }
 template <typename T>
@@ -247,6 +255,7 @@ template <typename T>
 void Copy(LocalTensor<T> dst, LocalTensor<T> src, uint64_t mask, uint8_t repeat, CopyParams params) {
   constexpr size_t blockElements = 32 / sizeof(T);
   assert(repeat > 0 && mask <= 256 / sizeof(T));
+  assert(dst.offset % 32 == 0 && src.offset % 32 == 0);
   for (size_t r = 0; r < repeat; ++r)
     for (size_t i = 0; i < mask; ++i) {
       const size_t dstIndex = (r * params.c + (i / blockElements) * params.a) * blockElements + i % blockElements;

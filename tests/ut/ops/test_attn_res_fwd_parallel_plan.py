@@ -213,19 +213,34 @@ int main() {
         assert(RowParallelUbBytes(rows, tile, regBase) <= ub);
         assert(p.scoreSplits == 1 && p.outputSplits == 1);
         const uint64_t tasks = uint64_t(tokens) * rows;
-        assert(p.usedCores == std::min<uint64_t>(cores, tasks));
-        assert(p.tileElems == tile && p.workspaceBytes == tasks * COOPERATIVE_SLOT_BYTES);
+        if (p.tokenGroupSize) {
+            assert(p.usedCores == tokens * p.tokenGroupSize);
+            assert(p.cachedRows < (rows + p.tokenGroupSize - 1) / p.tokenGroupSize);
+            assert(RowParallelUbBytes(rows, tile, regBase) + uint64_t(p.cachedRows) * tile * 2 <= ub);
+            if (p.tokenGroupSize > 1)
+                assert((rows + p.tokenGroupSize - 1) / p.tokenGroupSize == (tasks + cores - 1) / cores);
+        } else {
+            assert(p.usedCores == std::min<uint64_t>(cores, tasks));
+            assert(!p.cachedRows);
+        }
+        assert(p.tileElems == tile && p.workspaceBytes == (p.tokenGroupSize == 1 ? 0 : tasks * COOPERATIVE_SLOT_BYTES));
         std::vector<unsigned> scoreOwners(tasks, 0), outputOwners(tokens, 0), outputsPerCore(p.usedCores, 0);
         for (unsigned core = 0; core < p.usedCores; ++core) {
-            for (uint64_t task = core; task < tasks; task += p.usedCores) {
-                const uint32_t token = task / rows, position = task % rows;
+            const auto record = [&](uint32_t token, uint32_t position) {
                 const uint32_t residual = position == 0 ? rows - 1 : position - 1;
                 const uint64_t slot = uint64_t(token) * rows + residual;
                 ++scoreOwners[slot];
-                assert((slot + 1) * COOPERATIVE_SLOT_BYTES <= p.workspaceBytes);
+                if (p.tokenGroupSize != 1) assert((slot + 1) * COOPERATIVE_SLOT_BYTES <= p.workspaceBytes);
+            };
+            if (p.tokenGroupSize) {
+                for (uint32_t pos = core % p.tokenGroupSize; pos < rows; pos += p.tokenGroupSize)
+                    record(core / p.tokenGroupSize, pos);
+            } else {
+                for (uint64_t task = core; task < tasks; task += p.usedCores) record(task / rows, task % rows);
             }
             for (unsigned token = 0; token < tokens; ++token)
-                if (uint64_t(token) * p.usedCores / tokens == core) {
+                if ((p.tokenGroupSize ? uint64_t(token) * p.tokenGroupSize :
+                     uint64_t(token) * p.usedCores / tokens) == core) {
                     ++outputOwners[token];
                     ++outputsPerCore[core];
                 }
@@ -247,7 +262,7 @@ int main() {
     for (bool regBase : {false, true}) {
         const uint32_t cores = regBase ? 56 : 40;
         auto batch16 = MakeParallelPlan(16, 9, 7168, cores, 192*1024, true, true, regBase);
-        assert(batch16.rowParallel && batch16.usedCores == cores);
+        assert(batch16.rowParallel && batch16.usedCores == (regBase ? 48U : 40U));
         assert(batch16.scoreSplits == 1 && batch16.outputSplits == 1);
         assert(batch16.workspaceBytes == uint64_t(16 * 9) * COOPERATIVE_SLOT_BYTES);
         assert(MakeParallelPlan(cores / 2, 17, 7168, cores, 192*1024, true, true, regBase).rowParallel);
@@ -256,10 +271,14 @@ int main() {
     for (uint32_t n = 1; n <= 8; ++n) {
         auto a2 = MakeParallelPlan(16, n + 1, 7168, 40, 192*1024, true, true, false);
         auto a5 = MakeParallelPlan(16, n + 1, 7168, 56, 192*1024, true, true, true);
-        assert(bool(a2.rowParallel) == (n >= 3));
-        assert(bool(a5.rowParallel) == (n == 8));
+        assert(a2.rowParallel);
+        assert(bool(a5.rowParallel) == (n != 4 && n != 6));
         assert(MakeParallelPlan(8, n + 1, 7168, 56, 192*1024, true, true, true).rowParallel);
     }
+    auto group = MakeParallelPlan(16, 4, 7168, 56, 192*1024, true, true, true);
+    assert(group.usedCores == 32 && group.tokenGroupSize == 2 && group.cachedRows == 1);
+    auto local = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
+    assert(local.usedCores == 16 && local.tokenGroupSize == 1 && local.cachedRows == 2);
     assert(MakeParallelPlan(1, 9, 32768, 40, 192*1024, true, true).scoreSplits > 1);
     auto large = MakeParallelPlan(4, 9, 32768, 40, 192*1024, true, true);
     assert(large.usedCores && uint64_t(4*9) * large.scoreSplits > large.usedCores);

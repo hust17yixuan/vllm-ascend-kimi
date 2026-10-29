@@ -231,6 +231,8 @@ ge::graphStatus AttnResFwdTiling::DoLibApiTiling()
     tilingData_.scoreSplits = 0;
     tilingData_.cooperativeTileElems = 0;
     tilingData_.residentGroup = 0;
+    tilingData_.tokenGroupSize = 0;
+    tilingData_.cachedRows = 0;
     cooperativeWorkspaceBytes_ = 0;
     if (fusedChain_ && tilingData_.mix != 0 && tilingData_.needBackward == 0) {
         const auto plan = AttnResFwd::MakeParallelPlan(
@@ -243,15 +245,17 @@ ge::graphStatus AttnResFwdTiling::DoLibApiTiling()
             tilingData_.scoreSplits = plan.scoreSplits;
             tilingData_.cooperativeTileElems = plan.tileElems;
             tilingData_.residentGroup = plan.residentGroup;
+            tilingData_.tokenGroupSize = plan.tokenGroupSize;
+            tilingData_.cachedRows = plan.cachedRows;
             cooperativeWorkspaceBytes_ = plan.workspaceBytes;
             tilingData_.cacheOutputNorm = 0;
-            tilingKey_ = TILING_KEY_BF16_COOPERATIVE;
+            tilingKey_ = plan.tokenGroupSize != 0 ? TILING_KEY_BF16_TOKEN_GROUP : TILING_KEY_BF16_COOPERATIVE;
             OP_LOGI(context_->GetNodeName(),
                     "Select cooperative rows/output: T=%u R=%u H=%u cores=%u "
-                    "scoreSplits=%u outputSplits=%u tile=%u residentGroup=%u rowParallel=%u",
+                    "scoreSplits=%u outputSplits=%u tile=%u residentGroup=%u rowParallel=%u group=%u cachedRows=%u",
                     tilingData_.numTokens, tilingData_.blockCount, tilingData_.hiddenSize,
                     plan.usedCores, plan.scoreSplits, plan.outputSplits, plan.tileElems,
-                    plan.residentGroup, plan.rowParallel);
+                    plan.residentGroup, plan.rowParallel, plan.tokenGroupSize, plan.cachedRows);
             return FillStagingFields();
         }
     }
@@ -308,7 +312,7 @@ ge::graphStatus AttnResFwdTiling::PostTiling()
     const auto blockStatus = context_->SetBlockDim(tilingData_.usedCoreNum);
     OP_CHECK_IF(blockStatus != ge::GRAPH_SUCCESS, OP_LOGE(context_->GetNodeName(), "SetBlockDim failed"),
                 return ge::GRAPH_FAILED);
-    if (tilingKey_ == TILING_KEY_BF16_COOPERATIVE) {
+    if (tilingKey_ == TILING_KEY_BF16_COOPERATIVE || tilingKey_ == TILING_KEY_BF16_TOKEN_GROUP) {
         const auto status = context_->SetScheduleMode(COOPERATIVE_BATCH_MODE);
         OP_CHECK_IF(status != ge::GRAPH_SUCCESS, OP_LOGE(context_->GetNodeName(), "SetScheduleMode failed"),
                     return ge::GRAPH_FAILED);
