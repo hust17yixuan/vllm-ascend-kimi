@@ -66,7 +66,7 @@ def _draft_layer_specs(groups):
 
 
 def align_paired_sfa_cache(specs) -> None:
-    """Pad recurrent states to main pages without changing token block sizes."""
+    """Pad recurrent states and preserve physical pages across kernel views."""
     main = [s for s in specs.values() if isinstance(s, AscendMLAAttentionSpec) and not _is_dspark_draft_spec(s)]
     recurrent = [s for s in specs.values() if isinstance(s, MambaSpec)]
     if not main:
@@ -79,6 +79,9 @@ def align_paired_sfa_cache(specs) -> None:
     for name, spec in list(specs.items()):
         if isinstance(spec, MambaSpec):
             specs[name] = replace(spec, page_size_padded=page)
+        elif isinstance(spec, (AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec)) and not _is_dspark_draft_spec(spec):
+            # Metadata builders must retain physical pages when selecting smaller kernel pages.
+            specs[name] = replace(spec, storage_block_size=spec.block_size)
 
 
 def paired_sfa_cache_groups(config, specs):
