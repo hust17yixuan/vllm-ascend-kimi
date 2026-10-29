@@ -546,8 +546,12 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         kScaleGm.SetGlobalBuffer((__gm__ half *)keyScale);
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
         GlobalTensor<bfloat16_t> valueOutGm;
-        if (constInfo.returnValue != 0U) {
-            // return_value=1: BF16 分数输出 (DCP 必需); =2 (A3 本地候选) 走 float 分支
+        GlobalTensor<float> valueOutFp32Gm;
+        if (constInfo.useLocalVisibleLengths) {
+            // return_value=2 (A3 本地候选): 原生 FP32 比较值直出
+            valueOutFp32Gm.SetGlobalBuffer((__gm__ float *)sparseValues);
+        } else if (constInfo.returnValue != 0U) {
+            // return_value=1 (DCP score): BF16 输出
             valueOutGm.SetGlobalBuffer((__gm__ bfloat16_t *)sparseValues);
         }
         if (constInfo.candidateMode == CANDIDATE_MODE_CONSUMER && candidateTopkIndex != nullptr) {
@@ -561,7 +565,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         }
         // A15: 有效标志须与 tensor 一并传给 vector (InitParams 已先值拷贝 constInfo, 此处再改标志不生效)
         bool outputIdxOffsetValid = (outputIdxOffset != nullptr);
-        vectorService.InitVecInputTensor(weightsGm, qScaleGm, kScaleGm, indiceOutGm, blockTableGm, valueOutGm);
+        vectorService.InitVecInputTensor(weightsGm, qScaleGm, kScaleGm, indiceOutGm, blockTableGm, valueOutGm, valueOutFp32Gm);
         vectorService.InitVecCandidateTensor(candidateTopkIndexInGm, candidateTopkIndexOutGm, outputIdxOffsetGm,
                                              outputIdxOffsetValid);
         vectorService.InitVecWorkspaceTensor(weightWorkspaceGm, mm1ResGm, vec1ResGm);
