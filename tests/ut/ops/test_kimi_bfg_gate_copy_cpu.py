@@ -108,7 +108,7 @@ def consume_gate(runtime, gate, beta):
 
 @pytest.mark.parametrize("tokens", [1, 4, 128])
 @pytest.mark.parametrize("quant_tuple", [False, True])
-def test_two_stage_matmuls_precede_aux_vector_work(runtime, tokens, quant_tuple):
+def test_aux_bfg_main_quant_and_gate_packing_after_sigmoid(runtime, tokens, quant_tuple):
     model = runtime.model
     hidden = torch.randn(tokens, 8, dtype=torch.bfloat16)
     for iteration in range(2):
@@ -140,8 +140,8 @@ def test_two_stage_matmuls_precede_aux_vector_work(runtime, tokens, quant_tuple)
         torch.testing.assert_close(gate, packed[:, 12:1548].reshape(1, tokens, 12, 128), rtol=0, atol=0)
         torch.testing.assert_close(output_gate, packed[:, 1548:].reshape(tokens, 12, 128), rtol=0, atol=0)
         torch.testing.assert_close(beta, packed[:, :12].float().sigmoid().unsqueeze(0), rtol=0, atol=0)
-        bfg = events.index(("bfg_matmul", "main"))
-        quant = events.index(("quantize", "aux"))
+        bfg = events.index(("bfg_matmul", "aux"))
+        quant = events.index(("quantize", "main"))
         qkv = events.index(("qkv_matmul", "main"))
         sigmoid = events.index(("sigmoid", "aux"))
         copies = [(i, event) for i, event in enumerate(events) if isinstance(event, tuple) and event[0] == "contiguous"]
@@ -153,16 +153,14 @@ def test_two_stage_matmuls_precede_aux_vector_work(runtime, tokens, quant_tuple)
         main_events = [event for event in events if isinstance(event, str) and event.startswith("main:event:")]
         aux_events = [event for event in events if isinstance(event, str) and event.startswith("aux:event:")]
         assert len(main_events) == len(aux_events) == 2
-        assert events.index(main_events[0]) < bfg < events.index(main_events[1])
-        # Quantization must NOT wait for BFG: it waits for the input-ready event.
-        assert events.index("aux:wait:" + main_events[0]) < quant
-        assert quant < events.index(aux_events[0]) < events.index("main:wait:" + aux_events[0]) < qkv
+        assert events.index(main_events[0]) < events.index("aux:wait:" + main_events[0]) < bfg
+        assert bfg < events.index(aux_events[0]) < quant < events.index(main_events[1])
+        assert events.index(main_events[1]) < events.index("main:wait:" + aux_events[0]) < qkv
         assert qkv < events.index("aux:wait:" + main_events[1]) < sigmoid
         assert copy_index < events.index(aux_events[1]) < events.index("main:wait:" + aux_events[1])
         assert events[-1] == "main:wait:" + aux_events[1]
-        for tensor in (hidden, packed):
-            assert ("record", tensor.data_ptr(), "aux") in events
-        for tensor in (*quantized, beta, gate, output_gate) if quant_tuple else (quantized, beta, gate, output_gate):
+        assert ("record", hidden.data_ptr(), "aux") in events
+        for tensor in (beta, gate, output_gate):
             assert ("record", tensor.data_ptr(), "main") in events
         before = len(runtime.events)
         result = consume_gate(runtime, gate, beta)

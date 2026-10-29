@@ -387,37 +387,38 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Keep both matmuls on main and overlap auxiliary vector work."""
+        """Fork BFG work to an auxiliary stream and join it back to main."""
         main_stream = torch.npu.current_stream()
         bfg_stream = _kda_bfg_stream()
 
         hidden_states_ready = main_stream.record_event()
-        # Submit the longer main-stream matmul first in each stage.
-        fused_bfg = self._project_bfg(hidden_states)
-        bfg_projection_ready = main_stream.record_event()
         hidden_states.record_stream(bfg_stream)
-        fused_bfg.record_stream(bfg_stream)
         with npu_stream_switch(bfg_stream):
-            # Quantization needs the input, not the BFG projection result.
             bfg_stream.wait_event(hidden_states_ready)
-            quantized_qkv = self._quantize_fused_qkv(hidden_states)
-            quant_ready = bfg_stream.record_event()
+            fused_bfg = self._project_bfg(hidden_states)
+            bfg_projection_ready = bfg_stream.record_event()
 
-        quantized_tensors = quantized_qkv if isinstance(quantized_qkv, tuple) else (quantized_qkv,)
-        for tensor in quantized_tensors:
-            tensor.record_stream(main_stream)
-        main_stream.wait_event(quant_ready)
+        quantized_qkv = self._quantize_fused_qkv(hidden_states)
+        quant_ready = main_stream.record_event()
+
+        # Stage 1 join: DynamicQuant on main overlaps the BFG GEMM on the
+        # auxiliary stream, but the two Cube matmuls remain serialized.
+        main_stream.wait_event(bfg_projection_ready)
         mixed_qkv = self._matmul_fused_qkv(quantized_qkv)
 
         with npu_stream_switch(bfg_stream):
-            # Quantization is complete on this stream. BFG postprocessing
-            # waits only for the earlier main-stream projection, not QKV.
-            bfg_stream.wait_event(bfg_projection_ready)
+            # Stage 2: after both first-stage branches complete, overlap the
+            # QKV Cube matmul with beta's FP32 conversion, sigmoid and raw-gate
+            # packing. Split and reshape the F/output gates here as well so all
+            # BFG output handling occurs after the QKV matmul is enqueued.
+            bfg_stream.wait_event(quant_ready)
             beta, g1, g2 = self._postprocess_bfg(fused_bfg)
             bfg_ready = bfg_stream.record_event()
 
         for tensor in (beta, g1, g2):
             tensor.record_stream(main_stream)
+        # bfg_ready is the auxiliary stream tail. Joining that exact event is
+        # required for multi-stream ACL graph capture as well as eager reuse.
         main_stream.wait_event(bfg_ready)
         return mixed_qkv, beta, g1, g2
 

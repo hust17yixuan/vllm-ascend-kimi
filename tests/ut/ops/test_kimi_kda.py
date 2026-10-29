@@ -245,12 +245,12 @@ def test_overlapped_qkv_bfg_keeps_two_stage_vector_cube_overlap():
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     trace: list[str] = []
-    main_stream = _RecordingStream("main", ["hidden_ready", "bfg_projection_ready"], trace)
-    bfg_stream = _RecordingStream("bfg", ["quant_ready", "bfg_ready"], trace)
+    main_stream = _RecordingStream("main", ["hidden_ready", "quant_ready"], trace)
+    bfg_stream = _RecordingStream("bfg", ["bfg_projection_ready", "bfg_ready"], trace)
     hidden_states = _RecordingTensor("hidden", trace)
     fused_bfg = _RecordingTensor("fused_bfg", trace)
     processed_bfg = tuple(_RecordingTensor(name, trace) for name in ("beta", "raw_gate", "output_gate"))
-    quantized_qkv = _RecordingTensor("quantized", trace)
+    quantized_qkv = object()
     qkv = object()
 
     def record_project_bfg(_hidden_states: object) -> _RecordingTensor:
@@ -287,20 +287,18 @@ def test_overlapped_qkv_bfg_keeps_two_stage_vector_cube_overlap():
     assert actual == (qkv, *processed_bfg)
     assert trace == [
         "main.record:hidden_ready",
-        "project_bfg",
-        "main.record:bfg_projection_ready",
         "hidden.record_stream:bfg",
-        "fused_bfg.record_stream:bfg",
         "enter:bfg",
         "bfg.wait:hidden_ready",
-        "dynamic_quant",
-        "bfg.record:quant_ready",
+        "project_bfg",
+        "bfg.record:bfg_projection_ready",
         "exit:bfg",
-        "quantized.record_stream:main",
-        "main.wait:quant_ready",
+        "dynamic_quant",
+        "main.record:quant_ready",
+        "main.wait:bfg_projection_ready",
         "qkv_matmul",
         "enter:bfg",
-        "bfg.wait:bfg_projection_ready",
+        "bfg.wait:quant_ready",
         "postprocess_bfg",
         "bfg.record:bfg_ready",
         "exit:bfg",
