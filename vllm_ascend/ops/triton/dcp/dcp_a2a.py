@@ -457,6 +457,10 @@ def fused_dcp_lse_combine(
         and not return_lse
     )
     if batched:
+        # Expose more row tiles for DCP8 decode: the old 32-row batches
+        # only exposed 48 tiles for 128 tokens * 12 heads.
+        block_rows = 8 if local_output is not None else (16 if dcp_size >= 4 else 32)
+        grid_size = min(vector_cores, triton.cdiv(total_rows, block_rows))
         _fused_dcp_lse_combine_batched_kernel[(grid_size,)](
             recv,
             output,
@@ -470,11 +474,12 @@ def fused_dcp_lse_combine(
             num_heads,
             total_rows,
             DCP_SIZE=dcp_size,
+            BLOCK_RANKS=triton.next_power_of_2(dcp_size),
             HAS_LOCAL=local_output is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
             # Larger row batches amortize the rank loop without a local FIA
             # contribution. Streaming ranks keeps the live UB state bounded.
-            BLOCK_ROWS=32 if local_output is None else 8,
+            BLOCK_ROWS=block_rows,
             multibuffer=local_output is not None,
         )
         return output
