@@ -12,9 +12,9 @@ import torch
 import torch.nn.functional as F
 
 
-def load_sparse_wrapper(adaptor_name="BaseDeviceAdaptor", *, native_int8=True):
+def load_sparse_wrapper(adaptor_name="BaseDeviceAdaptor"):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/device/device_op.py"
-    module = ast.parse(source.read_text())
+    module = ast.parse(source.read_text(encoding="utf-8"))
     adaptor = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "BaseDeviceAdaptor")
     methods = {"execute_sparse_flash_attention_process", "_execute_kv_quant_sparse_flash_attention_vllm"}
     adaptor.body = [n for n in adaptor.body if isinstance(n, ast.FunctionDef) and n.name in methods]
@@ -27,8 +27,6 @@ def load_sparse_wrapper(adaptor_name="BaseDeviceAdaptor", *, native_int8=True):
         "torch": torch,
         "torch_npu": SimpleNamespace(),
         "F": F,
-        "get_current_hardware_profile": lambda: None,
-        "uses_native_int8_sparse_adaptor": lambda profile: native_int8,
         "_SFA_MAX_GENERIC_QUERY_GROUP_SIZE": 64,
         "_SFA_PADDED_QUERY_GROUP_SIZE": 128,
     }
@@ -36,8 +34,8 @@ def load_sparse_wrapper(adaptor_name="BaseDeviceAdaptor", *, native_int8=True):
     return namespace[adaptor_name]
 
 
-class TestA3C8Padding(unittest.TestCase):
-    def test_a5_fp8_nope_retains_existing_padding_dispatch(self):
+class TestQuantizedSparseAttention(unittest.TestCase):
+    def test_a5_fp8_keeps_native_heads(self):
         adaptor = load_sparse_wrapper("A5DeviceAdaptor")
         q = torch.randn(1, 96, 4)
         rope = torch.empty(1, 96, 0)
@@ -69,12 +67,12 @@ class TestA3C8Padding(unittest.TestCase):
                 torch.tensor([1]),
                 torch.tensor([3]),
             )
-        self.assertEqual(len(empty_rope_pads), 1)
+        self.assertEqual(len(empty_rope_pads), 0)
         torch.testing.assert_close(output, q)
 
-    def test_a5_int8_keeps_existing_unpadded_dispatch(self):
+    def test_a5_int8_keeps_native_heads(self):
         adaptor = load_sparse_wrapper("A5DeviceAdaptor")
-        for group in (6, 48, 96):
+        for group in (6, 12, 48, 96):
             query = torch.randn(1, group, 4)
             rope = torch.empty(1, group, 0)
             cache = torch.empty(1, 3, 1, 4, dtype=torch.int8)
@@ -100,29 +98,32 @@ class TestA3C8Padding(unittest.TestCase):
             self.assertIs(output, query)
 
     def test_int8_attention_and_lse_preserve_each_kv_group(self):
-        # A3's INT8 native tiler accepts powers of two through 128 heads.
-        # A 96-head gathered Kimi query must not reach it unpadded.
+        # PR #54 supports native query groups 1..128 on A3 and A5.
         adaptor = load_sparse_wrapper()
-        for group in (6, 12, 48, 64, 65, 96, 128):
+        for group in (1, 6, 12, 48, 64, 65, 95, 96, 97, 128):
             for kv_heads in (1, 2):
                 for rope_dim in (0, 2):
                     for return_lse in (False, True):
                         with self.subTest(group=group, kv_heads=kv_heads, rope_dim=rope_dim, return_lse=return_lse):
                             self._check_case(adaptor, group, kv_heads, rope_dim, return_lse)
 
-    def test_a5_lse_and_nope_forwarding_keeps_original_query_groups(self):
-        # A5 forwards LSE and NoPE to the Base implementation. Neither INT8
-        # nor FP8 inputs may pick up A3's padding rules through that call.
-        adaptor = load_sparse_wrapper("A5DeviceAdaptor", native_int8=False)
-        for dtype in (torch.int8, torch.float8_e4m3fn):
-            for group in (6, 48, 96):
+    def test_a3_a5_native_heads_and_rope0_routing(self):
+        for adaptor_name, dtype in (
+            ("BaseDeviceAdaptor", torch.int8),
+            ("A5DeviceAdaptor", torch.int8),
+            ("A5DeviceAdaptor", torch.float8_e4m3fn),
+        ):
+            adaptor = load_sparse_wrapper(adaptor_name)
+            for group in range(1, 129):
                 for rope_dim, return_lse in ((0, False), (0, True), (2, True), (2, False)):
                     query = torch.randn(1, group, 4)
                     rope = torch.randn(1, group, rope_dim)
                     cache = torch.empty(1, 3, 1, 4, dtype=dtype)
 
                     def native(*, _query=query, _rope=rope, _group=group, **kwargs):
-                        torch.testing.assert_close(kwargs["query"], torch.cat((_query, _rope), dim=-1))
+                        self.assertTrue(kwargs["return_softmax_lse"])
+                        expected = torch.cat((_query, _rope), dim=-1)
+                        torch.testing.assert_close(kwargs["query"], expected)
                         output = kwargs["query"][..., :4]
                         return output, torch.zeros(1, 1, _group), torch.ones(1, 1, _group)
 
@@ -138,7 +139,7 @@ class TestA3C8Padding(unittest.TestCase):
                             runtime,
                             "npu_kv_quant_sparse_flash_attention",
                             create=True,
-                            side_effect=lambda **kwargs: native(**kwargs)[0],
+                            side_effect=AssertionError("A5 must use the custom operator"),
                         ),
                     ):
                         result = adaptor._execute_kv_quant_sparse_flash_attention_vllm(
@@ -155,15 +156,98 @@ class TestA3C8Padding(unittest.TestCase):
                     output = result[0] if isinstance(result, tuple) else result
                     torch.testing.assert_close(output, query)
 
-    def test_other_standard_devices_keep_int8_queries_unpadded(self):
-        adaptor = load_sparse_wrapper(native_int8=False)
-        self._check_case(adaptor, 6, 2, 0, True, require_supported_group=False)
+    def test_a5_attention_and_lse_preserve_native_heads(self):
+        adaptor = load_sparse_wrapper("A5DeviceAdaptor")
+        for group in (12, 24, 65, 95, 96, 97, 128):
+            for kv_heads in (1, 2):
+                for rope_dim in (0, 64):
+                    for return_lse in (False, True):
+                        with self.subTest(group=group, kv_heads=kv_heads, rope_dim=rope_dim, return_lse=return_lse):
+                            self._check_case(
+                                adaptor,
+                                group,
+                                kv_heads,
+                                rope_dim,
+                                return_lse,
+                                dtype=torch.float8_e4m3fn,
+                            )
 
-    def _check_case(self, adaptor, group, kv_heads, rope_dim, return_lse, *, require_supported_group=True):
+    def test_a5_packed_query_preserves_order_without_cat(self):
+        adaptor = load_sparse_wrapper("A5DeviceAdaptor")
+        for heads in (12, 24, 65, 95, 96, 97, 128):
+            for rope_dim in (0, 64):
+                query = torch.arange(3 * heads * (4 + rope_dim)).reshape(3, heads, 4 + rope_dim).float()
+                packed = query.transpose(0, 1).contiguous().transpose(0, 1)
+
+                def native(*, _heads=heads, _rope_dim=rope_dim, _query=query, **kwargs):
+                    q = kwargs["query"]
+                    self.assertTrue(q.is_contiguous())
+                    self.assertEqual(q.shape, (3, _heads, 4 + _rope_dim))
+                    torch.testing.assert_close(q, _query)
+                    return q[..., :4], q[..., 0].unsqueeze(0), q[..., 1].unsqueeze(0)
+
+                with (
+                    patch.object(
+                        torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True, side_effect=native
+                    ),
+                    patch.object(F, "pad", side_effect=AssertionError("A5 must not pad query heads")),
+                    patch("torch.cat", side_effect=AssertionError("packed query must bypass cat")),
+                ):
+                    result = adaptor.execute_sparse_flash_attention_process(
+                        SimpleNamespace(scale=0.5, qk_rope_head_dim=rope_dim),
+                        None,
+                        None,
+                        (torch.empty(1, 128, 1, 16, dtype=torch.float8_e4m3fn),),
+                        None,
+                        SimpleNamespace(block_table=None),
+                        None,
+                        None,
+                        return_lse=True,
+                        packed_query=packed,
+                    )
+                for actual, expected in zip(
+                    result, (query[..., :4], query[..., 0].unsqueeze(0), query[..., 1].unsqueeze(0))
+                ):
+                    torch.testing.assert_close(actual, expected)
+
+    def test_a3_packed_query_preserves_group_precision_without_cat(self):
+        adaptor = load_sparse_wrapper()
+        for group in (6, 12, 64, 96, 128):
+            for kv_heads in (1, 2):
+                for rope_dim in (0, 64):
+                    for return_lse in (False, True):
+                        with self.subTest(group=group, kv_heads=kv_heads, rope_dim=rope_dim, return_lse=return_lse):
+                            self._check_case(adaptor, group, kv_heads, rope_dim, return_lse, packed=True)
+
+    def test_packed_query_rejects_non_quantized_cache(self):
+        with self.assertRaisesRegex(ValueError, "quantized SFA"):
+            load_sparse_wrapper().execute_sparse_flash_attention_process(
+                None,
+                None,
+                None,
+                (torch.empty(1, dtype=torch.bfloat16),),
+                None,
+                SimpleNamespace(block_table=None),
+                None,
+                None,
+                packed_query=torch.empty(1, 96, 4),
+            )
+
+    def _check_case(
+        self,
+        adaptor,
+        group,
+        kv_heads,
+        rope_dim,
+        return_lse,
+        *,
+        dtype=torch.int8,
+        packed=False,
+    ):
         generator = torch.Generator().manual_seed(17)
         q = torch.randn(2, kv_heads * group, 4, generator=generator)
         rope = torch.randn(2, kv_heads * group, rope_dim, generator=generator)
-        key = torch.randint(-4, 5, (1, 3, kv_heads, 4), generator=generator, dtype=torch.int8)
+        key = torch.randint(-4, 5, (1, 3, kv_heads, 4), generator=generator, dtype=torch.int8).to(dtype)
         key_rope = torch.randn(3, kv_heads, rope_dim, generator=generator)
         table = torch.zeros(1, 1, dtype=torch.int32)
         topk = torch.arange(3, dtype=torch.int32).view(1, 1, 3).expand(2, 1, 3)
@@ -174,7 +258,7 @@ class TestA3C8Padding(unittest.TestCase):
             scores *= 0.5
             maximum = scores.amax(-1)
             total = torch.exp(scores - maximum.unsqueeze(-1)).sum(-1)
-            result = torch.einsum("tkhs,skd->tkhd", scores.softmax(-1), key[0].float()).flatten(1, 2)
+            result = torch.einsum("tkhs,skd->tkhd", scores.softmax(-1), key[0].float()).flatten(1, 2).contiguous()
             return (
                 result,
                 maximum.permute(1, 0, 2).contiguous(),
@@ -183,14 +267,10 @@ class TestA3C8Padding(unittest.TestCase):
 
         def native(**kwargs):
             packed_query = kwargs["query"]
+            self.assertTrue(packed_query.is_contiguous())
             query, query_rope = packed_query[..., :4], packed_query[..., 4:]
             native_group = query.shape[1] // kv_heads
-            if require_supported_group:
-                self.assertIn(
-                    native_group, (1, 2, 4, 8, 16, 32, 64, 128), f"unsupported A3 native query group {native_group}"
-                )
-            else:
-                self.assertEqual(native_group, group)
+            self.assertEqual(native_group, group)
             self.assertIs(kwargs["key"], key)
             self.assertIs(kwargs["value"], key)
             self.assertIs(kwargs["block_table"], table)
@@ -199,14 +279,7 @@ class TestA3C8Padding(unittest.TestCase):
             return reference(query, query_rope)
 
         expected = reference(q, rope)
-        original_pad = F.pad
-
-        def pad_nonempty(tensor, padding):
-            # Ascend ConstantPadNd rejects an output with a zero dimension.
-            # NoPE must resize its empty RoPE view without invoking that op.
-            self.assertNotEqual(tensor.shape[-1], 0, "NoPE called native padding on an empty RoPE tensor")
-            return original_pad(tensor, padding)
-
+        packed_query = torch.cat((q, rope), dim=-1).transpose(0, 1).contiguous().transpose(0, 1) if packed else None
         runtime = adaptor._execute_kv_quant_sparse_flash_attention_vllm.__globals__["torch_npu"]
         with (
             patch.object(
@@ -216,21 +289,25 @@ class TestA3C8Padding(unittest.TestCase):
                 runtime,
                 "npu_kv_quant_sparse_flash_attention",
                 create=True,
-                side_effect=lambda **kwargs: native(**kwargs)[0],
+                side_effect=AssertionError("QSFA must use the custom operator"),
             ),
-            patch.object(F, "pad", side_effect=pad_nonempty),
+            patch.object(F, "pad", side_effect=AssertionError("QSFA must not pad query heads")),
+            patch("torch.cat", wraps=torch.cat) as cat,
         ):
             actual = adaptor.execute_sparse_flash_attention_process(
                 SimpleNamespace(scale=0.5, qk_rope_head_dim=rope_dim),
-                q,
-                rope,
+                None if packed else q,
+                None if packed else rope,
                 (key,),
                 topk,
                 SimpleNamespace(block_table=table),
                 torch.tensor([2]),
                 torch.tensor([3]),
                 return_lse=return_lse,
+                packed_query=packed_query,
             )
+        if packed:
+            cat.assert_not_called()
         for output, want in zip(actual if return_lse else (actual,), expected):
             torch.testing.assert_close(output, want)
             self.assertTrue(output.is_contiguous())

@@ -1,5 +1,18 @@
 # KvQuantSparseFlashAttentionVllm
 
+## A3/A5 原生 headnum 接入
+
+A3/A5 量化 SFA 复用现有 `_C_ascend.npu_kv_quant_sparse_flash_attention_vllm`，
+依赖 [PR #54](https://github.com/hust17yixuan/vllm-ascend-kimi/pull/54) 的
+query group 1..128 支持。12/24/96 heads 直接传入，不再补齐或裁剪输出及 max/sum。
+A3/A5 的量化 DCP 统一保留完整 packed query，由 adaptor 处理连续化，均不做 head padding。
+非量化 SFA 的独立 padding 保持原样，无需外部 QSFA V2 包或新增 Torch 绑定。
+
+更新并编译包含 #54 的自定义算子后，运行 `test_qsfa_native_heads.py`，
+覆盖原生 heads、RoPE0/64、DCP max/sum 和变输入图重放。
+现有内核仅在返回 LSE 时裁剪尾部 `-1`，因此统一接入始终请求 max/sum；
+调用方不需要 LSE 时仍只返回 attention 输出。
+
 ## 产品支持情况
 
 |产品      | 是否支持 |
@@ -293,7 +306,7 @@ A5复用现有C8接口和NoPE512布局，key/value数据类型支持INT8和FLOAT
 使用 `attention_mode=2`、`key_quant_mode=2`、`value_quant_mode=2`、
 `quant_scale_repo_mode=1`、`tile_size=128` 和 `sparse_block_size=1`。
 RoPE0场景下调用方无需提供补零的RoPE数据，`scale_value`保持模型原值。
-A5当前只写attention输出，应使用 `return_softmax_lse=False`。
+A5 的 max/sum 输出供 DCP LSE 合并使用。
 HiFloat8继续仅支持原有RoPE64路径。
 
 内核按实际输入维度读取GM数据和scale，保留原有672字节UB行跨距，
