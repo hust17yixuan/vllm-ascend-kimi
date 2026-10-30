@@ -239,7 +239,7 @@ ge::graphStatus AttnResFwdTiling::DoLibApiTiling()
             tilingData_.numTokens, tilingData_.blockCount, tilingData_.hiddenSize,
             static_cast<uint32_t>(compileInfo_.aivNum), compileInfo_.ubSize,
             tilingData_.outputNormEps > 0.0f, compileInfo_.supportsCooperative, compileInfo_.regBase);
-        if (plan.usedCores != 0) {
+        if (AttnResFwd::ShouldUseCooperativeKernel(plan)) {
             tilingData_.usedCoreNum = plan.usedCores;
             tilingData_.outputSplits = plan.outputSplits;
             tilingData_.scoreSplits = plan.scoreSplits;
@@ -257,6 +257,12 @@ ge::graphStatus AttnResFwdTiling::DoLibApiTiling()
                     plan.usedCores, plan.scoreSplits, plan.outputSplits, plan.tileElems,
                     plan.residentGroup, plan.rowParallel, plan.tokenGroupSize, plan.cachedRows);
             return FillStagingFields();
+        }
+        if (plan.tokenGroupSize == 1) {
+            OP_LOGI(context_->GetNodeName(),
+                    "Select legacy token-parallel kernel: T=%u R=%u H=%u; "
+                    "cooperative candidate has one score worker per token",
+                    tilingData_.numTokens, tilingData_.blockCount, tilingData_.hiddenSize);
         }
     }
     const bool residentFits = CanResidentAllBlocks(tilingData_.blockCount, tilingData_.hiddenSize) &&

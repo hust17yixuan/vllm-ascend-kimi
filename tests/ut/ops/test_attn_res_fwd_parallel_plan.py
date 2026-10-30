@@ -275,6 +275,25 @@ int main() {
         assert(bool(a5.rowParallel));
         assert(MakeParallelPlan(8, n + 1, 7168, 56, 192*1024, true, true, true).rowParallel);
     }
+    // Host dispatch must reserve the new kernels for cross-core scoring.
+    // These cases cover the boundary where a one-worker plan is declined;
+    // the existing RESIDENT/RELOAD selector then owns the token.
+    for (bool regBase : {false, true}) {
+        const uint32_t cores = regBase ? 56 : 40;
+        const uint64_t ub = (regBase ? 248ULL : 192ULL) * 1024;
+        for (uint32_t n = 1; n <= 8; ++n) {
+            auto candidate = MakeParallelPlan(16, n + 1, 7168, cores, ub, true, true, regBase);
+            const bool legacyToken = regBase ? (n == 1 || n == 2 || n == 4 || n == 6) : n <= 3;
+            assert(ShouldUseCooperativeKernel(candidate) == !legacyToken);
+            for (uint32_t tokens : {1U, 4U, 8U}) {
+                auto parallel = MakeParallelPlan(tokens, n + 1, 7168, cores, ub, true, true, regBase);
+                assert(ShouldUseCooperativeKernel(parallel));
+            }
+        }
+        auto split = MakeParallelPlan(4, 9, 32768, cores, ub, true, true, regBase);
+        assert(split.scoreSplits > 1 && ShouldUseCooperativeKernel(split));
+    }
+    assert(!ShouldUseCooperativeKernel(ParallelPlan{}));
     auto group = MakeParallelPlan(16, 4, 7168, 56, 192*1024, true, true, true);
     assert(group.usedCores == 32 && group.tokenGroupSize == 2 && group.cachedRows == 1);
     auto local = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
