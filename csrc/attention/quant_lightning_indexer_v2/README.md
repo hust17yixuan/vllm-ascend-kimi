@@ -167,8 +167,9 @@ FP32 比较值、未来高分、变长请求、图重放、长序列普通累加
 ## A3/A5 兼容边界与框架适配说明
 
 - Host 注册沿用 `kv_quant_sparse_flash_attention_vllm` 的结构：默认签名用于
-  Arch22，`aicore_config_95` 完整覆盖 Arch35 的输入输出类型。A3 的两行签名
-  分别保留旧入口的空 BF16 score 输出和本地候选的 FP32 score 输出。A5 的
+  Arch22，`aicore_config_95` 完整覆盖 Arch35 的输入输出类型。A3 的 score 输出
+  在 return_value!=0 时统一为 FP32（DCP score 与本地候选共用），return_value=0 的
+  空占位输出仍为 BF16。A5 的
   dtype 列表和 `return_value` 约束保持原样，不依据 INT8 输入推断设备型号。
   `sparse_values` 的类型由调用方张量和产品注册确定，tiling 按架构和模式校验；
   不在共享 InferDataType 中覆盖它。A3 新增的本地长度和完整 score 形状校验
