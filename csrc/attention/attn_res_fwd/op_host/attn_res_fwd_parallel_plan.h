@@ -37,6 +37,12 @@ struct ParallelPlan {
   uint32_t cachedRows{0};  // Additional BF16 rows retained by the output owner.
 };
 
+// Cooperative kernels are reserved for work shared by multiple score workers.
+// A one-worker token group belongs to the legacy token-parallel kernels.
+inline bool ShouldUseCooperativeKernel(const ParallelPlan& plan) {
+  return plan.usedCores != 0 && plan.tokenGroupSize != 1;
+}
+
 inline uint64_t RowParallelUbBytes(uint32_t rows, uint64_t tile, bool regBase = false) {
   const uint64_t metaAlign =
       (static_cast<uint64_t>(rows) + COOPERATIVE_FLOAT_BLOCK - 1) / COOPERATIVE_FLOAT_BLOCK * COOPERATIVE_FLOAT_BLOCK;

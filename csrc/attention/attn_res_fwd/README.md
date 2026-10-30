@@ -69,22 +69,23 @@ output, raw_prefix, materialized = torch.ops._C_ascend.attn_res_fwd(
 ### Token 核组（40040）
 
 Host 比较全局调度和均匀 token 核组的关键打分波数，选择不增加波数的最小组大小。
-多核组还需减少 worker 数并摊销重复权重读取；不满足时选择全局行调度或本地模式。
+多核组还需减少 worker 数并摊销重复权重读取；不满足时选择全局行调度或老 kernel 的单核 token 模式。
 核号 `core/groupSize` 确定 token，`core%groupSize` 确定组内位置。
 leader 保留原始 BF16 prefix，并按 UB 余量缓存本核负责的历史候选行。
 
 - 多 worker 组各自打分，写独占 score 槽后，全体 AIV 执行一次就绪同步。
   leader 完成 softmax、完整 H 加权和输出 RMSNorm。
-- 单 worker 组把所有 score 留在 UB，完成整个 token，无 GM score 交换和 `SyncAll`。
-- 完整行可容纳、协作收益不足的场景，也由这个新 kernel 的本地模式承接。
-  A2/A3 在 `T>C/4` 且全局并行最多节省两行打分工作时优先本地执行，
+- 规划结果为单 worker 组时，Host 拒绝该协作计划，转入原有的 `RESIDENT/RELOAD` 选择逻辑。
+  这种执行方式统一称为“单核 token 模式”，由老 kernel 按 token 分核。
+- 完整行可容纳、协作收益不足的场景，同样交给老 kernel。
+  A2/A3 在 `T>C/4` 且全局并行最多节省两行打分工作时优先使用老 kernel 按 token 执行，
   避免为少量工作节省支付同步开销。没有具体 B/N 白名单。
 
 A5 的 UB 预算计入实际分配：直接从 `rowBf16_` 搬出，不分配未使用的输出队列；
 单 worker 组也不分配 GM 分数队列。余量用于缓存更多 BF16 候选行。
-所有历史候选和 prefix 驻留时，`ResidentWeightedSum` 同时计算四个相邻 H 向量块，
-FP32 累加器跨残差行保留在寄存器中。历史行、prefix 的累加顺序、分离 Mul/Add 和
-BF16 舍入边界不变；尾部使用 mask。其余场景保留输出行双缓冲。
+核组 leader 按 UB 余量缓存候选行，输出仍由一个 owner 完成完整 H。
+源码保留上一版单核 token 核组的对照实现，但当前 Host 不再发射 `groupSize=1` 的40040，
+因此其四路完整驻留寄存器累加不属于当前默认执行路径。老 kernel 的进一步优化单独进行。
 
 完整行结果在 `V_MTE3` 事件后直接 `DataCopyPad` 写 GM，等待 `MTE3_V` 再复用。
 A2/A3 另有 UB 地址 padding、循环外 Counter mask、BF16 多 repeat Copy 和归约尾块初始化；
@@ -97,8 +98,16 @@ A2/A3 另有 UB 地址 padding、循环外 Counter mask、BF16 多 repeat Copy �
 输出按 H 分段；启用输出 RMSNorm 时还要归并输出平方和。这需要额外同步，
 不承诺一次 SyncAll。超过所有支持的分段预算时明确报错。
 不满足协作框架条件的其他 shape、非混合及 prefill 路径保留对应实现。
-已验证的 BF16 融合 add/输出 RMSNorm、B=1/4/8/16、N=1到8、H=7168
-在 A2 与 A5 上均使用40030/40040，按工作量选择全局行并行、核组或本地模式。
+当前 B=1/4/8/16、N=1到8、H=7168 的目标选路如下：
+
+| 平台 | 使用老 kernel 的单核 token 场景 | 其他场景 |
+| --- | --- | --- |
+| A2 | B=16，N=1/2/3 | N 行并行或多 worker token 核组 |
+| A5 | B=16，N=1/2/4/6 | N 行并行或多 worker token 核组 |
+
+Host 通过 `ShouldUseCooperativeKernel` 控制准入，仅接受非空且 `tokenGroupSize!=1` 的计划。
+生产代码没有 B/N 白名单；上表是该通用规则在目标矩阵中的结果。
+老 kernel 根据 UB 容量选择 RESIDENT 或 RELOAD，不强制指定某个旧 tiling key。
 
 ## 校验与测试
 
@@ -111,12 +120,14 @@ Torch、ACLNN 和 Tiling 检查 BF16 dtype、形状、stride、epsilon、整数�
   和同目录 `test_attn_res_fwd_cooperative.py`。
 - CPU：`tests/ut/ops/test_attn_res_fwd_parallel_plan.py`。真实 Host planner 与 kernel
   控制流检查包括任务覆盖、唯一输出 owner、UB/workspace、实际 score 槽写入和 bank 读取，
-  以及本地模式零次、多核完整行模式一次同步。CPU 替身不证明异步流水或硬件加法树。
-- 最终源码在 A2/A5 各通过153条 NPU 用例；含四条大 H、完整驻留尾块边界、
+  以及单核 token 模式零次、多核完整行模式一次同步。CPU 替身不证明异步流水或硬件加法树。
+- 上述 `41e163a30` 版本在 A2/A5 各通过153条 NPU 用例；含四条大 H、完整驻留尾块边界、
   可选加法/归一化/materialized、带 stride 的 bank、写回和非法 FP16/FP32/INT32 拒绝。
   五个 CPU 方法通过，每种架构49条协作和5条旧路径回归。
 
-## 最新独立性能验证
+## 41e163a30 历史性能记录（本次选路调整前）
+
+以下数据来自 `41e163a30`，不代表当前回退老 kernel 后的性能。
 
 2026-10-30，在 Ascend910B3（40 AIV，卡6）及 Ascend950（56 AIV，卡3）验证最终源码。
 最原始基线为 `ef983c314`，本轮前为 `bdcf63874`；三个版本均加 `-g`，
@@ -151,3 +162,23 @@ A5 的整体增益低于初筛0.5%自动保留阈值；保留是为完成全场�
 
 这些是 kernel 时延，不代表整网吞吐。全仓 CI、A3 真机和大 H 性能尚未覆盖。
 完整矩阵保留全部负收益与逐轮波动，不以较好的单轮替代独立均值。
+
+## 当前单核 token 选路调整的验证
+
+Host 准入调整后，A2/A5各153条NPU精度/参数用例通过，CPU五个测试方法通过。
+以下为本次两轮对照，均带`-g`，H=7168、BF16、融合add/输出RMSNorm；
+每shape/版本200个采样。正数为回退后耗时降低，负数表示暂时变慢。
+
+| 平台 | B,N | 41e单核token μs | 老kernel μs | 耗时降低 |
+| --- | --- | --- | --- | --- |
+| A2 | 16,1 | 8.1260 | 10.6822 | -31.46% |
+| A2 | 16,2 | 9.4273 | 12.2654 | -30.11% |
+| A2 | 16,3 | 10.8906 | 13.7183 | -25.96% |
+| A5 | 16,1 | 6.1661 | 6.7894 | -10.11% |
+| A5 | 16,2 | 7.1636 | 7.8716 | -9.88% |
+| A5 | 16,4 | 9.1735 | 9.3727 | -2.17% |
+| A5 | 16,6 | 11.1321 | 11.5039 | -3.34% |
+
+旧kernel算术尚未针对这些场景优化。本次按方案边界保留回退，性能数据作为后续老kernel优化基线，
+不宣称回退本身有性能收益。每平台16份原始CSV、12,800个采样输出逐次CPU对照、
+prefix精确比较和输入保护均通过；输入/参考、源码与安装包哈希和私有vendor映射已核对。
