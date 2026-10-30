@@ -213,13 +213,22 @@ class TestA3C8Padding(unittest.TestCase):
                 ):
                     torch.testing.assert_close(actual, expected)
 
-    def test_packed_query_rejects_other_adaptors(self):
-        with self.assertRaisesRegex(ValueError, "A5 quantized SFA"):
+    def test_a3_packed_query_preserves_group_precision_without_cat(self):
+        adaptor = load_sparse_wrapper()
+        for group in (6, 12, 64, 96, 128):
+            for kv_heads in (1, 2):
+                for rope_dim in (0, 64):
+                    for return_lse in (False, True):
+                        with self.subTest(group=group, kv_heads=kv_heads, rope_dim=rope_dim, return_lse=return_lse):
+                            self._check_case(adaptor, group, kv_heads, rope_dim, return_lse, packed=True)
+
+    def test_packed_query_rejects_non_quantized_cache(self):
+        with self.assertRaisesRegex(ValueError, "quantized SFA"):
             load_sparse_wrapper().execute_sparse_flash_attention_process(
                 None,
                 None,
                 None,
-                (torch.empty(1, dtype=torch.int8),),
+                (torch.empty(1, dtype=torch.bfloat16),),
                 None,
                 SimpleNamespace(block_table=None),
                 None,
@@ -241,6 +250,7 @@ class TestA3C8Padding(unittest.TestCase):
         *,
         require_supported_group=True,
         dtype=torch.int8,
+        packed=False,
     ):
         generator = torch.Generator().manual_seed(17)
         q = torch.randn(2, kv_heads * group, 4, generator=generator)
@@ -265,6 +275,7 @@ class TestA3C8Padding(unittest.TestCase):
 
         def native(**kwargs):
             packed_query = kwargs["query"]
+            self.assertTrue(packed_query.is_contiguous())
             query, query_rope = packed_query[..., :4], packed_query[..., 4:]
             native_group = query.shape[1] // kv_heads
             if require_supported_group:
@@ -281,6 +292,7 @@ class TestA3C8Padding(unittest.TestCase):
             return reference(query, query_rope)
 
         expected = reference(q, rope)
+        packed_query = torch.cat((q, rope), dim=-1).transpose(0, 1).contiguous().transpose(0, 1) if packed else None
         original_pad = F.pad
 
         def pad_nonempty(tensor, padding):
@@ -301,18 +313,22 @@ class TestA3C8Padding(unittest.TestCase):
                 side_effect=lambda **kwargs: native(**kwargs)[0],
             ),
             patch.object(F, "pad", side_effect=pad_nonempty),
+            patch("torch.cat", wraps=torch.cat) as cat,
         ):
             actual = adaptor.execute_sparse_flash_attention_process(
                 SimpleNamespace(scale=0.5, qk_rope_head_dim=rope_dim),
-                q,
-                rope,
+                None if packed else q,
+                None if packed else rope,
                 (key,),
                 topk,
                 SimpleNamespace(block_table=table),
                 torch.tensor([2]),
                 torch.tensor([3]),
                 return_lse=return_lse,
+                packed_query=packed_query,
             )
+        if packed:
+            cat.assert_not_called()
         for output, want in zip(actual if return_lse else (actual,), expected):
             torch.testing.assert_close(output, want)
             self.assertTrue(output.is_contiguous())

@@ -21,7 +21,8 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
 
 @pytest.mark.parametrize("restore_perm", [None, (1, 0, 2)])
 @pytest.mark.parametrize("force_tmajor", [False, True])
-def test_a5_dcp_passes_packed_query_without_split(restore_perm, force_tmajor):
+@pytest.mark.parametrize("is_a5,dtype", [(False, torch.int8), (True, torch.int8), (True, torch.float8_e4m3fn)])
+def test_quantized_dcp_passes_packed_query_without_split(restore_perm, force_tmajor, is_a5, dtype):
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = _make_impl(0)
@@ -38,7 +39,7 @@ def test_a5_dcp_passes_packed_query_without_split(restore_perm, force_tmajor):
     with (
         patch.object(impl, "_has_prefill", return_value=False),
         patch.object(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", return_value=force_tmajor),
-        patch.object(sfa_cp, "is_950", return_value=True),
+        patch.object(sfa_cp, "is_950", return_value=is_a5),
         patch.object(
             sfa_cp.DeviceOperator,
             "execute_sparse_flash_attention_process",
@@ -48,7 +49,7 @@ def test_a5_dcp_passes_packed_query_without_split(restore_perm, force_tmajor):
         patch("torch.split", side_effect=AssertionError("packed DCP query must not be split")),
     ):
         actual = impl._execute_sparse_flash_attention_process(
-            None, None, (torch.empty(1, dtype=torch.float8_e4m3fn),), None, metadata, None, None
+            None, None, (torch.empty(1, dtype=dtype),), None, metadata, None, None
         )
     assert actual is output
     handle.wait.assert_called_once()
@@ -148,7 +149,9 @@ def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
         patch.object(sfa_cp, "enable_sfa_dcp_force_tmajor_restore", return_value=False),
         patch.object(impl, "_merge_dcp_outputs", return_value=output),
     ):
-        actual = impl._execute_sparse_flash_attention_process(None, None, (), shared, metadata, None, None)
+        actual = impl._execute_sparse_flash_attention_process(
+            None, None, (torch.empty(1, dtype=torch.bfloat16),), shared, metadata, None, None
+        )
     assert actual is output
     assert remap.call_count == int(not local_output)
     assert torch.equal(execute.call_args.args[4], expected)

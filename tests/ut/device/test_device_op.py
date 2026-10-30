@@ -117,16 +117,27 @@ def test_fp8_sparse_attention_padding_preserves_attention_and_lse(
         output = torch.einsum("tkhs,skd->tkhd", scores.softmax(-1), key[0].float()).flatten(1, 2)
         return output, maximum.permute(1, 0, 2).contiguous(), total.permute(1, 0, 2).contiguous()
 
-    def native_op(impl, q, q_rope, kv, block_table, indices, *lengths, **kwargs):
+    def native_op(**kwargs):
+        q = kwargs["query"]
+        assert q.is_contiguous()
         assert q.shape[1] // num_kv_heads in (1, 2, 4, 8, 16, 32, 48, 64, 128)
-        assert kv is key and block_table is table and indices is topk
-        output, maximum, total = reference(q, q_rope)
+        assert kwargs["key"] is key and kwargs["block_table"] is table and kwargs["sparse_indices"] is topk
+        output, maximum, total = reference(q[..., :dim], q[..., dim:])
         if native_tensor:
             return output
         return (output, maximum, total) if return_lse else (output, torch.empty(0), torch.empty(0))
 
     expected = reference(query, query_rope)
-    with mock.patch.object(BaseDeviceAdaptor, "_execute_kv_quant_sparse_flash_attention_vllm", side_effect=native_op):
+    with (
+        mock.patch.object(
+            torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True, side_effect=native_op
+        ),
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+            create=True,
+            side_effect=native_op,
+        ),
+    ):
         actual = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
             SimpleNamespace(scale=0.5),
             query,

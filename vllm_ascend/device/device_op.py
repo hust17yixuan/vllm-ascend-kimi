@@ -610,12 +610,9 @@ class BaseDeviceAdaptor:
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         )
-        if packed_query is not None:
-            if (
-                not use_kv_quant_sparse_attention
-                or get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
-            ):
-                raise ValueError("Packed DCP queries require the A5 quantized SFA path.")
+        if packed_query is not None and not use_kv_quant_sparse_attention:
+            raise ValueError("Packed DCP queries require the quantized SFA path.")
+        if use_kv_quant_sparse_attention:
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -629,51 +626,6 @@ class BaseDeviceAdaptor:
                 return_lse=return_lse,
                 packed_query=packed_query,
             )
-            return result if return_lse else result[0]
-        if use_kv_quant_sparse_attention:
-            num_kv_heads = kv.shape[2]
-            query_group_size = ql_nope.shape[1] // num_kv_heads
-            padded_group_size = query_group_size
-            if (
-                kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-                and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
-            ):
-                # A5 supports native query groups 1..128. Other devices
-                # retain the older kernel's split-query padding rule.
-                supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
-                padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
-                if padded_group_size != query_group_size:
-                    padding = (0, 0, 0, padded_group_size - query_group_size)
-                    ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                    if q_pe is not None:
-                        q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = cls._execute_kv_quant_sparse_flash_attention_vllm(
-                sfa_impl,
-                ql_nope,
-                q_pe,
-                kv,
-                block_table,
-                topk_indices,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                sparse_mode=sparse_mode,
-                return_lse=return_lse,
-            )
-            if padded_group_size != query_group_size:
-                output = result[0] if isinstance(result, tuple) else result
-                output = (
-                    output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
-                    .flatten(1, 2)
-                    .contiguous()
-                )
-                if isinstance(result, tuple):
-                    _, softmax_max, softmax_sum = result
-                    if return_lse:
-                        softmax_max = softmax_max[..., :query_group_size].contiguous()
-                        softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-                    result = (output, softmax_max, softmax_sum)
-                else:
-                    result = output
         else:
             key_rope = kv_cache[1]
             num_kv_heads = kv.shape[2]
@@ -739,26 +691,33 @@ class BaseDeviceAdaptor:
         *,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # torch.cat allocates a fresh contiguous output, so no extra
-        # .contiguous() pass is needed here.
-        query = torch.cat([ql_nope, q_pe], dim=-1)
+        query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
+        qk_rope_head_dim = (
+            sfa_impl.qk_rope_head_dim
+            if packed_query is not None
+            else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
+        )
         pad_query_groups = False
+        supported_groups = None
         if kv.dtype == torch.int8 and uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            supported_groups = (1, 2, 4, 8, 16, 32, 64, 128)
+        elif kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
+        if supported_groups is not None:
             num_kv_heads = kv.shape[2]
             query_group_size = query.shape[1] // num_kv_heads
-            supported_groups = (1, 2, 4, 8, 16, 32, 64, 128)
             padded_group_size = next((size for size in supported_groups if size >= query_group_size), query_group_size)
             pad_query_groups = padded_group_size != query_group_size
             if pad_query_groups:
-                # Pad the packed query so NoPE never pads a zero-width RoPE
-                # tensor. A5 also calls this method for LSE/NoPE: only A3
-                # INT8 may enter this branch; its existing FP8 rules stay above.
+                # Keep legacy group padding in the adaptor, operating on the
+                # complete query so NoPE never pads a zero-width RoPE tensor.
                 query = F.pad(
                     query.unflatten(1, (num_kv_heads, query_group_size)),
                     (0, 0, 0, padded_group_size - query_group_size),
                 ).flatten(1, 2)
-        qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
+        query = query.contiguous()
         if return_lse or qk_rope_head_dim == 0:
             result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 query=query,
@@ -778,7 +737,7 @@ class BaseDeviceAdaptor:
                 tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
                 key_quant_mode=2,
                 value_quant_mode=2,
-                rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
+                rope_head_dim=qk_rope_head_dim,
                 return_softmax_lse=return_lse,
             )
         else:
@@ -800,7 +759,7 @@ class BaseDeviceAdaptor:
                 tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
                 key_quant_mode=2,
                 value_quant_mode=2,
-                rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
+                rope_head_dim=qk_rope_head_dim,
             )
         if not pad_query_groups:
             return result
