@@ -17,7 +17,7 @@
  * launch, so an in-place updated router output is honored by each graph
  * replay (no frozen host copy).
  */
-#include "gmsq_vcv_controller.h"
+#include "arch35/gmsq_vcv_controller.h"
 
 // Namespace-free alias so the REGISTER_TILING_DEFAULT metadata section name
 // stays simple, matching the mla_prolog_v3 / situ_mx_quant pattern.
@@ -30,8 +30,14 @@ using GmmSituTilingData = gmm_situ::SituTilingHeader;
 // tiling struct" / capacity-8 tiling buffer at runtime).
 extern "C" __global__ __aicore__ void grouped_matmul_situ_quant(
     GM_ADDR x, GM_ADDR xScale, GM_ADDR w, GM_ADDR wScale, GM_ADDR groupList,
+    GM_ADDR weightAssistMatrix, GM_ADDR bias, GM_ADDR smoothScale,
     GM_ADDR y, GM_ADDR yScale, GM_ADDR workspace, GM_ADDR tiling)
 {
+    // A5（arch35）的 MX A8W4 通路不读取 weightAssistMatrix / bias / smoothScale：
+    // 这三个槽位是 A2/A3 的 A8W4 MSD 通路需要的，arch35 侧只做占位。
+    (void)weightAssistMatrix;
+    (void)bias;
+    (void)smoothScale;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(GmmSituTilingData);
 #if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)

@@ -1,28 +1,43 @@
 # GroupedMatmulSituQuant
 
-`GroupedMatmul(MXFP8 x MXFP4) + SiTU + dynamic MX quant` single-launch fused
-custom op for **Ascend950PR (arch35) only**, imported from PR #15871.
-Fuses the split chain `npu_grouped_matmul + situ_mx_quant`.
+`GroupedMatmul + SiTU + dynamic quant` single-launch fused custom op, imported
+from PR #15871 and extended with an Atlas A2/A3 path. Fuses the split chain
+`npu_grouped_matmul + situ_mx_quant`.
+
+Two data paths share one prototype, selected by the dtype of `x`:
+
+- **Ascend950PR (arch35)** — MX A8W4: `MXFP8 x MXFP4`, e8m0 scales.
+- **Atlas A2 / A3 (arch32)** — A8W4 MSD: `INT8 x INT4`, packed uint64 weight
+  scale, per-token int8 + float32 output. The int32 packed int4 weight accepted
+  by torch is rewritten into an INT4 descriptor by
+  `op_host/op_api/aclnn_grouped_matmul_situ_quant_v2.cpp`.
 
 ## Layout
 
-- `op_kernel/grouped_matmul_situ_quant.cpp` — device kernel (device group_list,
-  graph-capturable static grid, in-kernel pruning)
-- `op_kernel/gmsq_vcv_controller.h`, `op_kernel/situ_epilogue.h` — controller + SiTU/MXQuant epilogue
-- `op_kernel/vendor/{wqbmm,gmsq2}` — vendored official arch35 weight-quant VCV
-  data path (self-contained, no external deps)
+- `op_kernel/grouped_matmul_situ_quant.cpp` — A5 device kernel entry (device
+  group_list, graph-capturable static grid, in-kernel pruning)
+- `op_kernel/arch35/` — A5 (arch35) kernel body: `gmsq_vcv_controller.h`,
+  `situ_epilogue.h`, `grouped_matmul_situ_quant_tiling.h`, and the vendored
+  official weight-quant VCV data path in `vendor/{wqbmm,gmsq2}`
+  (self-contained, no external deps)
+- `op_kernel/grouped_matmul_situ_quant_a8w4.cpp` + `op_kernel/arch32/` — A2/A3
+  A8W4 MSD kernel (arch32), registered through its own `opFile.value`
 - `op_host/grouped_matmul_situ_quant_tiling.cpp` — host tiling; the four
   V2-aligned entries (aclnnGroupedMatmulSwigluQuantV2 API habits; our op
   itself carries no version suffix)
+- `op_host/op_tiling/` — A2/A3 A8W4 MSD tiling implementation
+- `op_host/op_api/` — `aclnnGroupedMatmulSituQuantV2`: A2/A3 int32 packed int4
+  weight entry, delegating to the auto-generated `aclnnGroupedMatmulSituQuant`
 - `grouped_matmul_situ_quant_torch_adpt.h` / `csrc/torch_binding.cpp` — `_C_ascend` dispatcher registration;
   `csrc/torch_binding_meta.cpp` supplies graph/compile Meta implementations
-- Only the MX A8W4 combo is implemented (Kimi w4a8); `bias`/`smoothScale`
+- Only the A8W4 combo is implemented (Kimi w4a8); `bias`/`smoothScale`
   unsupported by design
 
 ## Build / use
 
 The kernel is built and packaged with `vllm_ascend_C` by the normal
-vLLM-Ascend install on `SOC_VERSION=ascend950*`. The existing
+vLLM-Ascend install on `SOC_VERSION=ascend950*` (A5 / arch35) or on
+`ascend910b*` / `ascend910_93*` (A2/A3 / arch32). The existing
 `DeviceOperator.npu_grouped_matmul_situ_quant` entry calls
 `torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz` on A5.
 Tensor-list dispatch uses `.list`; ND entries retain the reference names.
