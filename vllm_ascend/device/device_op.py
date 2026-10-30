@@ -41,7 +41,6 @@ ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
-_A5_QSFA_MIN_QUERY_GROUP_SIZE = 96
 
 
 if HAS_TRITON:
@@ -639,7 +638,7 @@ class BaseDeviceAdaptor:
                 kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
                 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
             ):
-                # A5 pads the complete query in its adaptor. Other devices
+                # A5 supports native query groups 1..128. Other devices
                 # retain the older kernel's split-query padding rule.
                 supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
                 padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
@@ -1294,8 +1293,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # The supplied A5 V2 package supports native 96 heads, but not the
-        # local 12/24-head groups. Pad the complete query once per KV group.
+        # The custom A5 kernel supports native query groups 1..128.
         # Packed DCP input avoids materializing two split views and cat.
         query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
         rope_head_dim = (
@@ -1303,29 +1301,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         )
-        num_kv_heads = kv.shape[2]
-        query_group_size = query.shape[1] // num_kv_heads
-        use_v2 = rope_head_dim != 0
-        if use_v2:
-            padded_group_size = max(query_group_size, _A5_QSFA_MIN_QUERY_GROUP_SIZE)
-        else:
-            # A5 V2 rejects physical RoPE0. Preserve the existing NoPE op
-            # and its supported head groups rather than regressing it.
-            supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
-            padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
-        if padded_group_size != query_group_size:
-            query = F.pad(
-                query.unflatten(1, (num_kv_heads, query_group_size)),
-                (0, 0, 0, padded_group_size - query_group_size),
-            ).flatten(1, 2)
-        query = query.contiguous()
-        op = (
-            torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2
-            if use_v2
-            else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
-        )
-        output, maximum, total = op(
-            query=query,
+        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            query=query.contiguous(),
             key=kv,
             value=kv,
             sparse_indices=topk_indices,
@@ -1343,18 +1320,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=rope_head_dim,
-            return_softmax_lse=return_lse,
+            # The A5 kernel trims trailing -1 indices only in its LSE path.
+            # The caller discards statistics when return_lse is false.
+            return_softmax_lse=True,
         )
-        if padded_group_size != query_group_size:
-            output = (
-                output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
-                .flatten(1, 2)
-                .contiguous()
-            )
-            if return_lse:
-                maximum = maximum[..., :query_group_size].contiguous()
-                total = total[..., :query_group_size].contiguous()
-        return output, maximum, total
 
     @staticmethod
     def npu_moe_init_routing(

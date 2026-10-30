@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A5 QSFA V2 padded/native heads, statistics, and graph replay."""
+"""A5 QSFA native heads, statistics, and graph replay (requires PR #54)."""
 
 from types import SimpleNamespace
 
@@ -15,7 +15,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 
 pytestmark = pytest.mark.skipif(
     get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires the Ascend950 QSFA V2 operator package.",
+    reason="Requires Ascend950 and the custom QSFA kernel from PR #54.",
 )
 
 
@@ -78,8 +78,6 @@ def _check_reference(result, query, key, value, scale, return_lse):
     if return_lse:
         assert maximum.shape == total.shape == (1, query.shape[0], query.shape[1])
         torch.testing.assert_close(maximum + total.log(), scores.logsumexp(-1).unsqueeze(0), atol=1e-5, rtol=1e-5)
-    else:
-        assert maximum.numel() == total.numel() == 0
 
 
 def _run_adaptor(inputs, return_lse, *, packed=False):
@@ -101,22 +99,20 @@ def _run_adaptor(inputs, return_lse, *, packed=False):
     )
 
 
-@pytest.mark.parametrize("heads", [12, 24, 96])
+@pytest.mark.parametrize("heads", [12, 24, 65, 96, 97, 128])
 @pytest.mark.parametrize("rope_dim", [0, 64])
 @pytest.mark.parametrize("query_tokens,count,sparse_mode", [(1, 0, 0), (1, 32, 3), (4, 2048, 0)])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_a5_padded_and_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
-    if rope_dim == 0 and not return_lse and count < 2048:
-        pytest.skip("Unchanged legacy RoPE0 op trims sparse padding only when returning LSE.")
+def test_a5_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
     inputs, key, value = _make_case(heads, rope_dim, query_tokens, count)
     inputs["sparse_mode"] = sparse_mode
     result = _run_adaptor(inputs, return_lse)
     _check_reference(result, inputs["query"].cpu(), key, value, inputs["scale_value"], return_lse)
 
 
-@pytest.mark.parametrize("heads", [12, 24, 96])
+@pytest.mark.parametrize("heads", [12, 24, 65, 96, 97, 128])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_v2_mixed_empty_and_nonempty_rows(heads, return_lse):
+def test_a5_mixed_empty_and_nonempty_rows(heads, return_lse):
     inputs, key, value = _make_case(heads, 64, 4, 2048)
     counts = (0, 32, 256, 2048)
     indices = inputs["sparse_indices"].cpu()
@@ -141,7 +137,7 @@ def test_v2_mixed_empty_and_nonempty_rows(heads, return_lse):
         )
 
 
-@pytest.mark.parametrize("heads", [12, 24, 96])
+@pytest.mark.parametrize("heads", [12, 24, 65, 96, 97, 128])
 @pytest.mark.parametrize("rope_dim", [0, 64])
 def test_a5_packed_query_changed_input_graph_replay(heads, rope_dim):
     inputs, key, value = _make_case(heads, rope_dim, 4, 32)
@@ -158,28 +154,3 @@ def test_a5_packed_query_changed_input_graph_replay(heads, rope_dim):
     graph.replay()
     torch.npu.synchronize()
     _check_reference(result, changed_query, key, value, inputs["scale_value"], True)
-
-
-@pytest.mark.parametrize("layout", ["TND", "BSND"])
-@pytest.mark.parametrize("rope_dim", [0, 64])
-@pytest.mark.parametrize("return_lse", [False, True])
-def test_v2_meta_shapes(layout, rope_dim, return_lse):
-    query_shape = (4, 96, 512 + rope_dim) if layout == "TND" else (2, 4, 96, 512 + rope_dim)
-    query = torch.empty(query_shape, device="meta", dtype=torch.bfloat16)
-    key = torch.empty((8, 128, 1, 512 + rope_dim * 2 + 16), device="meta", dtype=torch.float8_e4m3fn)
-    indices = torch.empty((*query_shape[:-2], 1, 2048), device="meta", dtype=torch.int32)
-    output, maximum, total = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_v2(
-        query,
-        key,
-        key,
-        indices,
-        1.0,
-        layout_query=layout,
-        layout_kv="PA_BSND",
-        rope_head_dim=rope_dim,
-        return_softmax_lse=return_lse,
-    )
-    assert output.shape == (*query_shape[:-1], 512)
-    expected_stats = ((1, 4, 96) if layout == "TND" else (2, 1, 4, 96)) if return_lse else (0,)
-    assert maximum.shape == total.shape == expected_stats
-    assert maximum.dtype == total.dtype == torch.float32

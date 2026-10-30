@@ -88,7 +88,6 @@ construct_kv_quant_sparse_flash_attention_vllm_output_tensor(
 
 }  // namespace
 
-template <bool USE_V2 = false>
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
 npu_kv_quant_sparse_flash_attention_vllm(
     const at::Tensor &query,
@@ -133,49 +132,34 @@ npu_kv_quant_sparse_flash_attention_vllm(
     char *layout_query_ptr = const_cast<char *>(layout_query_str.c_str());
     char *layout_kv_ptr = const_cast<char *>(layout_kv_str.c_str());
 
-    if constexpr (USE_V2) {
-        // The external V2 ABI inserts optional sinks before scale_value.
-        // Kimi QSFA does not supply attention sinks.
-        const c10::optional<at::Tensor> sinks = c10::nullopt;
-        EXEC_NPU_CMD(
-            aclnnKvQuantSparseFlashAttentionV2,
-            query, key, value, sparse_indices,
-            key_dequant_scale, value_dequant_scale, block_table,
-            actual_seq_lengths_query, actual_seq_lengths_kv, sinks,
-            scale_value, key_quant_mode, value_quant_mode, sparse_block_size,
-            layout_query_ptr, layout_kv_ptr, sparse_mode, pre_tokens, next_tokens,
-            attention_mode, quant_scale_repo_mode, tile_size, rope_head_dim,
-            return_softmax_lse, attention_output, softmax_max, softmax_sum);
-    } else {
-        EXEC_NPU_CMD(
-            aclnnKvQuantSparseFlashAttentionVllm,
-            query,
-            key,
-            value,
-            sparse_indices,
-            key_dequant_scale,
-            value_dequant_scale,
-            block_table,
-            actual_seq_lengths_query,
-            actual_seq_lengths_kv,
-            scale_value,
-            key_quant_mode,
-            value_quant_mode,
-            sparse_block_size,
-            layout_query_ptr,
-            layout_kv_ptr,
-            sparse_mode,
-            pre_tokens,
-            next_tokens,
-            attention_mode,
-            quant_scale_repo_mode,
-            tile_size,
-            rope_head_dim,
-            return_softmax_lse,
-            attention_output,
-            softmax_max,
-            softmax_sum);
-    }
+    EXEC_NPU_CMD(
+        aclnnKvQuantSparseFlashAttentionVllm,
+        query,
+        key,
+        value,
+        sparse_indices,
+        key_dequant_scale,
+        value_dequant_scale,
+        block_table,
+        actual_seq_lengths_query,
+        actual_seq_lengths_kv,
+        scale_value,
+        key_quant_mode,
+        value_quant_mode,
+        sparse_block_size,
+        layout_query_ptr,
+        layout_kv_ptr,
+        sparse_mode,
+        pre_tokens,
+        next_tokens,
+        attention_mode,
+        quant_scale_repo_mode,
+        tile_size,
+        rope_head_dim,
+        return_softmax_lse,
+        attention_output,
+        softmax_max,
+        softmax_sum);
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(
         attention_output, softmax_max, softmax_sum);
 }

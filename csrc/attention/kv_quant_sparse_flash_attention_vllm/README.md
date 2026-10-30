@@ -1,49 +1,17 @@
 # KvQuantSparseFlashAttentionVllm
 
-## A5 QSFA V2 接入
+## A5 原生 headnum 接入
 
-A5 量化 SFA 通过 `_C_ascend.npu_kv_quant_sparse_flash_attention_v2` 调用
-外部 `aclnnKvQuantSparseFlashAttentionV2`。2026-10-29 的 Ascend950
-更新后的子包支持原生 96 个 query heads，12/24 heads 仍被 tiling 拒绝。
-当前适配将不足 96 的 query group 沿 head 轴补到 96，算完后裁剪
-attention 输出及 max/sum，head dimension 不变。96/128 heads 不补齐。
-物理 RoPE0 仍走原有 Vllm 算子及其 padding 规则，因为新包的 A5 路径拒绝 RoPE0。
-DCP 继续使用 `softmax_max + log(softmax_sum)` 合并各分片。
-A2/A3 和非量化 SFA 的入口及 padding 规则保持原样。
+A5 量化 SFA 复用现有 `_C_ascend.npu_kv_quant_sparse_flash_attention_vllm`，
+依赖 [PR #54](https://github.com/hust17yixuan/vllm-ascend-kimi/pull/54) 的
+query group 1..128 支持。12/24/96 heads 直接传入，不再补齐或裁剪输出及 max/sum。
+DCP 保留完整 packed query，只做一次 TND 连续化，避免拆分后分别搬运再拼接。
+A2/A3 及非量化 SFA 的路径保持原样，无需外部 QSFA V2 包或新增 Torch 绑定。
 
-参考 A3 PR #31 的 `f168abd26`，A5 DCP 保留完整 packed query，
-只做一次 TND 连续化，避免将 head-major gather 结果拆成两个 strided
-view 后分别搬运、再拼接。CPU 回归检查 head 顺序、补零和统计量裁剪，
-NPU 回归检查精度及变输入 Graph replay。
-
-原始外部 V2 包存在 DCP 精度问题：实际 KV 长度大于有效稀疏索引数时，
-尾部 `-1` 未从 softmax 任务长度中排除。已有 Vllm 算子的 A5 kernel
-会按有效索引裁剪 `s2LineEndIdx`，新 V2 对应 kernel 尚缺少该处理。
-本 PR 必须配合修复该契约的算子包。[配套补丁](patches/qsfa_v2_valid_prefix.patch)
-移植有效索引前缀裁剪，并初始化被跳过的空分片输出及 max/sum。
-该补丁针对 2026-10-29 新包中的 Ascend950 V2 源码，需在独立安装目录中
-应用，再重编 BF16/FP8 E4M3 kernel；补丁不会自动修改系统 CANN。
-其他 dtype 和 V3 未验证。head padding 和 packed query 不能替代此 kernel 修复。
-
-此路径要求安装提供上述 ACLNN 符号的 CANN 子包，并重新编译 vLLM-Ascend
-C++ 扩展。V2 的 ACLNN ABI 在 `actualSeqLengthsKvOptional` 后增加
-`sinksOptional`；当前绑定传入空值。Torch schema 与旧绑定相同，另有
-Meta 实现供编译和 FakeTensor 使用。
-
-将子包安装到独立目录，避免覆盖已有 vendor 中的其他算子。例如：
-
-```bash
-bash cann-ops-transformer-custom_linux-aarch64.run --install-path=/opt/qsfa-v2
-source /opt/qsfa-v2/vendors/custom_transformer/bin/set_env.bash
-```
-
-启动前确认该 vendor 位于 `ASCEND_CUSTOM_OPP_PATH` 最前面。
-该包不会随本仓库分发；缺少算子时直接保留 ACLNN 加载错误。
-更新后运行 `test_kv_quant_sparse_flash_attention_v2.py`，覆盖补齐后的
-12/24 heads、原生 96 heads、NoPE/RoPE、空分片、DCP 统计量、Meta
-和 packed query 变输入图重放。原有物理 RoPE0 算子不返回 LSE 时的
-尾部 `-1` 处理未在本次修改；对应测试显式跳过，不能据此宣称该场景通过。
-当前 K3.1 的物理 `qk_rope_head_dim=64`，不使用该 RoPE0 分支。
+更新并编译包含 #54 的自定义算子后，运行 `test_a5_qsfa_native_heads.py`，
+覆盖原生 heads、RoPE0/64、DCP max/sum 和变输入图重放。
+现有内核仅在返回 LSE 时裁剪尾部 `-1`，因此 A5 接入始终请求 max/sum；
+调用方不需要 LSE 时仍只返回 attention 输出。
 
 ## 产品支持情况
 
@@ -338,7 +306,7 @@ A5复用现有C8接口和NoPE512布局，key/value数据类型支持INT8和FLOAT
 使用 `attention_mode=2`、`key_quant_mode=2`、`value_quant_mode=2`、
 `quant_scale_repo_mode=1`、`tile_size=128` 和 `sparse_block_size=1`。
 RoPE0场景下调用方无需提供补零的RoPE数据，`scale_value`保持模型原值。
-A5当前只写attention输出，应使用 `return_softmax_lse=False`。
+A5 的 max/sum 输出供 DCP LSE 合并使用。
 HiFloat8继续仅支持原有RoPE64路径。
 
 内核按实际输入维度读取GM数据和scale，保留原有672字节UB行跨距，
