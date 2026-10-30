@@ -48,7 +48,7 @@
       <tr>
           <td>query</td>
           <td>输入</td>
-          <td>attention结构的Q输入，不支持非连续。query由相同数据类型的q_nope和q_rope按D维度拼接得到。layout_query为"BSND"时shape为[B, Q_S, Q_N, Q_D]。layout_query为"TND"时shape为[Q_T, Q_N, Q_D]。其中Q_D = 512 + rope_head_dim。A2/A3支持Q_D为512（rope_head_dim=0）或576（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持这两种Q_D，HiFloat8场景仍仅支持576。rope_head_dim=0时query仅包含q_nope；Q_N值支持1/2/4/8/16/32/48/64/128。</td>
+          <td>attention结构的Q输入，不支持非连续。query由相同数据类型的q_nope和q_rope按D维度拼接得到。layout_query为"BSND"时shape为[B, Q_S, Q_N, Q_D]。layout_query为"TND"时shape为[Q_T, Q_N, Q_D]。其中Q_D = 512 + rope_head_dim。A2/A3支持Q_D为512（rope_head_dim=0）或576（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持这两种Q_D，HiFloat8场景仍仅支持576。rope_head_dim=0时query仅包含q_nope；Q_N值支持[1,128]。</td>
           <td>FLOAT16、BFLOAT16</td>
           <td>ND</td>
       </tr>
@@ -226,7 +226,6 @@
 ## 约束说明
 
 - 该接口支持图模式。
-- 参数query shape中：<term>Atlas A3 系列产品</term>、<term>Atlas A2 系列产品</term>：Q_N不支持48。
 - 参数key、value数据类型要求：
     - <term>Ascend 950PR&950DT 系列产品</term>：仅支持float8_e4m3、int8、hifloat8数据类型。
     - <term>Atlas A3 系列产品</term>、<term>Atlas A2 系列产品</term>：仅支持int8数据类型。
