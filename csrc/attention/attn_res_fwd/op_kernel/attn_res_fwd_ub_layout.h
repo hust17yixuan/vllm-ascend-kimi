@@ -15,9 +15,8 @@ __aicore__ inline
 #else
 constexpr
 #endif
-uint32_t LegacyResidentRows(uint32_t rows, bool fusedPrefix)
-{
-    return rows - (fusedPrefix && rows != 0 ? 1U : 0U);
+    uint32_t LegacyResidentRows(uint32_t rows, bool fusedPrefix) {
+  return rows - (fusedPrefix && rows != 0 ? 1U : 0U);
 }
 }  // namespace AttnResFwd
 

@@ -26,30 +26,20 @@ void WeightedAdd(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<T> src, A
     dst.At(i) += product;
   }
 }
-template <typename T>
-void ResidentWeightedSum(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<T> candidates,
-                         AscendC::LocalTensor<T> prefix, AscendC::LocalTensor<float> weights, uint32_t rows,
-                         uint32_t rowStride, uint32_t count) {
-  for (uint32_t h = 0; h < count; ++h) {
-    float sum = 0;
-    for (uint32_t n = 0; n < rows; ++n) {
-      const float product = static_cast<float>(candidates.At(n * rowStride + h)) * weights.At(n * 8);
-      sum += product;
-    }
-    const float product = static_cast<float>(prefix.At(h)) * weights.At(rows * 8);
-    dst.At(h) = sum + product;
-  }
-}
 inline void Softmax(AscendC::LocalTensor<float> scores, AscendC::LocalTensor<float> scalar, uint32_t count) {
   float maximum = -INFINITY;
-  for (uint32_t i = 0; i < count; ++i) maximum = std::max(maximum, scores.At(i));
+  for (uint32_t i = 0; i < count; ++i) {
+    maximum = std::max(maximum, scores.At(i));
+  }
   float sum = 0;
   for (uint32_t i = 0; i < count; ++i) {
     scores.At(i) = std::exp(scores.At(i) - maximum);
     sum += scores.At(i);
   }
   scalar.At() = sum;
-  for (uint32_t i = 0; i < count; ++i) scores.At(i) /= sum;
+  for (uint32_t i = 0; i < count; ++i) {
+    scores.At(i) /= sum;
+  }
 }
 }  // namespace AttnResFwd::CooperativeRegBase
 
@@ -57,7 +47,9 @@ namespace AttnResFwd::RegBase {
 constexpr uint32_t kVlFp32 = 64;
 inline void ReduceSquareSum(AscendC::LocalTensor<float> dst, AscendC::LocalTensor<float> row, uint32_t count) {
   float sum = 0;
-  for (uint32_t i = 0; i < count; ++i) sum += row.At(i) * row.At(i);
+  for (uint32_t i = 0; i < count; ++i) {
+    sum += row.At(i) * row.At(i);
+  }
   dst.At() = sum;
 }
 inline void InvRmsScalar(AscendC::LocalTensor<float> dst, uint32_t hidden, float epsilon) {
@@ -65,7 +57,9 @@ inline void InvRmsScalar(AscendC::LocalTensor<float> dst, uint32_t hidden, float
 }
 template <typename T>
 void AddB16(AscendC::LocalTensor<T> dst, AscendC::LocalTensor<T> rhs, uint32_t count) {
-  for (uint32_t i = 0; i < count; ++i) dst.At(i) = static_cast<float>(dst.At(i)) + static_cast<float>(rhs.At(i));
+  for (uint32_t i = 0; i < count; ++i) {
+    dst.At(i) = static_cast<float>(dst.At(i)) + static_cast<float>(rhs.At(i));
+  }
 }
 template <typename T>
 void CastAndInvRms(AscendC::LocalTensor<float> row, AscendC::LocalTensor<float> inv, AscendC::LocalTensor<T> input,
@@ -79,12 +73,16 @@ inline void NormalizeAndReduceScore(AscendC::LocalTensor<float> score, AscendC::
                                     uint32_t count) {
   float sum = 0;
   const float scale = inv.At();
-  for (uint32_t i = 0; i < count; ++i) sum += (row.At(i) * scale) * weight.At(i);
+  for (uint32_t i = 0; i < count; ++i) {
+    sum += (row.At(i) * scale) * weight.At(i);
+  }
   score.At() = sum;
 }
 template <typename T>
 void NormalizeAndCast(AscendC::LocalTensor<T> output, AscendC::LocalTensor<float> row, AscendC::LocalTensor<T> weight,
                       AscendC::LocalTensor<float> inv, uint32_t count) {
-  for (uint32_t i = 0; i < count; ++i) output.At(i) = (row.At(i) * inv.At()) * static_cast<float>(weight.At(i));
+  for (uint32_t i = 0; i < count; ++i) {
+    output.At(i) = (row.At(i) * inv.At()) * static_cast<float>(weight.At(i));
+  }
 }
 }  // namespace AttnResFwd::RegBase

@@ -20,8 +20,14 @@
 
 namespace {
 struct Case {
-  uint32_t tokens, valid, hidden, cores;
-  bool add, norm, save, write;
+  uint32_t tokens;
+  uint32_t valid;
+  uint32_t hidden;
+  uint32_t cores;
+  bool add;
+  bool norm;
+  bool save;
+  bool write;
 };
 enum class Path { COOPERATIVE, RESIDENT, RELOAD };
 
@@ -42,17 +48,7 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
   constexpr bool regBase = false;
 #endif
   auto plan = AttnResFwd::MakeParallelPlan(c.tokens, c.valid + 1, c.hidden, c.cores, ubBytes, c.norm, true, regBase);
-  // Exercise the kernel even for shapes declined by the performance guard.
-  // Dispatch decisions themselves are covered by the host planner tests.
-  if (path == Path::COOPERATIVE && plan.usedCores == 0) {
-    assert(!AttnResFwd::HasRowParallelScoreSavings(c.tokens, c.valid + 1, c.cores));
-    const uint32_t tile = (c.hidden + 63) / 64 * 64;
-    assert(AttnResFwd::RowParallelUbBytes(c.valid + 1, tile, regBase) <= ubBytes);
-    plan.usedCores = std::min(c.cores, c.tokens * (c.valid + 1));
-    plan.scoreSplits = plan.outputSplits = plan.rowParallel = 1;
-    plan.tileElems = tile;
-    plan.workspaceBytes = uint64_t(c.tokens) * (c.valid + 1) * AttnResFwd::COOPERATIVE_SLOT_BYTES;
-  }
+  // Cooperative cases must use the real Host plan without a test-only override.
   if (path != Path::COOPERATIVE) {
     plan = {};
     plan.usedCores = std::min(c.tokens, c.cores);
@@ -65,12 +61,21 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
       output(elements, bfloat16_t(NAN)), materialized(elements, bfloat16_t(NAN));
   std::mt19937 generator(42 + c.valid + c.tokens);
   std::normal_distribution<float> normal;
-  for (auto* tensor : {&prefix, &addend, &projection, &gamma, &outputGamma})
-    for (auto& x : *tensor) x = normal(generator);
-  for (auto& x : projection) x = static_cast<float>(x) / std::sqrt(static_cast<float>(c.hidden));
-  for (uint32_t t = 0; t < c.tokens; ++t)
-    for (uint32_t n = 0; n < c.valid; ++n)
-      for (uint32_t h = 0; h < c.hidden; ++h) bank[t * stride + n * c.hidden + h] = normal(generator);
+  for (auto* tensor : {&prefix, &addend, &projection, &gamma, &outputGamma}) {
+    for (auto& x : *tensor) {
+      x = normal(generator);
+    }
+  }
+  for (auto& x : projection) {
+    x = static_cast<float>(x) / std::sqrt(static_cast<float>(c.hidden));
+  }
+  for (uint32_t t = 0; t < c.tokens; ++t) {
+    for (uint32_t n = 0; n < c.valid; ++n) {
+      for (uint32_t h = 0; h < c.hidden; ++h) {
+        bank[t * stride + n * c.hidden + h] = normal(generator);
+      }
+    }
+  }
   const auto prefixBefore = prefix;
   const auto addendBefore = addend;
   auto expectedBank = bank;
@@ -83,7 +88,9 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
       const size_t index = static_cast<size_t>(t) * c.hidden + h;
       expectedRaw[index] =
           c.add ? bfloat16_t(static_cast<float>(prefix[index]) + static_cast<float>(addend[index])) : prefix[index];
-      if (c.write) expectedBank[t * stride + c.valid * c.hidden + h] = expectedRaw[index];
+      if (c.write) {
+        expectedBank[t * stride + c.valid * c.hidden + h] = expectedRaw[index];
+      }
     }
     auto value = [&](uint32_t n, uint32_t h) {
       return static_cast<float>(n < c.valid ? bank[t * stride + n * c.hidden + h]
@@ -92,10 +99,13 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
     std::vector<double> scores(c.valid + 1);
     for (uint32_t n = 0; n <= c.valid; ++n) {
       double square = 0;
-      for (uint32_t h = 0; h < c.hidden; ++h) square += static_cast<double>(value(n, h)) * value(n, h);
+      for (uint32_t h = 0; h < c.hidden; ++h) {
+        square += static_cast<double>(value(n, h)) * value(n, h);
+      }
       const double inv = 1.0 / std::sqrt(square / c.hidden + normEps);
-      for (uint32_t h = 0; h < c.hidden; ++h)
+      for (uint32_t h = 0; h < c.hidden; ++h) {
         scores[n] += value(n, h) * inv * static_cast<float>(gamma[h]) * static_cast<float>(projection[h]);
+      }
     }
     const double maximum = *std::max_element(scores.begin(), scores.end());
     double denominator = 0;
@@ -103,11 +113,15 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
       score = std::exp(score - maximum);
       denominator += score;
     }
-    for (auto& score : scores) score /= denominator;
+    for (auto& score : scores) {
+      score /= denominator;
+    }
     double square = 0;
     for (uint32_t h = 0; h < c.hidden; ++h) {
       double mixture = 0;
-      for (uint32_t n = 0; n <= c.valid; ++n) mixture += scores[n] * value(n, h);
+      for (uint32_t n = 0; n <= c.valid; ++n) {
+        mixture += scores[n] * value(n, h);
+      }
       const size_t index = static_cast<size_t>(t) * c.hidden + h;
       expectedMixture[index] = static_cast<float>(mixture);
       const float rounded = expectedMixture[index];
@@ -148,8 +162,9 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
   constexpr size_t guardFloats = 8;
   std::vector<float> workspace(plan.workspaceBytes / sizeof(float) + 2 * guardFloats, NAN);
   std::vector<CpuAttnTest::Region> regions;
-  for (auto* tensor : {&prefix, &addend, &projection, &gamma, &outputGamma, &bank, &raw, &output, &materialized})
+  for (auto* tensor : {&prefix, &addend, &projection, &gamma, &outputGamma, &bank, &raw, &output, &materialized}) {
     regions.push_back({tensor->data(), tensor->size() * sizeof(bfloat16_t)});
+  }
   regions.push_back({workspace.data() + guardFloats, static_cast<size_t>(plan.workspaceBytes)});
   auto address = [](auto& tensor) { return reinterpret_cast<GM_ADDR>(tensor.data()); };
   AttnResFwd::AttnResFwdInitParams params{address(prefix),
@@ -170,7 +185,7 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
   std::vector<uint32_t> outputWrites(plan.usedCores, 0);
   const size_t scoreSlots = static_cast<size_t>(c.tokens) * (c.valid + 1);
   std::vector<uint32_t> scoreWriteCounts(plan.usedCores * scoreSlots, 0);
-  for (uint32_t core = 0; core < plan.usedCores; ++core)
+  for (uint32_t core = 0; core < plan.usedCores; ++core) {
     workers.emplace_back([&, core] {
       CpuAttnTest::Context context{core, barrier, regions};
       context.bankBegin = reinterpret_cast<uintptr_t>(bank.data());
@@ -244,38 +259,56 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
       outputWrites[core] = context.outputWrites;
       CpuAttnTest::context = nullptr;
     });
-  for (auto& worker : workers) worker.join();
-  if (error) std::rethrow_exception(error);
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
   if (path == Path::COOPERATIVE && plan.rowParallel) {
     for (size_t slot = 0; slot < scoreSlots; ++slot) {
       uint32_t writes = 0;
-      for (uint32_t core = 0; core < plan.usedCores; ++core) writes += scoreWriteCounts[core * scoreSlots + slot];
+      for (uint32_t core = 0; core < plan.usedCores; ++core) {
+        writes += scoreWriteCounts[core * scoreSlots + slot];
+      }
       const uint32_t residual = slot % (c.valid + 1);
-      const bool local = plan.tokenGroupSize != 0 &&
-          (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
+      const bool local = plan.tokenGroupSize != 0 && (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
       assert(writes == (local ? 0U : 1U));
     }
   }
   if (plan.rowParallel) {
     uint32_t totalWrites = 0;
-    for (auto count : outputWrites) totalWrites += count;
+    for (auto count : outputWrites) {
+      totalWrites += count;
+    }
     assert(totalWrites == c.tokens);
   }
   CheckPrecision(output, expectedOutput);
-  if (c.save) CheckPrecision(materialized, expectedMixture);
+  if (c.save) {
+    CheckPrecision(materialized, expectedMixture);
+  }
   for (size_t i = 0; i < elements; ++i) {
     assert(prefix[i].bits == prefixBefore[i].bits && addend[i].bits == addendBefore[i].bits);
-    if (c.add) assert(raw[i].bits == expectedRaw[i].bits);
+    if (c.add) {
+      assert(raw[i].bits == expectedRaw[i].bits);
+    }
   }
-  for (size_t i = 0; i < bank.size(); ++i) assert(bank[i].bits == expectedBank[i].bits);
-  for (size_t i = 0; i < guardFloats; ++i)
+  for (size_t i = 0; i < bank.size(); ++i) {
+    assert(bank[i].bits == expectedBank[i].bits);
+  }
+  for (size_t i = 0; i < guardFloats; ++i) {
     assert(std::isnan(workspace[i]) && std::isnan(workspace[workspace.size() - i - 1]));
+  }
   for (size_t i = guardFloats; i < workspace.size() - guardFloats; ++i) {
     const uint32_t residual = ((i - guardFloats) / 8) % (c.valid + 1);
     const bool local = plan.rowParallel && plan.tokenGroupSize != 0 &&
-        (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
-    if (local) assert(std::isnan(workspace[i]));
-    else assert(std::isfinite(workspace[i]));
+                       (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
+    if (local) {
+      assert(std::isnan(workspace[i]));
+    } else {
+      assert(std::isfinite(workspace[i]));
+    }
   }
 }
 }  // namespace
@@ -336,7 +369,9 @@ int main() {
       {1, 63, 1024, 64, true, true, true, true},
       {1, 127, 1024, 64, true, true, true, true},
   };
-  for (const auto& c : cases) Run(c);
+  for (const auto& c : cases) {
+    Run(c);
+  }
   Run({16, 4, 1537, 40, true, true, true, true}, Path::RESIDENT);
   Run({16, 64, 1537, 40, false, true, true, true}, Path::RELOAD);
   Run({16, 4, 7168, 40, true, true, false, false}, Path::RELOAD);

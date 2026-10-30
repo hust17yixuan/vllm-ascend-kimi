@@ -53,7 +53,9 @@ class Barrier {
     } else if (!cv_.wait_for(lock, std::chrono::seconds(15), [&] { return generation_ != generation || broken_; })) {
       throw std::runtime_error("Cooperative kernel barrier timed out");
     }
-    if (broken_) throw std::runtime_error("Another CPU kernel worker failed");
+    if (broken_) {
+      throw std::runtime_error("Another CPU kernel worker failed");
+    }
   }
   void Cancel() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -84,7 +86,8 @@ struct Context {
   uintptr_t bankBegin{0};
   uintptr_t bankEnd{0};
   uint32_t bankReads{0};
-  uintptr_t scoreBegin{0}, scoreEnd{0};
+  uintptr_t scoreBegin{0};
+  uintptr_t scoreEnd{0};
   uint32_t* scoreWriteCounts{nullptr};
 };
 // Thread-local fixture state exists only for one worker's kernel invocation.
@@ -103,20 +106,27 @@ enum class HardEvent { MTE3_V, MTE2_V, V_MTE3 };
 enum class MaskMode { COUNTER };
 enum { PIPE_V };
 struct CopyParams {
-  int a, b, c, d;
+  int a;
+  int b;
+  int c;
+  int d;
 };
 struct BrcbParams {
-  int a, b;
+  int a;
+  int b;
 };
 struct DataCopyExtParams {
   uint16_t blocks;
-  uint32_t bytes, srcStride, dstStride;
+  uint32_t bytes;
+  uint32_t srcStride;
+  uint32_t dstStride;
   uint8_t reserved;
 };
 template <typename T>
 struct DataCopyPadExtParams {
   bool pad;
-  uint8_t left, right;
+  uint8_t left;
+  uint8_t right;
   T value;
 };
 
@@ -160,11 +170,12 @@ struct TQue {
   std::deque<std::shared_ptr<CpuAttnTest::Storage>> queued;
   template <typename T>
   LocalTensor<T> AllocTensor() {
-    for (size_t i = 0; i < buffers.size(); ++i)
+    for (size_t i = 0; i < buffers.size(); ++i) {
       if (!allocated[i]) {
         allocated[i] = true;
         return {buffers[i], 0};
       }
+    }
     throw std::runtime_error("CPU queue exhausted");
   }
   template <typename T>
@@ -206,7 +217,9 @@ struct TPipe {
   template <QuePosition P, int N>
   void InitBuffer(TQue<P, N>& queue, uint32_t depth, uint32_t bytes) {
     assert(depth > 0 && bytes % 32 == 0);
-    for (uint32_t i = 0; i < depth; ++i) queue.buffers.push_back(std::make_shared<CpuAttnTest::Storage>(bytes));
+    for (uint32_t i = 0; i < depth; ++i) {
+      queue.buffers.push_back(std::make_shared<CpuAttnTest::Storage>(bytes));
+    }
     queue.allocated.resize(depth, false);
     ubBytes += depth * bytes;
   }
@@ -239,9 +252,13 @@ void DataCopyPad(LocalTensor<T> dst, GlobalTensor<T> src, DataCopyExtParams copy
   if (copy.bytes != 0) {
     const auto address = reinterpret_cast<uintptr_t>(&src.At(0));
     auto& context = *CpuAttnTest::context;
-    if (address >= context.bankBegin && address < context.bankEnd) ++context.bankReads;
+    if (address >= context.bankBegin && address < context.bankEnd) {
+      ++context.bankReads;
+    }
   }
-  for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) dst.At(i) = src.At(i);
+  for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) {
+    dst.At(i) = src.At(i);
+  }
 }
 template <typename T>
 void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams copy) {
@@ -249,49 +266,69 @@ void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, DataCopyExtParams copy
   if (copy.bytes != 0) {
     const auto address = reinterpret_cast<uintptr_t>(&dst.At(0));
     auto& context = *CpuAttnTest::context;
-    if (address >= context.outputBegin && address < context.outputEnd) ++context.outputWrites;
+    if (address >= context.outputBegin && address < context.outputEnd) {
+      ++context.outputWrites;
+    }
     if (address >= context.scoreBegin && address < context.scoreEnd) {
       assert(copy.bytes == 32 && (address - context.scoreBegin) % 32 == 0);
       ++context.scoreWriteCounts[(address - context.scoreBegin) / 32];
     }
   }
-  for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) dst.At(i) = src.At(i);
+  for (size_t i = 0; i < copy.bytes / sizeof(T); ++i) {
+    dst.At(i) = src.At(i);
+  }
 }
 template <typename T>
 void Copy(LocalTensor<T> dst, LocalTensor<T> src, uint64_t mask, uint8_t repeat, CopyParams params) {
   constexpr size_t blockElements = 32 / sizeof(T);
   assert(repeat > 0 && mask <= 256 / sizeof(T));
   assert(dst.offset % 32 == 0 && src.offset % 32 == 0);
-  for (size_t r = 0; r < repeat; ++r)
+  for (size_t r = 0; r < repeat; ++r) {
     for (size_t i = 0; i < mask; ++i) {
       const size_t dstIndex = (r * params.c + (i / blockElements) * params.a) * blockElements + i % blockElements;
       const size_t srcIndex = (r * params.d + (i / blockElements) * params.b) * blockElements + i % blockElements;
       dst.At(dstIndex) = src.At(srcIndex);
     }
+  }
 }
 template <typename T, typename U>
 void Cast(LocalTensor<T> dst, LocalTensor<U> src, RoundMode, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = static_cast<T>(src.At(i));
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = static_cast<T>(src.At(i));
+  }
 }
 template <typename T, typename U>
 void Duplicate(LocalTensor<T> dst, U value, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = static_cast<T>(value);
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = static_cast<T>(value);
+  }
 }
 inline void Mul(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = a.At(i) * b.At(i);
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = a.At(i) * b.At(i);
+  }
 }
 inline void Add(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = a.At(i) + b.At(i);
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = a.At(i) + b.At(i);
+  }
 }
 inline void Exp(LocalTensor<float> dst, LocalTensor<float> src, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = std::exp(src.At(i));
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = std::exp(src.At(i));
+  }
 }
 inline void Div(LocalTensor<float> dst, LocalTensor<float> a, LocalTensor<float> b, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = a.At(i) / b.At(i);
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = a.At(i) / b.At(i);
+  }
 }
 inline void Brcb(LocalTensor<float> dst, LocalTensor<float> src, uint8_t repeats, BrcbParams) {
-  for (size_t i = 0; i < repeats * 8U; ++i)
-    for (size_t j = 0; j < 8; ++j) dst.At(i * 8 + j) = src.At(i);
+  for (size_t i = 0; i < repeats * 8U; ++i) {
+    for (size_t j = 0; j < 8; ++j) {
+      dst.At(i * 8 + j) = src.At(i);
+    }
+  }
 }
 }  // namespace AscendC
 
@@ -302,10 +339,14 @@ constexpr uint32_t MOV_8 = 8;
 constexpr uint32_t ELEM_PER_REP_FP32 = 64, ELEM_PER_BLK_FP32 = 8, SCALAR_LOCAL_ELEMS = 8;
 inline void CopyMetaScalarToLocal(LocalTensor<float> dst, LocalTensor<float> src) { dst.At() = src.At(); }
 inline void CopyCompactFloatsUb(LocalTensor<float> dst, LocalTensor<float> src, uint32_t count) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) = src.At(i);
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = src.At(i);
+  }
 }
 inline void ClearFp32TailBlock(LocalTensor<float> row, uint32_t count) {
-  if (count % 8 != 0) Duplicate(row[count / 8 * 8], 0.0f, 8);
+  if (count % 8 != 0) {
+    Duplicate(row[count / 8 * 8], 0.0f, 8);
+  }
 }
 template <typename T>
 void CastRowToFp32CounterNoSetMask(LocalTensor<float> dst, LocalTensor<T> src) {
@@ -317,17 +358,25 @@ void ReduceHalf(LocalTensor<float> dst, LocalTensor<float> src, int32_t count) {
   uint32_t body = static_cast<uint32_t>(count);
   if (body > 64) {
     uint32_t power = 1;
-    while (power * 2 <= body) power *= 2;
+    while (power * 2 <= body) {
+      power *= 2;
+    }
     const uint32_t tail = body - power;
-    for (uint32_t i = 0; i < (tail + 7) / 8 * 8; ++i) src.At(i) = combine(src.At(i), src.At(power + i));
+    for (uint32_t i = 0; i < (tail + 7) / 8 * 8; ++i) {
+      src.At(i) = combine(src.At(i), src.At(power + i));
+    }
     body = power;
     while (body > 64) {
       body /= 2;
-      for (uint32_t i = 0; i < body; ++i) src.At(i) = combine(src.At(i), src.At(body + i));
+      for (uint32_t i = 0; i < body; ++i) {
+        src.At(i) = combine(src.At(i), src.At(body + i));
+      }
     }
   }
   float value = MAXIMUM ? -INFINITY : 0.0f;
-  for (uint32_t i = 0; i < body; ++i) value = combine(value, src.At(i));
+  for (uint32_t i = 0; i < body; ++i) {
+    value = combine(value, src.At(i));
+  }
   dst.At() = value;
 }
 inline void ReduceSumHalfInterval(LocalTensor<float> dst, LocalTensor<float> src, int32_t count) {
@@ -345,7 +394,9 @@ inline void BroadcastScalarMulTensor(LocalTensor<float> dst, LocalTensor<float> 
   Duplicate(duplicate, 0.0f, 8);
   duplicate.At() = scalar.At();
   Brcb(scratch, duplicate, 1, {1, MOV_8});
-  for (size_t i = 0; i < count; ++i) dst.At(i) = src.At(i) * scratch.At();
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) = src.At(i) * scratch.At();
+  }
 }
 inline void BroadcastCompactScores(LocalTensor<float> dst, LocalTensor<float> src, uint32_t alignedCount) {
   for (uint32_t done = 0; done < alignedCount / 8;) {
@@ -356,19 +407,27 @@ inline void BroadcastCompactScores(LocalTensor<float> dst, LocalTensor<float> sr
 }
 inline void BrcbScalarRow1(LocalTensor<float> dst, LocalTensor<float> scalar) { Brcb(dst, scalar, 1, {1, MOV_8}); }
 inline void SubLastDimRow1NoBrc(LocalTensor<float> dst, LocalTensor<float> src, LocalTensor<float> brc, int32_t count) {
-  for (int32_t i = 0; i < count; ++i) dst.At(i) = src.At(i) - brc.At();
+  for (int32_t i = 0; i < count; ++i) {
+    dst.At(i) = src.At(i) - brc.At();
+  }
 }
 inline void MulLastDimRow1NoBrc(LocalTensor<float> dst, LocalTensor<float> src, LocalTensor<float> brc, int32_t count) {
-  for (int32_t i = 0; i < count; ++i) dst.At(i) = src.At(i) * brc.At();
+  for (int32_t i = 0; i < count; ++i) {
+    dst.At(i) = src.At(i) * brc.At();
+  }
 }
 inline void MulAddRowByBrcBlock(LocalTensor<float> dst, LocalTensor<float> src, LocalTensor<float> brc, uint32_t count,
                                 uint32_t, bool = true) {
-  for (size_t i = 0; i < count; ++i) dst.At(i) += src.At(i) * brc.At();
+  for (size_t i = 0; i < count; ++i) {
+    dst.At(i) += src.At(i) * brc.At();
+  }
 }
 inline void SoftmaxSmallVec(LocalTensor<float> scores, uint32_t rows, uint32_t metaAlign, LocalTensor<float> scalar,
                             LocalTensor<float> scratch, LocalTensor<float> brc) {
   float maximum = -INFINITY;
-  for (uint32_t n = 0; n < rows; ++n) maximum = std::max(maximum, scores.At(n));
+  for (uint32_t n = 0; n < rows; ++n) {
+    maximum = std::max(maximum, scores.At(n));
+  }
   scalar.At() = maximum;
   BrcbScalarRow1(brc, scalar);
   float sum = 0;
@@ -376,7 +435,11 @@ inline void SoftmaxSmallVec(LocalTensor<float> scores, uint32_t rows, uint32_t m
     scratch.At(n) = std::exp(scores.At(n) - maximum);
     sum += scratch.At(n);
   }
-  for (uint32_t n = rows; n < metaAlign; ++n) scratch.At(n) = 0;
-  for (uint32_t n = 0; n < rows; ++n) scores.At(n) = scratch.At(n) / sum;
+  for (uint32_t n = rows; n < metaAlign; ++n) {
+    scratch.At(n) = 0;
+  }
+  for (uint32_t n = 0; n < rows; ++n) {
+    scores.At(n) = scratch.At(n) / sum;
+  }
 }
 }  // namespace AttnResFwd

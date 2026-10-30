@@ -10,7 +10,7 @@
 namespace AttnResFwd {
 
 // Whole-H token groups retain the output owner's original BF16 rows.
-// One-worker groups exchange no scores through GM and need no global barrier.
+// Host dispatch admits only groups with multiple score workers.
 template <typename D_IN>
 class AttnResFwdTokenGroup {
  public:
@@ -44,11 +44,10 @@ class AttnResFwdTokenGroup {
     workspace_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace));
 
     pipe_->InitBuffer(inQue_, 2, tileElems_ * sizeof(D_IN));
+    // Preserve the validated whole-row UB layout, including this reserved queue.
     pipe_->InitBuffer(outQue_, 1, tileElems_ * sizeof(D_IN));
-    if (groupSize_ > 1) {
-      pipe_->InitBuffer(statQue_, 1, FLOAT_BLOCK_ELEMS * sizeof(float));
-      pipe_->InitBuffer(metaQue_, 1, slotCount * FLOAT_BLOCK_ELEMS * sizeof(float));
-    }
+    pipe_->InitBuffer(statQue_, 1, FLOAT_BLOCK_ELEMS * sizeof(float));
+    pipe_->InitBuffer(metaQue_, 1, slotCount * FLOAT_BLOCK_ELEMS * sizeof(float));
     pipe_->InitBuffer(rowBf16Buf_, tileElems_ * sizeof(D_IN));
     // Preserve the established A2/A3 whole-row bank padding.
     const bool alignedPeriod =
@@ -89,7 +88,9 @@ class AttnResFwdTokenGroup {
     for (uint32_t position = lane; position < rows_; position += groupSize_) {
       const uint32_t residual = position == 0 ? tiling_->numBlocks : position - 1;
       ScoreRow(token, residual, lane == 0 ? scores_[residual] : scalar_);
-      if (lane != 0) WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+      if (lane != 0) {
+        WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+      }
     }
     // Prefix GM emission may overlap read-only scoring of its BF16 source.
     // Retire every pending write before cross-core readiness or output reuse.
@@ -97,17 +98,19 @@ class AttnResFwdTokenGroup {
       WaitForOutput();
       prefixWritePending_ = false;
     }
-    // The condition is common to every launched AIV. Local groups need no GM exchange.
-    if (groupSize_ > 1) SyncAll<true>();
-    if (lane == 0) FinishWholeRow(token, true, groupSize_ == 1);
+    // Every launched score worker participates in the readiness barrier.
+    SyncAll<true>();
+    if (lane == 0) {
+      FinishWholeRow(token, true);
+    }
   }
 
-  __aicore__ inline void FinishWholeRow(uint32_t token, bool cachedPrefix, bool localScores) {
+  __aicore__ inline void FinishWholeRow(uint32_t token, bool cachedPrefix) {
     outputToken_ = token;
     outputStart_ = 0;
     outputCount_ = hidden_;
     outputOffset_ = static_cast<uint64_t>(token) * hidden_;
-    if (!localScores) ReadScores();
+    ReadScores();
     Softmax();
     // The group leader retains prefix and its cached original candidate rows.
     WeightedOutput(cachedPrefix);
@@ -141,13 +144,17 @@ class AttnResFwdTokenGroup {
   }
 
   __aicore__ inline bool IsCachedOutput(uint32_t residual, bool cachedPrefix) {
-    if (residual == tiling_->numBlocks) return cachedPrefix;
+    if (residual == tiling_->numBlocks) {
+      return cachedPrefix;
+    }
     return cachedRows_ != 0 && groupSize_ != 0 && (residual + 1) % groupSize_ == 0 &&
            (residual + 1) / groupSize_ <= cachedRows_;
   }
 
   __aicore__ inline LocalTensor<D_IN> CachedOutputRow(uint32_t residual) {
-    if (residual == tiling_->numBlocks) return rowBf16_;
+    if (residual == tiling_->numBlocks) {
+      return rowBf16_;
+    }
     return cachedRowsData_[((residual + 1) / groupSize_ - 1) * tileElems_];
   }
 
@@ -261,7 +268,9 @@ class AttnResFwdTokenGroup {
       const bool retained = RetainCandidate(residual);
       auto in = retained ? ReadRetainedCandidate(offset, residual, count) : ReadRow(bank_, offset, count);
       CastToFloat(row_, in, count);
-      if (!retained) inQue_.FreeTensor(in);
+      if (!retained) {
+        inQue_.FreeTensor(in);
+      }
     }
   }
 
@@ -376,8 +385,12 @@ class AttnResFwdTokenGroup {
     Duplicate(acc_, 0.0f, Align(outputCount_, FLOAT_BLOCK_ELEMS));
     PipeBarrier<PIPE_V>();
     uint32_t next = 0;
-    while (next < rows_ && IsCachedOutput(next, cachedPrefix)) ++next;
-    if (next < rows_) EnqueueOutputRow(next++);
+    while (next < rows_ && IsCachedOutput(next, cachedPrefix)) {
+      ++next;
+    }
+    if (next < rows_) {
+      EnqueueOutputRow(next++);
+    }
     SetMaskCount();
     SetVectorMask<float, MaskMode::COUNTER>(outputCount_);
     for (uint32_t n = 0; n < rows_; ++n) {
@@ -386,8 +399,12 @@ class AttnResFwdTokenGroup {
       // At most one row is queued, with two physical buffers. The current
       // buffer remains owned until Cast finishes; the next copy uses the other.
       if (!residentRow) {
-        while (next < rows_ && IsCachedOutput(next, cachedPrefix)) ++next;
-        if (next < rows_) EnqueueOutputRow(next++);
+        while (next < rows_ && IsCachedOutput(next, cachedPrefix)) {
+          ++next;
+        }
+        if (next < rows_) {
+          EnqueueOutputRow(next++);
+        }
       }
       CastRowToFp32CounterNoSetMask(row_, in);
       PipeBarrier<PIPE_V>();

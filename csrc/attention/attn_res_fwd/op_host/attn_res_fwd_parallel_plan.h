@@ -12,11 +12,9 @@ namespace AttnResFwd {
 
 constexpr uint32_t COOPERATIVE_CORE_GAIN = 2;
 constexpr uint32_t COOPERATIVE_MIN_HIDDEN = 512;
-// At low token occupancy, retain cross-core scoring to expose parallel work.
-// Higher occupancy needs scoring savings to amortize duplicate weight inputs.
+// Above quarter-device token occupancy, use uniform multi-worker token groups.
+// Lower occupancy may use global row scheduling to shorten the scoring waves.
 constexpr uint32_t COOPERATIVE_LOW_TOKEN_OCCUPANCY = 4;
-// Projection and norm gamma are two full BF16 weight rows per score worker.
-constexpr uint32_t COOPERATIVE_SCORE_WEIGHT_INPUT_ROWS = 2;
 constexpr uint32_t COOPERATIVE_MAX_OUTPUT_SPLITS = 8;
 constexpr uint32_t COOPERATIVE_MAX_SCORE_SPLITS = 32;
 constexpr uint32_t COOPERATIVE_MAX_ROWS = 128;
@@ -24,6 +22,12 @@ constexpr uint32_t COOPERATIVE_HIDDEN_ALIGN = TILING_HIDDEN_ALIGNMENT;
 constexpr uint32_t COOPERATIVE_SLOT_BYTES = 32;
 constexpr uint32_t COOPERATIVE_FLOAT_BLOCK = COOPERATIVE_SLOT_BYTES / sizeof(float);
 constexpr uint32_t COOPERATIVE_UB_ALLOWANCE = 32 * 1024;
+// Whole H: two inputs, one reserved output queue and one reusable BF16 row.
+// Split H: one input, one output queue and one reusable BF16 row.
+constexpr uint32_t COOPERATIVE_WHOLE_B16_ROWS = 4;
+constexpr uint32_t COOPERATIVE_SPLIT_B16_ROWS = 3;
+constexpr uint32_t COOPERATIVE_FP32_ROWS = 3;  // score weight, current row, accumulator.
+constexpr uint32_t COOPERATIVE_SCALAR_SLOTS = 2;
 
 struct ParallelPlan {
   uint32_t usedCores{0};
@@ -52,61 +56,19 @@ inline uint64_t RowParallelUbBytes(uint32_t rows, uint64_t tile, bool regBase = 
   const uint64_t slots = std::max<uint64_t>(metaAlign, rows);
   const uint32_t rowPadding =
       !regBase && tile * sizeof(float) % COOPERATIVE_UB_ADDRESS_PERIOD_BYTES == 0 ? COOPERATIVE_ROW_PADDING_BYTES : 0;
-  return tile * (4 * sizeof(uint16_t) + 3 * sizeof(float)) +
+  return tile * (COOPERATIVE_WHOLE_B16_ROWS * sizeof(uint16_t) + COOPERATIVE_FP32_ROWS * sizeof(float)) +
          (2 * metaElems + metaAlign * COOPERATIVE_FLOAT_BLOCK + slots * COOPERATIVE_FLOAT_BLOCK +
-          2 * COOPERATIVE_FLOAT_BLOCK) *
+          COOPERATIVE_SCALAR_SLOTS * COOPERATIVE_FLOAT_BLOCK) *
              sizeof(float) +
          COOPERATIVE_SLOT_BYTES + COOPERATIVE_UB_ALLOWANCE + rowPadding;
 }
 
-// Conservative admission proxy, not a hardware latency prediction. Candidate and
-// weight rows have the same H and BF16 width, so their row-byte factors cancel.
-// Saved row units describe a shorter critical path, not fewer candidate reads.
-// At high occupancy require positive savings beyond duplicate weight-row reads;
-// equality leaves no margin for readiness synchronization and stays token-local.
-inline bool HasAmortizedScoreSavings(uint32_t tokens, uint32_t rows, uint32_t availableCores, uint32_t scoreWorkers,
-                                     uint64_t scoreWaves) {
-  if (tokens == 0 || availableCores == 0 || scoreWorkers < tokens || scoreWorkers > availableCores || scoreWaves == 0 ||
-      scoreWaves >= rows) {
-    return false;
-  }
-  if (tokens <= availableCores / COOPERATIVE_LOW_TOKEN_OCCUPANCY) return true;
-  const uint64_t savedScoreRows = static_cast<uint64_t>(tokens) * (rows - scoreWaves);
-  const uint64_t duplicateWeightRows =
-      static_cast<uint64_t>(COOPERATIVE_SCORE_WEIGHT_INPUT_ROWS) * (scoreWorkers - tokens);
-  return savedScoreRows > duplicateWeightRows;
-}
-
-inline bool HasRowParallelScoreSavings(uint32_t tokens, uint32_t rows, uint32_t cores) {
-  if (cores == 0 || tokens == 0 || rows < 2) return false;
-  const uint64_t tasks = static_cast<uint64_t>(tokens) * rows;
-  const uint32_t workers = static_cast<uint32_t>(std::min<uint64_t>(cores, tasks));
-  const uint64_t scoreWaves = (tasks + workers - 1) / workers;
-  return HasAmortizedScoreSavings(tokens, rows, cores, workers, scoreWaves);
-}
-
 // A5 emits the reusable BF16 row directly, so token groups need no output queue.
-// A one-worker group also skips the GM score queues.
-inline uint64_t TokenGroupUbBytes(uint32_t rows, uint64_t tile, bool regBase, uint32_t group) {
-  if (!regBase) return RowParallelUbBytes(rows, tile, regBase);
-  uint64_t bytes = RowParallelUbBytes(rows, tile, regBase) - tile * sizeof(uint16_t);
-  if (group == 1) {
-    const uint64_t metaAlign =
-        (static_cast<uint64_t>(rows) + COOPERATIVE_FLOAT_BLOCK - 1) / COOPERATIVE_FLOAT_BLOCK * COOPERATIVE_FLOAT_BLOCK;
-    bytes -= (metaAlign + 1) * COOPERATIVE_SLOT_BYTES;
+inline uint64_t TokenGroupUbBytes(uint32_t rows, uint64_t tile, bool regBase) {
+  if (!regBase) {
+    return RowParallelUbBytes(rows, tile, regBase);
   }
-  return bytes;
-}
-
-// Called only after the conservative whole-row budget fits UB.
-inline ParallelPlan MakeLocalRowPlan(uint32_t tokens, uint32_t rows, uint64_t tile, uint64_t ubBytes, bool regBase) {
-  ParallelPlan plan;
-  plan.usedCores = tokens;
-  plan.outputSplits = plan.scoreSplits = plan.rowParallel = plan.tokenGroupSize = 1;
-  plan.tileElems = static_cast<uint32_t>(tile);
-  const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, tile, regBase, 1);
-  plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(rows - 1, spare / (tile * sizeof(uint16_t))));
-  return plan;
+  return RowParallelUbBytes(rows, tile, regBase) - tile * sizeof(uint16_t);
 }
 
 // Only choose cooperation when token parallelism uses at most half the AIVs.
@@ -122,71 +84,26 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
   const uint64_t wholeTile = (static_cast<uint64_t>(hidden) + COOPERATIVE_HIDDEN_ALIGN - 1) / COOPERATIVE_HIDDEN_ALIGN *
                              COOPERATIVE_HIDDEN_ALIGN;
   if (RowParallelUbBytes(rows, wholeTile, regBase) <= ubBytes) {
-    // Experimental uniform groups, sized by cores and critical scoring waves.
-    if (tokens > cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY) {
-      const uint32_t maxGroup = std::min(rows, cores / tokens);
-      const uint32_t waves = (rows + maxGroup - 1) / maxGroup;
-      const uint32_t group = (rows + waves - 1) / waves;
-      plan.usedCores = tokens * group;
-      plan.outputSplits = plan.scoreSplits = plan.rowParallel = 1;
-      plan.tokenGroupSize = group;
-      plan.tileElems = static_cast<uint32_t>(wholeTile);
-      const uint32_t ownedRows = (rows + group - 1) / group;
-      const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, wholeTile, regBase, group);
-      plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(ownedRows - 1, spare / (wholeTile * sizeof(uint16_t))));
-      plan.workspaceBytes = static_cast<uint64_t>(tokens) * rows * COOPERATIVE_SLOT_BYTES;
-      return plan;
-    }
-    // A2/A3 high-occupancy groups retain global scheduling. If even the global
-    // plan cannot amortize its worker loads, use the legacy token path.
-    if (!regBase && !HasRowParallelScoreSavings(tokens, rows, cores)) {
-      return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
-    }
     const uint32_t maxGroup = std::min(rows, cores / tokens);
     const uint32_t groupWaves = (rows + maxGroup - 1) / maxGroup;
+    // Use the smallest uniform group with the same critical score-row count.
+    const uint32_t group = (rows + groupWaves - 1) / groupWaves;
+    const uint64_t globalCores = std::min<uint64_t>(cores, rowTasks);
     const uint64_t globalWaves = (rowTasks + cores - 1) / cores;
-    if (groupWaves <= globalWaves) {
-      // Use the smallest uniform group with the same critical score-row count.
-      uint32_t group = (rows + groupWaves - 1) / groupWaves;
-      // At high token occupancy, two duplicated weight rows per extra worker
-      // must be amortized by enough scoring rows saved; otherwise stay local.
-      const bool occupied = tokens > cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY;
-      if (occupied && (groupWaves == 1 || rows - groupWaves < COOPERATIVE_SCORE_WEIGHT_INPUT_ROWS * (group - 1)))
-        group = 1;
-      // One worker per candidate already uses the original optimal schedule.
-      if (group < rows) {
-        plan.tokenGroupSize = group;
-        const uint32_t ownedRows = (rows + group - 1) / group;
-        const uint64_t rowBytes = wholeTile * sizeof(uint16_t);
-        const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, wholeTile, regBase, group);
-        plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(ownedRows - 1, spare / rowBytes));
-        // Keep global scheduling unless grouping actually saves worker loads.
-        // A2/A3 high-occupancy multi-worker groups did not amortize their barrier.
-        // Local execution needs at least half the candidate rows available in UB.
-        const uint64_t globalCores = std::min<uint64_t>(cores, rowTasks);
-        const bool worthwhile =
-            group == 1 ? (plan.cachedRows + 1) * 2 >= rows : tokens * group < globalCores && (!occupied || regBase);
-        if (!worthwhile) {
-          plan.tokenGroupSize = 0;
-          plan.cachedRows = 0;
-          if (!HasRowParallelScoreSavings(tokens, rows, cores))
-            return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
-        }
-      }
-    } else if (!HasRowParallelScoreSavings(tokens, rows, cores)) {
-      return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
+    const bool occupied = tokens > cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY;
+    // Low-occupancy groups must save worker loads without adding a score wave.
+    if (occupied || (groupWaves <= globalWaves && tokens * group < globalCores)) {
+      plan.tokenGroupSize = group;
+      const uint32_t ownedRows = (rows + group - 1) / group;
+      const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, wholeTile, regBase);
+      plan.cachedRows =
+          static_cast<uint32_t>(std::min<uint64_t>(ownedRows - 1, spare / (wholeTile * sizeof(uint16_t))));
     }
-    plan.usedCores = plan.tokenGroupSize != 0 ? tokens * plan.tokenGroupSize
-                                              : static_cast<uint32_t>(std::min<uint64_t>(cores, rowTasks));
-    const uint64_t scoreWaves = plan.tokenGroupSize > 1 ? (rows + plan.tokenGroupSize - 1) / plan.tokenGroupSize
-                                                        : (rowTasks + plan.usedCores - 1) / plan.usedCores;
-    if (plan.tokenGroupSize != 1 && !HasAmortizedScoreSavings(tokens, rows, cores, plan.usedCores, scoreWaves)) {
-      return MakeLocalRowPlan(tokens, rows, wholeTile, ubBytes, regBase);
-    }
+    plan.usedCores = plan.tokenGroupSize != 0 ? tokens * plan.tokenGroupSize : static_cast<uint32_t>(globalCores);
     plan.scoreSplits = 1;
     plan.outputSplits = 1;
     plan.tileElems = static_cast<uint32_t>(wholeTile);
-    plan.workspaceBytes = plan.tokenGroupSize == 1 ? 0 : rowTasks * COOPERATIVE_SLOT_BYTES;
+    plan.workspaceBytes = rowTasks * COOPERATIVE_SLOT_BYTES;
     plan.rowParallel = 1;
     return plan;
   }
@@ -212,11 +129,12 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
                 : std::max<uint64_t>(metaAlign, COOPERATIVE_HIDDEN_ALIGN);
     const uint64_t slotCount =
         std::max({metaAlign, static_cast<uint64_t>(rows) * scoreSplits, static_cast<uint64_t>(outputSplits)});
-    const uint64_t requiredUb = tileElems * (3 * sizeof(uint16_t) + 3 * sizeof(float)) +
-                                (2 * metaElems + metaAlign * COOPERATIVE_FLOAT_BLOCK +
-                                 slotCount * COOPERATIVE_FLOAT_BLOCK + 2 * COOPERATIVE_FLOAT_BLOCK) *
-                                    sizeof(float) +
-                                COOPERATIVE_SLOT_BYTES + COOPERATIVE_UB_ALLOWANCE;
+    const uint64_t requiredUb =
+        tileElems * (COOPERATIVE_SPLIT_B16_ROWS * sizeof(uint16_t) + COOPERATIVE_FP32_ROWS * sizeof(float)) +
+        (2 * metaElems + metaAlign * COOPERATIVE_FLOAT_BLOCK + slotCount * COOPERATIVE_FLOAT_BLOCK +
+         COOPERATIVE_SCALAR_SLOTS * COOPERATIVE_FLOAT_BLOCK) *
+            sizeof(float) +
+        COOPERATIVE_SLOT_BYTES + COOPERATIVE_UB_ALLOWANCE;
     if (requiredUb > ubBytes) {
       continue;
     }

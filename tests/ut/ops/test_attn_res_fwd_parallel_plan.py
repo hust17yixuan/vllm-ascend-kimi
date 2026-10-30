@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compile and exercise the real host planner without CANN or an NPU.
 
 These checks establish task coverage, H ownership, workspace bounds and fallback
@@ -269,13 +270,18 @@ int main() {
         }
         assert(RowParallelUbBytes(rows, tile, regBase) <= ub);
         assert(p.scoreSplits == 1 && p.outputSplits == 1);
+        assert(ShouldUseCooperativeKernel(p) && p.tokenGroupSize != 1);
         const uint64_t tasks = uint64_t(tokens) * rows;
         if (p.tokenGroupSize) {
             assert(p.usedCores == tokens * p.tokenGroupSize);
             assert(p.cachedRows < (rows + p.tokenGroupSize - 1) / p.tokenGroupSize);
-            assert(TokenGroupUbBytes(rows, tile, regBase, p.tokenGroupSize) + uint64_t(p.cachedRows) * tile * 2 <= ub);
+            assert(TokenGroupUbBytes(rows, tile, regBase) + uint64_t(p.cachedRows) * tile * 2 <= ub);
             if (p.tokenGroupSize > 1 && tokens <= cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY)
                 assert((rows + p.tokenGroupSize - 1) / p.tokenGroupSize == (tasks + cores - 1) / cores);
+            // Removing a worker must increase the critical score-wave count;
+            // otherwise the group pays for a redundant worker.
+            const auto waves = (rows + p.tokenGroupSize - 1) / p.tokenGroupSize;
+            assert((rows + p.tokenGroupSize - 2) / (p.tokenGroupSize - 1) > waves);
         } else {
             assert(p.usedCores == std::min<uint64_t>(cores, tasks));
             assert(!p.cachedRows);
@@ -352,18 +358,10 @@ int main() {
     }
     assert(!ShouldUseCooperativeKernel(ParallelPlan{}));
     // Equality between saved score rows and duplicate weight rows is declined.
-    assert(!HasAmortizedScoreSavings(16, 6, 40, 40, 3));
-    assert(HasAmortizedScoreSavings(16, 7, 40, 40, 3));
-    assert(!HasAmortizedScoreSavings(16, 6, 56, 48, 2));
-    assert(HasAmortizedScoreSavings(16, 8, 56, 48, 3));
-    assert(HasAmortizedScoreSavings(8, 2, 40, 16, 1));
-    assert(!HasAmortizedScoreSavings(0, 2, 40, 16, 1));
-    assert(!HasAmortizedScoreSavings(16, 2, 40, 8, 1));
-    assert(!HasAmortizedScoreSavings(16, 2, 40, 16, 2));
     auto group = MakeParallelPlan(16, 8, 7168, 56, 192*1024, true, true, true);
     assert(group.usedCores == 48 && group.tokenGroupSize == 3 && group.cachedRows == 2);
-    auto local = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
-    assert(local.usedCores == 48 && local.tokenGroupSize == 3 && local.cachedRows == 0);
+    auto threeRows = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
+    assert(threeRows.usedCores == 48 && threeRows.tokenGroupSize == 3 && threeRows.cachedRows == 0);
     assert(MakeParallelPlan(1, 9, 32768, 40, 192*1024, true, true).scoreSplits > 1);
     auto large = MakeParallelPlan(4, 9, 32768, 40, 192*1024, true, true);
     assert(large.usedCores && uint64_t(4*9) * large.scoreSplits > large.usedCores);

@@ -7,7 +7,7 @@ BF16、H7168、B1/4/8/16、N1到8的目标混合用例全部使用新 kernel 沿
 不再回退到旧 kernel 或单 worker token 打分。核组大小由候选行数、可用核数和 UB 预算计算；
 输出仍由每个 token 的一个核处理完整 H，并保留一次就绪同步。
 
-输出 owner 的自身分数保留在 UB，只读取其他 worker 的分数；prefix 写回与打分重叠，
+Token 核组路径中，输出 owner 的自身分数保留在 UB，只读取其他 worker 的分数；prefix 写回与打分重叠，
 在就绪同步前保证写回完成。A2 另在融合加法时重叠读取 addend，省去一次中间 BF16 拷贝。
 未改变计算顺序或两处 BF16 舍入边界。A2 小 N 相对正式 PR 仍有性能退化，继续保留新路径优化。
 历史测量描述其对应冻结版本；最新四轮复测见本文末尾，不混用不同版本的性能数据。
@@ -89,16 +89,14 @@ leader 保留原始 BF16 prefix，并按 UB 余量缓存本核负责的历史候
 
 - 多 worker 组各自打分，leader 的自身分数保留在 UB，其他 worker 写独占 score 槽。
   全体 AIV 执行一次就绪同步，leader 只读取远端分数，再完成 softmax、完整 H 加权和输出 RMSNorm。
-- 规划结果为单 worker 组时，Host 拒绝该协作计划，转入原有的 `RESIDENT/RELOAD` 选择逻辑。
-  这种执行方式统一称为“单核 token 模式”，由老 kernel 按 token 分核。
 - 本轮高 token 占用的完整行方案直接采用多 worker 核组，不再使用先前的收益准入门槛。
   没有具体 B/N 白名单；不满足协作框架条件的其他场景仍保留原路径。
 
-A5 的 UB 预算计入实际分配：直接从 `rowBf16_` 搬出，不分配未使用的输出队列；
-单 worker 组也不分配 GM 分数队列。余量用于缓存更多 BF16 候选行。
+A5 的 UB 预算计入实际分配：直接从 `rowBf16_` 搬出，不分配输出队列；
+核组均分配 GM 分数队列，余量用于缓存更多 BF16 候选行。
 核组 leader 按 UB 余量缓存候选行，输出仍由一个 owner 完成完整 H。
-源码保留上一版单核 token 核组的对照实现，但当前 Host 不再发射 `groupSize=1` 的40040，
-因此其四路完整驻留寄存器累加不属于当前默认执行路径。老 kernel 的最新优化见本文末尾。
+当前 Host 不发射 `groupSize=1` 的40040，旧单 worker 对照分支及其专用累加 helper 已删除。
+目标矩阵之外的老 kernel 仍采用单核 token 模式，相关历史优化见本文末尾。
 
 完整行结果在 `V_MTE3` 事件后直接 `DataCopyPad` 写 GM，等待 `MTE3_V` 再复用。
 A2/A3 另有 UB 地址 padding、循环外 Counter mask、BF16 多 repeat Copy 和归约尾块初始化；

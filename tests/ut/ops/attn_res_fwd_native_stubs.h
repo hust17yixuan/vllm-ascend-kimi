@@ -36,8 +36,11 @@ struct aclTensor {
   op::DataType GetDataType() const { return dtype; }
   void SetOriginalShape(const TestShape&) const {}
   bool IsEmpty() const {
-    for (auto dim : shape.dims)
-      if (dim == 0) return true;
+    for (auto dim : shape.dims) {
+      if (dim == 0) {
+        return true;
+      }
+    }
     return false;
   }
 };

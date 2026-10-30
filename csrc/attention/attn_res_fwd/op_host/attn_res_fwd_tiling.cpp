@@ -451,7 +451,8 @@ ge::graphStatus AttnResFwdTiling::GetNormEps()
     OP_CHECK_IF(attrs == nullptr, OP_LOGE(context_->GetNodeName(), "attrs is null"), return ge::GRAPH_FAILED);
     const float *normEpsPtr = attrs->GetAttrPointer<float>(ATTR_NORM_EPS_INDEX);
     tilingData_.normEps = (normEpsPtr != nullptr) ? *normEpsPtr : 1e-5f;
-    OP_CHECK_IF(!AttnResFwd::IsValidNormEpsilon(tilingData_.normEps), OP_LOGE(context_->GetNodeName(), "norm_eps must be finite and > 0"),
+    OP_CHECK_IF(!AttnResFwd::IsValidNormEpsilon(tilingData_.normEps),
+                OP_LOGE(context_->GetNodeName(), "norm_eps must be finite and > 0"),
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
