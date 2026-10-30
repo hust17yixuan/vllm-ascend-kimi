@@ -109,6 +109,8 @@ class AscendSFAIndexerMetadata:
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
+    # Shared verbatim by the A5 metadata producer and QLI consumer.
+    qli_dcp_args: dict[str, Any] | None = None
     # Includes the leading zero; shared by every layer in this metadata group.
     query_start_loc: torch.Tensor | None = None
     # V2's deferred producer fills this before the first indexer consumes it.
@@ -549,6 +551,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             id(indexer_metadata),
             id(query_start_loc),
             id(seq_lens),
+            id(indexer_metadata.qli_dcp_args),
             id(indexer_metadata.seq_lens),
             self.n_head,
             self.head_dim,
@@ -559,7 +562,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if cached is None or cached[0] == owner:
             cu_seqlens_q = query_start_loc.to(torch.int32)
             seqused_k = seq_lens.to(torch.int32)
-            dcp_kwargs = {}
+            dcp_kwargs = indexer_metadata.qli_dcp_args or {}
             if uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
                 group = get_dcp_group()
                 dcp_kwargs = dict(
@@ -769,7 +772,21 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
-            if uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            if indexer_metadata.qli_dcp_args is not None:
+                indices, scores = DeviceOperator.indexer_select_dcp_candidates(
+                    q_li.view(*q_li_shape_ori),
+                    weights,
+                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
+                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                    indexer_metadata.block_table,
+                    cu_seqlens_q,
+                    seqused_k,
+                    q_li_scale,
+                    qli_metadata=qli_metadata,
+                    topk=self.topk_tokens,
+                    **indexer_metadata.qli_dcp_args,
+                )
+            elif uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
                     weights,
@@ -900,6 +917,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     max_num_reqs * (spec_tokens + 1) + 1,
                 )
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
+        self.use_native_dcp_qli = self.use_sharded_dcp and DeviceOperator.native_dcp_indexer
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
         if not self.use_dcp:
             return
@@ -1278,7 +1296,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         def build_qli_metadata() -> None:
             metadata.query_start_loc = query_start_loc.to(torch.int32)
             metadata.actual_seq_lengths_key = actual_seq_lengths_key.to(torch.int32)
-            dcp_kwargs = {}
+            dcp_kwargs = metadata.qli_dcp_args or {}
             if uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
                 group = get_dcp_group()
                 dcp_kwargs = dict(
@@ -1438,6 +1456,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         actual_seq_lengths_key = seq_lens
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
+        qli_dcp_args = None
         if self.use_sharded_dcp:
             from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, build_local_lengths
 
@@ -1449,12 +1468,26 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     torch.empty(
                         self.vllm_config.scheduler_config.max_num_seqs + 1, dtype=torch.int32, device=self.device
                     ),
-                    torch.empty((self._slot_capacity, 1), dtype=torch.int32, device=self.device),
+                    torch.empty(
+                        (0 if self.use_native_dcp_qli else self._slot_capacity, 1),
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
                 )
                 self._sharded_seq_buffers[buffer_key] = buffers
             key_buffer, visible_buffer = buffers
             actual_seq_lengths_key = key_buffer[:num_reqs]
-            if uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            if self.use_native_dcp_qli:
+                build_local_key_lengths(
+                    seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
+                )
+                qli_dcp_args = dict(
+                    global_seq_lens=seq_lens.to(torch.int32),
+                    cp_world=group.world_size,
+                    cp_rank=group.rank_in_group,
+                    cp_interleave=interleave,
+                )
+            elif uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
                 build_local_key_lengths(
                     seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
                 )
@@ -1513,6 +1546,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
             local_visible_lengths=local_visible,
+            qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
         )
         if self._device_metadata_enabled:
