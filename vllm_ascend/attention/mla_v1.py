@@ -670,7 +670,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 # Decode rows lead the local positions, so a decode-only batch
                 # can refresh the graph-stable RoPE buffer that decode uses.
                 metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
-                    common_attn_metadata.positions.long(), use_cache=self.num_prefills == 0
+                    common_attn_metadata.positions.long(),
+                    use_cache=self.num_prefills == 0,
+                    use_rope=self.use_mla_rope,
                 )
         return metadata
 
