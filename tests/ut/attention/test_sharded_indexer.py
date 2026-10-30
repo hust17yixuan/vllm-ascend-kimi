@@ -10,6 +10,7 @@ import torch
 
 from vllm_ascend.attention.context_parallel.sharded_indexer import (
     distributed_topk,
+    gathered_candidate_row_tile,
     local_to_global,
     local_visible_lengths,
     merge_topk_candidates,
@@ -132,14 +133,18 @@ def test_local_merge_propagates_triton_failure(local_selector):
 
 @pytest.fixture
 def packed_candidate_ops(local_selector):
-    def pack(indices, scores, world, rank, interleave):
+    def pack(indices, scores, world, rank, interleave, *, sort_candidates=False):
         ids = local_to_global(indices, world, rank, interleave)
         valid = (ids >= 0) & torch.isfinite(scores)
         return torch.stack(
-            (torch.where(valid, ids, -1)[:, 0], torch.where(valid, scores, -torch.inf)[:, 0].view(torch.int32)), -1
+            (
+                torch.where(valid, ids, -1)[:, 0],
+                torch.where(valid, scores.float(), -torch.inf)[:, 0].view(torch.int32),
+            ),
+            -1,
         )
 
-    def merge(packed, rows, world, topk, *, local_rank, interleave, out):
+    def merge(packed, rows, world, topk, *, local_rank, interleave, out, presorted=False):
         candidates = packed.view(world, rows, -1, 2).permute(1, 0, 2, 3).reshape(rows, 1, -1, 2)
         ids = candidates[..., 0]
         scores = candidates[..., 1].contiguous().view(torch.float32)
@@ -149,12 +154,13 @@ def packed_candidate_ops(local_selector):
         return out
 
     module = sys.modules["vllm_ascend.ops.triton.sharded_indexer"]
+    module.MAX_FUSED_TOPK = 2048
     module.pack_local_candidates = Mock(side_effect=pack)
     module.merge_packed_candidates = Mock(side_effect=merge)
     return module
 
 
-@pytest.mark.parametrize("rows", [0, 1, 16, 17, 64, 65, 129])
+@pytest.mark.parametrize("rows", [0, 1, 16, 17, 64, 65, 128, 129, 256])
 @pytest.mark.parametrize("return_local", [False, True])
 def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_local, packed_candidate_ops):
     world, topk, interleave = 2, 7, 128
@@ -188,9 +194,48 @@ def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_lo
             else local_to_global(indices, world, 0, interleave)
         )
         assert torch.equal(actual, expected)
-        assert calls == [min(64, rows - start) for start in range(0, rows, 64)]
-    assert packed_candidate_ops.pack_local_candidates.call_count == world * ((rows + 63) // 64)
-    assert packed_candidate_ops.merge_packed_candidates.call_count == world * ((rows + 63) // 64)
+        assert calls == ([rows] if rows else [])
+    assert packed_candidate_ops.pack_local_candidates.call_count == world * bool(rows)
+    assert packed_candidate_ops.merge_packed_candidates.call_count == world * bool(rows)
+    if rows:
+        assert (
+            packed_candidate_ops.pack_local_candidates.call_args.kwargs["sort_candidates"]
+            == packed_candidate_ops.merge_packed_candidates.call_args.kwargs["presorted"]
+        )
+
+
+@pytest.mark.parametrize("rows", [0, 1, 128, 256, 2048, 2049])
+def test_decode_ceiling_and_long_batch_budget(rows):
+    tile = gathered_candidate_row_tile(rows, 8, 2048)
+    assert tile == (2048 if rows else 0)
+
+
+@pytest.mark.parametrize("return_local", [False, True])
+def test_distributed_output_tiles_across_budget_boundary(monkeypatch, return_local, packed_candidate_ops):
+    import vllm_ascend.attention.context_parallel.sharded_indexer as module
+
+    # Keep PR35's guaranteed 256-row floor; force the first split at row 256.
+    rows, world, topk, interleave = 257, 2, 7, 128
+    monkeypatch.setattr(module, "MAX_GATHERED_CANDIDATE_BYTES", 32 * world * topk * module.PACKED_PAIR_BYTES)
+    indices = torch.arange(topk, dtype=torch.int32)[None, None].expand(rows, 1, -1)
+    scores = torch.ones_like(indices, dtype=torch.bfloat16)
+    calls = []
+
+    def all_gather(packed, dim):
+        calls.append(packed.shape[0])
+        n = packed.shape[0]
+        return torch.cat(
+            [
+                packed_candidate_ops.pack_local_candidates.side_effect(indices[:n], scores[:n], world, r, interleave)
+                for r in range(world)
+            ],
+            0,
+        )
+
+    group = SimpleNamespace(world_size=world, rank_in_group=0, all_gather=all_gather)
+    actual = distributed_topk(indices, scores, group, topk, interleave, return_local=return_local)
+    assert calls == [256, 1]
+    assert torch.equal(actual, indices)
 
 
 @pytest.mark.parametrize(

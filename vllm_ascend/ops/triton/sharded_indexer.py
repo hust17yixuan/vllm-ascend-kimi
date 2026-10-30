@@ -6,13 +6,20 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.sparse_index_remap import _a5_sort
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+# Bound the paired-sort live set to the Kimi Top-K shape.
+MAX_FUSED_TOPK = 2048
+PACK_ROWS_PER_PROGRAM = 8
+PACK_COL_BLOCK = 256
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _pack_candidates(
     indices,
     scores,
     packed,
+    ROWS,
     index_row_stride: tl.constexpr,
     score_row_stride: tl.constexpr,
     index_col_stride: tl.constexpr,
@@ -22,19 +29,35 @@ def _pack_candidates(
     RANK: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ROWS_PER_PROGRAM: tl.constexpr,
+    SORT_LOG2: tl.constexpr = 0,
 ):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    local = tl.load(indices + row * index_row_stride + col * index_col_stride, col < K, -1)
-    score = tl.load(scores + row * score_row_stride + col * score_col_stride, col < K, -float("inf")).to(tl.float32)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
+    lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
+    row = tl.program_id(0) * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)[:, None]
+    mask = (col < K) & (row < ROWS)
+    local = tl.load(indices + row * index_row_stride + col * index_col_stride, mask, -1)
+    # A5 exposes its native BF16 comparator; A3 already produces FP32.
+    score = tl.load(scores + row * score_row_stride + col * score_col_stride, mask, -float("inf")).to(tl.float32)
     valid = (local >= 0) & (tl.abs(score) < float("inf"))
-    global_id = local // INTERLEAVE * (WORLD * INTERLEAVE) + RANK * INTERLEAVE + local % INTERLEAVE
+    local = tl.where(valid, local, 0).to(tl.int32)
+    # Recover the remainder algebraically so mapping needs only one division.
+    local_block = local // INTERLEAVE
+    global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
-    # Interleave in UB so the transport buffer uses one contiguous GM store.
-    pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (2 * BLOCK,))
-    lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
-    tl.store(packed + row * K * 2 + lanes, pair, lanes < 2 * K)
+    if SORT_LOG2:
+        # Sorting before the exchange distributes this work across DCP ranks.
+        # Invalid IDs must follow every valid ID when comparator scores tie.
+        score, ordered_ids = _sort_candidate_pairs(
+            tl.reshape(score, (BLOCK,)),
+            tl.reshape(tl.where(valid, global_id.to(tl.float32), float("inf")), (BLOCK,)),
+            SORT_LOG2,
+        )
+        global_id = tl.reshape(tl.where(tl.abs(score) < float("inf"), ordered_ids, -1).to(tl.int32), (1, BLOCK))
+        score = tl.reshape(score, (1, BLOCK))
+    pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
+    tl.store(packed + row * K * 2 + lanes, pair, (lanes < 2 * K) & (row < ROWS))
 
 
 @triton.jit
@@ -59,6 +82,35 @@ def _unpack_candidates(
 
 
 @triton.jit
+def _finalize_candidates(
+    idx,
+    score,
+    col,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WORLD: tl.constexpr = 1,
+    RANK: tl.constexpr = -1,
+    INTERLEAVE: tl.constexpr = 1,
+):
+    valid = (col < K) & (tl.abs(score) < float("inf"))
+    # Avoid converting the invalid +inf sentinel to an integer.
+    result = tl.where(valid, idx, -1).to(tl.int32)
+    if RANK >= 0:
+        # Global score/ID selection is already complete. Sort unique position
+        # keys only to compact this owner's winners without reordering ties.
+        block = result // INTERLEAVE
+        cycle = block // WORLD
+        owner = block - cycle * WORLD
+        keep = (col < K) & valid & (result >= 0) & (owner == RANK)
+        local = cycle * INTERLEAVE + (result - block * INTERLEAVE)
+        order = _a5_sort(tl.where(keep, col.to(tl.float32), float("inf")), descending=False)
+        lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
+        selected = tl.gather(local.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+        result = tl.where(order < float("inf"), selected, -1)
+    return result
+
+
+@triton.jit
 def _select_candidates(
     selected_keys,
     sorted_scores,
@@ -74,22 +126,78 @@ def _select_candidates(
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     score = tl.load(sorted_scores + row * N + col, col < K, -float("inf"))
     idx = tl.load(selected_keys + row * K + col, col < K, 0)
-    valid = tl.abs(score) < float("inf")
-    # Avoid converting the invalid +inf sentinel to an integer.
-    result = tl.where(valid, idx, -1).to(tl.int32)
-    if RANK >= 0:
-        # Global score/ID selection is already complete. Sort unique position
-        # keys only to compact this owner's winners without reordering ties.
-        block = result // INTERLEAVE
-        cycle = block // WORLD
-        owner = block - cycle * WORLD
-        keep = (col < K) & valid & (result >= 0) & (owner == RANK)
-        local = cycle * INTERLEAVE + (result - block * INTERLEAVE)
-        order = _a5_sort(tl.where(keep, col.to(tl.float32), float("inf")), descending=False)
-        lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
-        selected = tl.gather(local.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
-        result = tl.where(order < float("inf"), selected, -1)
+    result = _finalize_candidates(idx, score, col, K, BLOCK, WORLD, RANK, INTERLEAVE)
     tl.store(output + row * K + col, result, col < K)
+
+
+@triton.jit
+def _sort_candidate_pairs(scores, ids, LOG_BLOCK: tl.constexpr, FIRST_STAGE: tl.constexpr = 1):
+    """Exact score-desc/ID-asc order; the value-only A5 sort loses ID ties."""
+    col = tl.arange(0, 1 << LOG_BLOCK)
+    # Keep compare/exchange buffers loop-carried. Fully unrolling the sorting
+    # network makes the A5 compiler retain >1 MiB of stage temporaries.
+    for stage in tl.range(FIRST_STAGE, LOG_BLOCK + 1, loop_unroll_factor=1):
+        for step in tl.range(stage - 1, -1, -1, loop_unroll_factor=1):
+            partner = col ^ (1 << step)
+            other_scores = tl.gather(scores, partner, 0)
+            other_ids = tl.gather(ids, partner, 0)
+            other_better = (other_scores > scores) | ((other_scores == scores) & (other_ids < ids))
+            keep_better = ((col & (1 << stage)) == 0) == ((col & (1 << step)) == 0)
+            # Equal score/ID pairs are interchangeable, including signed zero.
+            swap = other_better == keep_better
+            scores = tl.where(swap, other_scores, scores)
+            ids = tl.where(swap, other_ids, ids)
+    return scores, ids
+
+
+@triton.jit(do_not_specialize=["ROWS"])
+def _merge_candidates(
+    packed,
+    output,
+    ROWS,
+    LOCAL_K: tl.constexpr,
+    K: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    LOG_BLOCK: tl.constexpr,
+    PRESORTED: tl.constexpr = False,
+):
+    # A program owns each complete row. TopK state stays in UB; no program
+    # reads another program's intermediate values or needs a global barrier.
+    BLOCK: tl.constexpr = 1 << LOG_BLOCK
+    col = tl.arange(0, BLOCK)
+    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        best_ids = tl.full((BLOCK,), float("inf"), tl.float32)
+        best_scores = tl.full((BLOCK,), -float("inf"), tl.float32)
+        for rank in range(WORLD):
+            for start in range(0, LOCAL_K, BLOCK):
+                source = (rank * ROWS + row) * (2 * LOCAL_K) + (start + col) * 2
+                ids = tl.load(packed + source, start + col < LOCAL_K, -1).to(tl.float32)
+                bits = tl.load(packed + source + 1, start + col < LOCAL_K, 0)
+                scores = bits.to(tl.float32, bitcast=True)
+                valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                ids = tl.where(valid, ids, float("inf"))
+                scores = tl.where(valid, scores, -float("inf"))
+                if not PRESORTED:
+                    scores, ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK)
+                if rank == 0 and start == 0:
+                    # The first sorted tile already is the exact current Top-K.
+                    best_scores, best_ids = scores, ids
+                else:
+                    # The first bitonic compare discards the losing half. Its
+                    # K winners remain bitonic; sorting the discarded K is wasted.
+                    reverse = BLOCK - 1 - col
+                    incoming_scores = tl.gather(scores, reverse, 0)
+                    incoming_ids = tl.gather(ids, reverse, 0)
+                    take = (incoming_scores > best_scores) | (
+                        (incoming_scores == best_scores) & (incoming_ids < best_ids)
+                    )
+                    scores = tl.where(take, incoming_scores, best_scores)
+                    ids = tl.where(take, incoming_ids, best_ids)
+                    best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
+        result = _finalize_candidates(best_ids, best_scores, col, K, BLOCK, WORLD, RANK, INTERLEAVE)
+        tl.store(output + row * K + col, result, col < K)
 
 
 def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, out=None):
@@ -113,15 +221,34 @@ def select_local_candidates(indices, scores, world_size: int, rank: int, interle
     return output
 
 
-def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int):
-    """Transport exact INT32 IDs and FP32 score bits in one collective."""
+def _sort_local_candidates(indices, scores):
+    """Return exact FP32 ID keys and scores in score-desc/ID-asc order."""
+    valid = (indices >= 0) & torch.isfinite(scores)
+    # For one owner the local-to-global mapping is strictly increasing.
+    # The backend's 2**24 length bound makes these FP32 ID keys exact.
+    keys = torch.where(valid, indices.to(torch.float32), float("inf"))
+    sorted_keys, id_order = torch.sort(keys, dim=-1, stable=True)
+    values = torch.gather(torch.where(valid, scores, -torch.inf).float(), -1, id_order)
+    ordered_scores, score_order = torch.sort(values, dim=-1, descending=True, stable=True)
+    # Reuse sort values instead of gathering INT64 permutations. Pack restores
+    # INT32 IDs and masks the +inf keys belonging to invalid scores.
+    return torch.gather(sorted_keys, -1, score_order), ordered_scores
+
+
+def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False):
+    """Transport exact ID/score bits, optionally establishing local sort order."""
     rows, _, topk = indices.shape
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
-        _pack_candidates[(rows, triton.cdiv(topk, 256))](
+        if sort_candidates:
+            indices, scores = _sort_local_candidates(indices, scores)
+        block = PACK_COL_BLOCK
+        rows_per_program = PACK_ROWS_PER_PROGRAM
+        _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
             packed,
+            rows,
             indices.stride(0),
             scores.stride(0),
             indices.stride(-1),
@@ -130,16 +257,49 @@ def pack_local_candidates(indices, scores, world_size: int, rank: int, interleav
             world_size,
             rank,
             interleave,
-            256,
+            block,
+            rows_per_program,
+            0,
         )
     return packed
 
 
 def merge_packed_candidates(
-    packed, rows: int, world_size: int, topk: int, *, local_rank: int | None = None, interleave: int = 1, out=None
+    packed,
+    rows: int,
+    world_size: int,
+    topk: int,
+    *,
+    local_rank: int | None = None,
+    interleave: int = 1,
+    out=None,
+    presorted=False,
 ):
-    """Keep the reference's stable score/ID comparator, fusing its gathers."""
+    """Fuse exact Top-K and owner compaction; presorted refers to each rank's row."""
     local_k = packed.shape[1]
+    output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
+    if rows == 0:
+        return output
+    # Smaller K can trigger consolidateToTail in the A5 VF compiler.
+    # Keep the existing fallback outside the validated Kimi Top-K shape.
+    if topk == MAX_FUSED_TOPK:
+        init_device_properties_triton()
+        programs = min(rows, get_vectorcore_num())
+        block = triton.next_power_of_2(topk)
+        _merge_candidates[(programs,)](
+            packed,
+            output,
+            rows,
+            local_k,
+            topk,
+            world_size,
+            -1 if local_rank is None else local_rank,
+            interleave,
+            block.bit_length() - 1,
+            presorted,
+            multibuffer=False,
+        )
+        return output
     count = world_size * local_k
     keys = torch.empty((rows, count), dtype=torch.float32, device=packed.device)
     values = torch.empty_like(keys)
@@ -154,7 +314,6 @@ def merge_packed_candidates(
     # indices in Triton. The native gather vectorizes the remaining lookup;
     # the final kernel only reads contiguous IDs and comparator scores.
     selected_keys = torch.gather(sorted_keys, -1, score_order[:, :topk])
-    output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if local_rank is not None:
         select_local_candidates(
             selected_keys, ordered_scores, world_size, local_rank, interleave, out=output.view(rows, topk)
@@ -309,9 +468,40 @@ def _local_key_lengths(
 
 
 def build_local_key_lengths(seq_lens, key_lengths, world_size: int, rank: int, interleave: int) -> None:
-    """Only per-request storage lengths remain; native QLI computes causal rows."""
+    """Build local cache lengths when QLI computes causal rows internally."""
     requests = seq_lens.numel()
     if requests:
         _local_key_lengths[(triton.cdiv(requests, 128),)](
             seq_lens, key_lengths, requests, world_size, rank, interleave, 128
         )
+
+
+@triton.jit
+def _normalize_dcp_candidates(
+    indices, scores, query_start_loc, REQUESTS: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    active_rows = tl.load(query_start_loc + REQUESTS)
+    active = (row < active_rows) & (col < K)
+    idx = tl.load(indices + row * K + col, active, -1)
+    score = tl.load(scores + row * K + col, active, -float("inf")).to(tl.float32)
+    valid = active & (idx >= 0) & (tl.abs(score) < float("inf"))
+    tl.store(indices + row * K + col, tl.where(valid, idx, -1), col < K)
+    tl.store(scores + row * K + col, tl.where(valid, score, -float("inf")), col < K)
+
+
+def normalize_dcp_candidates(indices, scores, query_start_loc):
+    """Clear invalid candidates and graph padding in native FP32 outputs in place.
+
+    QLI does not initialize rows beyond the cumulative query endpoint. Each
+    kernel lane owns its index/score slot, so no extra transport buffer is needed.
+    """
+    if scores.dtype != torch.float32:
+        raise TypeError("A3 DCP QLI requires native FP32 scores; rebuild the extension and PR48 OPP together")
+    rows, _, topk = indices.shape
+    if rows:
+        _normalize_dcp_candidates[(rows, triton.cdiv(topk, 256))](
+            indices, scores, query_start_loc, query_start_loc.numel() - 1, topk, 256
+        )
+    return indices, scores

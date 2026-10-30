@@ -36,6 +36,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 
 def torch_pack(ids, scores, world=8, rank=7, interleave=768):
+    scores = scores.float()
     valid = (ids >= 0) & torch.isfinite(scores)
     keys = torch.where(valid, local_to_global(ids, world, rank, interleave), -1)
     values = torch.where(valid, scores, -torch.inf)
@@ -105,6 +106,13 @@ def cases(rows):
         "candidate_pack",
         lambda: si.pack_local_candidates(ids, scores, world, 7, interleave),
         lambda: torch_pack(ids, scores),
+        "exact",
+    )
+    native_scores = scores.bfloat16()
+    yield (
+        "candidate_pack_bf16",
+        lambda: si.pack_local_candidates(ids, native_scores, world, 7, interleave),
+        lambda: torch_pack(ids, native_scores),
         "exact",
     )
     gathered = torch.cat([si.pack_local_candidates(ids, scores, world, rank, interleave) for rank in range(world)], 0)

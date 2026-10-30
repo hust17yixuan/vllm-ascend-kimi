@@ -159,7 +159,7 @@ def test_native_dcp_matches_local_candidates_and_cpu_scores(local_length, rank):
     )
     indices, scores = [tensor.cpu() for tensor in outputs]
     old_indices, old_scores = [tensor.cpu() for tensor in old]
-    assert scores.dtype == torch.bfloat16 and old_scores.dtype == torch.float32
+    assert scores.dtype == old_scores.dtype == torch.bfloat16
     reference = (key_values * (heads * dim) * key_scales).clamp_min(0)
     for row, length in enumerate(visible + [0] * (rows - active)):
         valid = indices[row, 0] >= 0
@@ -169,7 +169,7 @@ def test_native_dcp_matches_local_candidates_and_cpu_scores(local_length, rank):
         torch.testing.assert_close(indices[row, 0, valid].sort().values.long(), expected.sort().values)
         torch.testing.assert_close(scores[row, 0, valid].float(), reference[indices[row, 0, valid].long()])
         torch.testing.assert_close(indices[row, 0].sort().values, old_indices[row, 0].sort().values)
-        torch.testing.assert_close(scores[row, 0].float().sort().values, old_scores[row, 0].sort().values)
+        torch.testing.assert_close(scores[row, 0].float().sort().values, old_scores[row, 0].float().sort().values)
 
 
 def test_bf16_candidates_pack_and_global_topk_match_reference():
