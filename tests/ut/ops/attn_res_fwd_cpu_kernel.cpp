@@ -45,7 +45,7 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
   // Exercise the kernel even for shapes declined by the performance guard.
   // Dispatch decisions themselves are covered by the host planner tests.
   if (path == Path::COOPERATIVE && plan.usedCores == 0) {
-    assert(!AttnResFwd::HasRowParallelScoreSavings(c.tokens, c.valid + 1, c.cores, regBase));
+    assert(!AttnResFwd::HasRowParallelScoreSavings(c.tokens, c.valid + 1, c.cores));
     const uint32_t tile = (c.hidden + 63) / 64 * 64;
     assert(AttnResFwd::RowParallelUbBytes(c.valid + 1, tile, regBase) <= ubBytes);
     plan.usedCores = std::min(c.cores, c.tokens * (c.valid + 1));
@@ -267,6 +267,10 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
 
 int main() {
   const Case cases[] = {
+      {12, 4, 4096, 40, true, true, true, true},
+      {16, 5, 8193, 56, false, true, true, false},
+      {20, 3, 1537, 40, true, true, false, true},
+      {8, 5, 4096, 56, false, true, true, true},
       {16, 3, 7168, 40, true, true, true, true},
       {16, 3, 7168, 40, false, true, false, false},
       {16, 6, 1535, 56, true, true, true, true},

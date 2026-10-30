@@ -169,8 +169,8 @@ int main() {
 using namespace AttnResFwd;
 int main() {
     for (uint32_t cores : {1U, 4U, 8U, 40U, 48U, 56U, 64U})
-    for (uint32_t tokens : {0U, 1U, 4U, 10U, 11U, 16U, 20U, 21U, 28U, 29U, 40U, 128U})
-    for (uint32_t rows : {1U, 2U, 9U, 17U, 65U, 128U, 129U})
+    for (uint32_t tokens : {0U, 1U, 4U, 8U, 10U, 11U, 12U, 16U, 20U, 21U, 24U, 28U, 29U, 32U, 40U, 128U})
+    for (uint32_t rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 17U, 65U, 128U, 129U})
     for (uint32_t hidden : {0U, 65U, 511U, 512U, 1537U, 7168U, 32768U})
     for (uint64_t ub : {0ULL, 192ULL * 1024, 248ULL * 1024})
     for (bool regBase : {false, true})
@@ -283,7 +283,7 @@ int main() {
         const uint64_t ub = (regBase ? 248ULL : 192ULL) * 1024;
         for (uint32_t n = 1; n <= 8; ++n) {
             auto candidate = MakeParallelPlan(16, n + 1, 7168, cores, ub, true, true, regBase);
-            const bool legacyToken = regBase ? (n == 1 || n == 2 || n == 4 || n == 6) : n <= 3;
+            const bool legacyToken = regBase ? n <= 6 : n <= 5;
             assert(ShouldUseCooperativeKernel(candidate) == !legacyToken);
             for (uint32_t tokens : {1U, 4U, 8U}) {
                 auto parallel = MakeParallelPlan(tokens, n + 1, 7168, cores, ub, true, true, regBase);
@@ -294,8 +294,17 @@ int main() {
         assert(split.scoreSplits > 1 && ShouldUseCooperativeKernel(split));
     }
     assert(!ShouldUseCooperativeKernel(ParallelPlan{}));
-    auto group = MakeParallelPlan(16, 4, 7168, 56, 192*1024, true, true, true);
-    assert(group.usedCores == 32 && group.tokenGroupSize == 2 && group.cachedRows == 1);
+    // Equality between saved score rows and duplicate weight rows is declined.
+    assert(!HasAmortizedScoreSavings(16, 6, 40, 40, 3));
+    assert(HasAmortizedScoreSavings(16, 7, 40, 40, 3));
+    assert(!HasAmortizedScoreSavings(16, 6, 56, 48, 2));
+    assert(HasAmortizedScoreSavings(16, 8, 56, 48, 3));
+    assert(HasAmortizedScoreSavings(8, 2, 40, 16, 1));
+    assert(!HasAmortizedScoreSavings(0, 2, 40, 16, 1));
+    assert(!HasAmortizedScoreSavings(16, 2, 40, 8, 1));
+    assert(!HasAmortizedScoreSavings(16, 2, 40, 16, 2));
+    auto group = MakeParallelPlan(16, 8, 7168, 56, 192*1024, true, true, true);
+    assert(group.usedCores == 48 && group.tokenGroupSize == 3 && group.cachedRows == 2);
     auto local = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
     assert(local.usedCores == 16 && local.tokenGroupSize == 1 && local.cachedRows == 2);
     assert(MakeParallelPlan(1, 9, 32768, 40, 192*1024, true, true).scoreSplits > 1);
