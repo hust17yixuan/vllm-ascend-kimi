@@ -250,7 +250,10 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
     for (size_t slot = 0; slot < scoreSlots; ++slot) {
       uint32_t writes = 0;
       for (uint32_t core = 0; core < plan.usedCores; ++core) writes += scoreWriteCounts[core * scoreSlots + slot];
-      assert(writes == (plan.tokenGroupSize == 1 ? 0U : 1U));
+      const uint32_t residual = slot % (c.valid + 1);
+      const bool local = plan.tokenGroupSize != 0 &&
+          (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
+      assert(writes == (local ? 0U : 1U));
     }
   }
   if (plan.rowParallel) {
@@ -267,7 +270,13 @@ void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
   for (size_t i = 0; i < bank.size(); ++i) assert(bank[i].bits == expectedBank[i].bits);
   for (size_t i = 0; i < guardFloats; ++i)
     assert(std::isnan(workspace[i]) && std::isnan(workspace[workspace.size() - i - 1]));
-  for (size_t i = guardFloats; i < workspace.size() - guardFloats; ++i) assert(std::isfinite(workspace[i]));
+  for (size_t i = guardFloats; i < workspace.size() - guardFloats; ++i) {
+    const uint32_t residual = ((i - guardFloats) / 8) % (c.valid + 1);
+    const bool local = plan.rowParallel && plan.tokenGroupSize != 0 &&
+        (residual == c.valid || (residual + 1) % plan.tokenGroupSize == 0);
+    if (local) assert(std::isnan(workspace[i]));
+    else assert(std::isfinite(workspace[i]));
+  }
 }
 }  // namespace
 

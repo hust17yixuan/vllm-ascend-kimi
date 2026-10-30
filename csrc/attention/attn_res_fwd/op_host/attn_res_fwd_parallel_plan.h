@@ -122,6 +122,21 @@ inline ParallelPlan MakeParallelPlan(uint32_t tokens, uint32_t rows, uint32_t hi
   const uint64_t wholeTile = (static_cast<uint64_t>(hidden) + COOPERATIVE_HIDDEN_ALIGN - 1) / COOPERATIVE_HIDDEN_ALIGN *
                              COOPERATIVE_HIDDEN_ALIGN;
   if (RowParallelUbBytes(rows, wholeTile, regBase) <= ubBytes) {
+    // Experimental uniform groups, sized by cores and critical scoring waves.
+    if (tokens > cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY) {
+      const uint32_t maxGroup = std::min(rows, cores / tokens);
+      const uint32_t waves = (rows + maxGroup - 1) / maxGroup;
+      const uint32_t group = (rows + waves - 1) / waves;
+      plan.usedCores = tokens * group;
+      plan.outputSplits = plan.scoreSplits = plan.rowParallel = 1;
+      plan.tokenGroupSize = group;
+      plan.tileElems = static_cast<uint32_t>(wholeTile);
+      const uint32_t ownedRows = (rows + group - 1) / group;
+      const uint64_t spare = ubBytes - TokenGroupUbBytes(rows, wholeTile, regBase, group);
+      plan.cachedRows = static_cast<uint32_t>(std::min<uint64_t>(ownedRows - 1, spare / (wholeTile * sizeof(uint16_t))));
+      plan.workspaceBytes = static_cast<uint64_t>(tokens) * rows * COOPERATIVE_SLOT_BYTES;
+      return plan;
+    }
     // A2/A3 high-occupancy groups retain global scheduling. If even the global
     // plan cannot amortize its worker loads, use the legacy token path.
     if (!regBase && !HasRowParallelScoreSavings(tokens, rows, cores)) {
