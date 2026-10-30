@@ -46,6 +46,11 @@ def require_cooperative_custom_operator():
         (16, 6, 1537, True, True, True, True, True),
         (16, 6, 1600, True, True, False, True, True),
         (16, 6, 1601, False, True, True, False, False),
+        # Admission policy beyond B16/H7168: occupancy, UB and unaligned H.
+        (12, 4, 4096, True, True, True, True, True),
+        (16, 5, 8193, False, True, True, True, False),
+        (20, 3, 1537, True, True, False, False, True),
+        (8, 5, 4096, False, True, True, True, True),
         (16, 7, 7168, False, True, True, False, False),
         (8, 7, 7168, True, True, False, True, True),
         (16, 4, 7168, True, True, True, True, True),
