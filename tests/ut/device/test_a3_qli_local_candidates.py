@@ -62,6 +62,7 @@ def load_adaptor(native, metadata, *, native_int8=True):
     namespace = {
         "get_current_hardware_profile": lambda: None,
         "uses_native_int8_sparse_adaptor": lambda profile: native_int8,
+        "_load_a3_dcp_qli": lambda: None,
         "torch": SimpleNamespace(
             Tensor=Tensor,
             int8="int8",
@@ -70,6 +71,7 @@ def load_adaptor(native, metadata, *, native_int8=True):
             ops=SimpleNamespace(
                 _C_ascend=SimpleNamespace(
                     npu_quant_lightning_indexer_v2_metadata=metadata,
+                    npu_quant_lightning_indexer_dcp_metadata=metadata,
                     npu_quant_lightning_indexer_local_candidates=native,
                 )
             ),
@@ -102,7 +104,17 @@ class TestA3QLILocalCandidates(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             adaptor.indexer_select_local_candidates(*([tensor] * 9), qli_metadata=object())
         with self.assertRaises(NotImplementedError):
-            adaptor.build_indexer_local_metadata(tensor, tensor, num_heads_q=32, head_dim=128, topk=2048)
+            adaptor.build_indexer_local_metadata(
+                tensor,
+                tensor,
+                num_heads_q=32,
+                head_dim=128,
+                topk=2048,
+                causal_seqlens_kv_global=tensor,
+                cp_world=16,
+                cp_rank=7,
+                cp_kv_cache_interleave_size=768,
+            )
 
     def test_int8_query_uses_fp16_scales_and_preserves_independent_history_views(self):
         key = Tensor((7, 128, 1, 128), "int8", stride0=16640)
@@ -116,6 +128,7 @@ class TestA3QLILocalCandidates(unittest.TestCase):
         metadata_buffer = object()
         query_start_loc = Tensor((3,), "int32", data=[0, 2, 5])
         seq_lens = Tensor((2,), "int32", data=[0, 1024])
+        global_seq_lens = Tensor((2,), "int32", data=[1, 20000])
         metadata_calls = []
 
         def metadata(*args, **kwargs):
@@ -128,7 +141,12 @@ class TestA3QLILocalCandidates(unittest.TestCase):
             self.assertEqual(kwargs["batch_size"], 2)
             self.assertEqual(kwargs["layout_q"], "TND")
             self.assertEqual(kwargs["layout_k"], "PA_BBND")
-            self.assertEqual(kwargs["mask_mode"], 0)
+            self.assertEqual(kwargs["mask_mode"], 3)
+            self.assertEqual(kwargs["enable_dcp"], 1)
+            self.assertIs(kwargs["causal_seqlens_kv_global"], global_seq_lens)
+            self.assertEqual(kwargs["cp_world"], 16)
+            self.assertEqual(kwargs["cp_rank"], 7)
+            self.assertEqual(kwargs["cp_kv_cache_interleave_size"], 768)
             self.assertEqual(kwargs["cmp_ratio"], 1)
             return metadata_buffer
 
@@ -156,7 +174,15 @@ class TestA3QLILocalCandidates(unittest.TestCase):
         try:
             adaptor = load_adaptor(native, metadata)
             plan = adaptor.build_indexer_local_metadata(
-                query_start_loc, seq_lens, num_heads_q=32, head_dim=128, topk=2048
+                query_start_loc,
+                seq_lens,
+                num_heads_q=32,
+                head_dim=128,
+                topk=2048,
+                causal_seqlens_kv_global=global_seq_lens,
+                cp_world=16,
+                cp_rank=7,
+                cp_kv_cache_interleave_size=768,
             )
             self.assertIs(plan, metadata_buffer)
             for _ in range(2):
