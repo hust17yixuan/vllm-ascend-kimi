@@ -68,7 +68,6 @@ protected:
     uint64_t EstimateUbComputeBytes(bool resident) const;
     bool CanResidentAllBlocks(uint32_t blockCount, uint32_t hiddenSize) const;
     uint32_t CalcMaxResidentRows(uint32_t hiddenSize) const;
-    uint32_t GetMinStagingBytes() const;
 
     AttnResFwdCompileInfo compileInfo_;
     AttnResFwd::AttnResFwdTilingData tilingData_{};

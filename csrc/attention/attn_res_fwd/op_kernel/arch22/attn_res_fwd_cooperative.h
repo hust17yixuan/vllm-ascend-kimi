@@ -78,10 +78,15 @@ class AttnResFwdCooperative {
   __aicore__ inline void Process() {
     if (scoreSplits_ == 1 && splits_ == 1) {
       ProcessRowParallel();
-      return;
+    } else {
+      ProcessHSplit();
     }
+  }
+
+ private:
+  // UB-limited rows split H for scoring and output.
+  __aicore__ inline void ProcessHSplit() {
     const uint64_t rowTasks = static_cast<uint64_t>(tiling_->numTokens) * rows_;
-    // Only UB-limited rows use this H-split fallback.
     ProcessSplitScores(rowTasks);
 
     // Every launched AIV participates, including cores without score work.
@@ -113,7 +118,6 @@ class AttnResFwdCooperative {
     }
   }
 
- private:
   __aicore__ inline void ProcessRowParallel() {
     const uint64_t rowTasks = static_cast<uint64_t>(tiling_->numTokens) * rows_;
     ProcessWholeScores(rowTasks);

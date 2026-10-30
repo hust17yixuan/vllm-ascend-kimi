@@ -397,11 +397,15 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
-        LocalTensor<D_IN> row = CopyInRowSync(prefixSumGm_, offset);
+        CopyInRowEnqueue(prefixSumGm_, offset);
+        if (fuseAdd_) {
+            CopyInRowEnqueue(addendGm_, offset);
+        }
+        LocalTensor<D_IN> row = CopyInRowDeQue();
         CopyB16Row(fusedPrefix_, row);
         FreeInRow(row);
         if (fuseAdd_) {
-            row = CopyInRowSync(addendGm_, offset);
+            row = CopyInRowDeQue();
             // Preserve the BF16 rounding boundary after the FP32 addition.
             Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
             Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
@@ -442,10 +446,17 @@ private:
     __aicore__ inline void CopyB16Row(const LocalTensor<D_IN> &dst, const LocalTensor<D_IN> &src)
     {
         constexpr uint32_t elems = 256U / sizeof(D_IN);
-        for (uint32_t offset = 0; offset < hiddenSizeAlignBf16_; offset += elems) {
-            const uint32_t remaining = hiddenSizeAlignBf16_ - offset;
-            const uint64_t mask = remaining < elems ? remaining : elems;
-            Copy(dst[offset], src[offset], mask, 1, {1, 1, 8, 8});
+        constexpr uint32_t maxRepeats = 255;
+        uint32_t offset = 0;
+        uint32_t repeats = hiddenSizeAlignBf16_ / elems;
+        while (repeats != 0) {
+            const uint8_t batch = static_cast<uint8_t>(repeats > maxRepeats ? maxRepeats : repeats);
+            Copy(dst[offset], src[offset], elems, batch, {1, 1, 8, 8});
+            offset += static_cast<uint32_t>(batch) * elems;
+            repeats -= batch;
+        }
+        if (offset < hiddenSizeAlignBf16_) {
+            Copy(dst[offset], src[offset], hiddenSizeAlignBf16_ - offset, 1, {1, 1, 8, 8});
         }
         PipeBarrier<PIPE_V>();
     }

@@ -19,6 +19,7 @@
 
 #include "kernel_operator.h"
 #include "../attn_res_fwd_tiling_data.h"
+#include "../attn_res_fwd_ub_layout.h"
 #include "reduce_common.h"
 #include "attn_res_fwd_reload.h" // AttnResFwdInitParams
 
@@ -119,7 +120,10 @@ private:
     {
         pipe_->InitBuffer(inQue_, BUFFER_NUM_RESIDENT, hiddenSizeAlignBf16_ * sizeof(D_IN));
         pipe_->InitBuffer(outQue_, BUFFER_NUM_RESIDENT, hiddenSizeAlignBf16_ * sizeof(D_IN));
-        pipe_->InitBuffer(vBf16Buf_, blockCount_ * hiddenSizeAlignBf16_ * sizeof(D_IN));
+        const uint32_t residentRows = LegacyResidentRows(blockCount_, fuseAdd_ || tiling_->fusedChain != 0);
+        if (residentRows != 0) {
+            pipe_->InitBuffer(vBf16Buf_, residentRows * hiddenSizeAlignBf16_ * sizeof(D_IN));
+        }
         pipe_->InitBuffer(scoreWeightBuf_, hiddenSizeAlignFp32_ * sizeof(float));
         pipe_->InitBuffer(vRowBuf_, hiddenSizeAlignFp32_ * sizeof(float));
         pipe_->InitBuffer(outFp32Buf_, hiddenSizeAlignFp32_ * sizeof(float));
@@ -136,7 +140,9 @@ private:
             fusedPrefix_ = fusedPrefixBuf_.Get<D_IN>();
         }
 
-        vBf16_ = vBf16Buf_.Get<D_IN>();
+        if (residentRows != 0) {
+            vBf16_ = vBf16Buf_.Get<D_IN>();
+        }
         scoreWeight_ = scoreWeightBuf_.Get<float>();
         vRow_ = vRowBuf_.Get<float>();
         outFp32_ = outFp32Buf_.Get<float>();
@@ -192,6 +198,9 @@ private:
 
     __aicore__ inline LocalTensor<D_IN> GetResidentRow(uint32_t n)
     {
+        if (n == numBlocks_ && (fuseAdd_ || tiling_->fusedChain != 0)) {
+            return fusedPrefix_;
+        }
         return vBf16_[n * hiddenSizeAlignBf16_];
     }
 
@@ -210,15 +219,19 @@ private:
             } else {
                 inLocal = CopyInRow(prefixSumGm_, static_cast<uint64_t>(tokenIdx) * hiddenSize_);
             }
-            LocalTensor<D_IN> dstRow = GetResidentRow(n);
-            // UB→UB：用 Vector Copy，勿用 DataCopy / DataCopyParams
-            constexpr uint32_t copyElemsPerRepeat = 256U / sizeof(D_IN);
-            for (uint32_t offset = 0; offset < hiddenSizeAlignBf16_; offset += copyElemsPerRepeat) {
-                const uint32_t remaining = hiddenSizeAlignBf16_ - offset;
-                const uint64_t mask = remaining < copyElemsPerRepeat ? remaining : copyElemsPerRepeat;
-                Copy(dstRow[offset], inLocal[offset], mask, 1, {1, 1, 8, 8});
+            // Prefix storage remains live until weighted output has consumed it.
+            // Bank rows still need their own resident copy after the input queue is freed.
+            if (n < numBlocks_ || (!fuseAdd_ && tiling_->fusedChain == 0)) {
+                LocalTensor<D_IN> dstRow = GetResidentRow(n);
+                // UB→UB：用 Vector Copy，勿用 DataCopy / DataCopyParams
+                constexpr uint32_t copyElemsPerRepeat = 256U / sizeof(D_IN);
+                for (uint32_t offset = 0; offset < hiddenSizeAlignBf16_; offset += copyElemsPerRepeat) {
+                    const uint32_t remaining = hiddenSizeAlignBf16_ - offset;
+                    const uint64_t mask = remaining < copyElemsPerRepeat ? remaining : copyElemsPerRepeat;
+                    Copy(dstRow[offset], inLocal[offset], mask, 1, {1, 1, 8, 8});
+                }
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_V>();
             Cast(vRow_, inLocal, RoundMode::CAST_NONE, hiddenSize_);
             PipeBarrier<PIPE_V>();
             if (n < numBlocks_ || (!fuseAdd_ && tiling_->fusedChain == 0)) {
@@ -392,10 +405,17 @@ private:
     __aicore__ inline void CopyB16Row(const LocalTensor<D_IN> &dst, const LocalTensor<D_IN> &src)
     {
         constexpr uint32_t elems = 256U / sizeof(D_IN);
-        for (uint32_t offset = 0; offset < hiddenSizeAlignBf16_; offset += elems) {
-            const uint32_t remaining = hiddenSizeAlignBf16_ - offset;
-            const uint64_t mask = remaining < elems ? remaining : elems;
-            Copy(dst[offset], src[offset], mask, 1, {1, 1, 8, 8});
+        constexpr uint32_t maxRepeats = 255;
+        uint32_t offset = 0;
+        uint32_t repeats = hiddenSizeAlignBf16_ / elems;
+        while (repeats != 0) {
+            const uint8_t batch = static_cast<uint8_t>(repeats > maxRepeats ? maxRepeats : repeats);
+            Copy(dst[offset], src[offset], elems, batch, {1, 1, 8, 8});
+            offset += static_cast<uint32_t>(batch) * elems;
+            repeats -= batch;
+        }
+        if (offset < hiddenSizeAlignBf16_) {
+            Copy(dst[offset], src[offset], hiddenSizeAlignBf16_ - offset, 1, {1, 1, 8, 8});
         }
         PipeBarrier<PIPE_V>();
     }

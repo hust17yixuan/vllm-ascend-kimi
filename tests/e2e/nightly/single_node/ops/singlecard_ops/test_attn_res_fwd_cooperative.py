@@ -26,6 +26,14 @@ def require_cooperative_custom_operator():
 @pytest.mark.parametrize(
     "tokens,valid,hidden,with_add,with_norm,save_materialized,padded_bank,write_bank",
     [
+        # Random data covers both legacy Resident and Reload at unaligned half rows.
+        (16, 3, 1538, True, True, True, True, True),
+        (16, 4, 7170, True, True, True, True, True),
+        # Legacy resident: prefix alias, zero-bank fast path and UB capacity edges.
+        (16, 0, 7168, True, True, True, True, True),
+        (16, 2, 7168, True, True, True, True, True),
+        (16, 5, 7168, False, True, True, True, True),
+        (16, 6, 7169, True, True, True, True, True),
         (1, 8, 7168, True, True, False, False, True),
         (4, 8, 7168, True, True, True, True, True),
         (4, 4, 7168, False, True, False, True, True),
@@ -312,3 +320,24 @@ def test_attn_res_fwd_rejects_unsupported_dtype(tokens, dtype, argument):
         )
     torch_npu.npu.synchronize()
     torch.testing.assert_close(inputs["bank"], bank_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("valid", [1, 3, 5])
+@pytest.mark.parametrize("hidden", [1537, 1538, 7168])
+@torch.inference_mode()
+def test_legacy_weighted_first_row_preserves_zero_sign(valid, hidden):
+    # A zero-initialized accumulator plus negative-zero candidates produces +0.
+    # Multiplication by the negative output gamma must then produce -0.
+    tokens = 16
+    prefix_cpu = torch.full((tokens, hidden), -0.0, dtype=torch.bfloat16)
+    bank_cpu = torch.full((tokens, valid + 1, hidden), -0.0, dtype=torch.bfloat16)
+    prefix, bank = prefix_cpu.npu(), bank_cpu.npu()
+    weight = torch.ones(hidden, device="npu", dtype=torch.bfloat16)
+    output, raw, materialized = torch.ops._C_ascend.attn_res_fwd(
+        prefix, None, bank, weight.view(1, hidden), weight, 1e-5, valid, -weight, 1e-4, valid, True
+    )
+    torch.npu.synchronize()
+    assert torch.all(output.cpu().view(torch.int16) == -32768)
+    assert torch.all(materialized.cpu().view(torch.int16) == 0)
+    assert torch.equal(raw.cpu().view(torch.int16), prefix_cpu.view(torch.int16))
+    assert torch.equal(bank.cpu().view(torch.int16), bank_cpu.view(torch.int16))
