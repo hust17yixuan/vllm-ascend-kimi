@@ -25,8 +25,8 @@ constexpr int64_t QLI_LOCAL_CANDIDATES_MODE = 2;
 
 // This entry keeps the legacy public QLI ABI intact. The private native mode
 // interprets output_idx_offset as a per-query local visible PREFIX length.
-// A5 values preserve its BF16-derived comparison keys; conversion to FP32 is
-// lossless transport. A3 returns its native FP32 comparison keys directly.
+// Return native comparator keys: BF16 on A5, FP32 on A3. Candidate packing
+// performs the lossless FP32 transport conversion without a separate cast.
 std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &queryDequantScale, const at::Tensor &keyDequantScale,
@@ -59,7 +59,7 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     at::Tensor values = at::full({query.size(0), 1, topk}, -std::numeric_limits<float>::infinity(),
                                query.options().dtype(isInt8 ? at::kFloat : at::kBFloat16));
     at::Tensor unused = at::empty({0}, query.options().dtype(at::kInt));
-    if (query.device().is_meta()) return {indices, values.to(at::kFloat)};
+    if (query.device().is_meta()) return {indices, values};
     char layoutQ[] = "TND";
     char layoutK[] = "PA_BBND";
     constexpr int64_t dynamicMaxSeqLen = -1;
@@ -81,7 +81,7 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
               metadata, none, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
               QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
               keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpInterleave, indices, values, unused);
-    return {indices, values.to(at::kFloat)};
+    return {indices, values};
 }
 
 at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, int64_t headDim, int64_t topk,

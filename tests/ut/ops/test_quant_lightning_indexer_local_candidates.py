@@ -40,7 +40,7 @@ def test_local_candidates_meta():
     args = (q, key, weights, weights, key_scale, cu_q, used_k, blocks, visible, metadata, 2048)
     indices, scores = _ops().npu_quant_lightning_indexer_local_candidates(*args)
     assert indices.shape == scores.shape == (3, 1, 2048)
-    assert indices.dtype == torch.int32 and scores.dtype == torch.float32
+    assert indices.dtype == torch.int32 and scores.dtype == torch.bfloat16
     with pytest.raises(RuntimeError, match="INT32"):
         _ops().npu_quant_lightning_indexer_local_candidates(*args[:8], visible.float(), *args[9:])
 
@@ -121,7 +121,7 @@ def _case(kv_len, visible, strided=False, all_ties=False, topk=2048):
 
 def _check(outputs, reference, visible, kv_len, topk=2048):
     indices, values = (v.cpu() for v in outputs)
-    assert indices.dtype == torch.int32 and values.dtype == torch.float32
+    assert indices.dtype == torch.int32 and values.dtype == torch.bfloat16
     assert indices.shape == values.shape == (len(visible), 1, topk)
     for row, count in enumerate(visible):
         count = max(0, min(count, kv_len))

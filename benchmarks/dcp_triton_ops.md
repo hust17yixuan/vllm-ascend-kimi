@@ -1,4 +1,139 @@
-# A5 DCP operator measurements
+# DCP operator measurements
+
+## Native local sorting and exact candidate merge: 2026-10-30
+
+Measured on one Ascend910_9362 device with 40 vector cores, CANN 9.2.0,
+torch 2.10.0+cpu, torch_npu 2.10.0.post7 and Triton 3.6.0. The fixed baseline
+contains PR8 and PR31 (`b051d51a9`); original PR40 is `eff72887f`.
+Paired vLLM is unmodified at `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
+
+The candidate uses two native stable local sorts, reuses their FP32 ID values
+instead of gathering INT64 permutations, and packs with Triton. Local-to-global
+mapping reuses one integer quotient; the first sorted tile initializes merge
+state directly. Scores remain unchanged, ties use ascending global IDs, and
+transport remains INT32 IDs plus FP32 score bits. All ranks keep the existing
+shape-based collective boundaries. No chip-model gate is added.
+
+The table measures production candidate preparation with fixed peer buffers
+in place of AllGather. Q=128, K=2048, interleave=768 and scores are FP32.
+Graph medians use nine samples of 20 calls, excluding compilation and profiling.
+
+| DCP data partitions | PR31 baseline | Original PR40 | Native local sort |
+| ---: | ---: | ---: | ---: |
+| 4 | 607.44 us | 909.07 us | 424.31 us |
+| 8 | 805.18 us | 1183.48 us | 709.36 us |
+| 16 | 1405.98 us | 1724.33 us | 1253.82 us |
+
+All 18 Q128 comparisons across DCP4/8/16, FP32/BF16 scores and the three
+implementations pass exact eager and graph output checks. With preloaded peer
+buffers, native sorting uses more temporary memory than original PR40:
+approximately 36.5 MiB versus 4 MiB at Q128/DCP16.
+
+The same host also ran a real 16-rank HCCL comparison using all 16 logical
+devices. Each cell below is the median of the 16 per-rank graph medians,
+with Q128, FP32 scores and the same nine samples of 20 calls.
+
+| Candidate path including AllGather | PR31 baseline | Original PR40 | Native local sort |
+| --- | ---: | ---: | ---: |
+| First sweep | 1626.97 us | 1924.33 us | 1465.26 us |
+| Reverse-order sweep | 1657.43 us | 1960.20 us | 1470.89 us |
+
+The first sweep's slowest-rank medians are 1631.72, 1929.97 and 1477.00 us,
+respectively. The reverse-order sweep runs without profiling and confirms
+10-11% lower latency than PR31 and 24-25% lower latency than original PR40.
+All 16 ranks match independent CPU Top-K oracles in eager and graph mode in
+both sweeps. The focused suite passes 441 CPU/NPU tests, including strided
+inputs, FP32 ID boundaries, invalid scores and repeated graph replay.
+Rank zero retains native profiling traces. Communication layout
+and bytes are unchanged relative to original PR40; the PR31 baseline splits
+Q128 into two collectives. Full-model execution and A5 regression remain
+unverified for this follow-up.
+
+Run the current driver against separately selected source roots:
+
+```bash
+PYTHONPATH="$CANDIDATE:$PAIRED_VLLM" python "$CANDIDATE/benchmarks/dcp_four_point_ab.py" \
+  --expected-source-root "$CANDIDATE" --variant candidate \
+  --rows 128 --world 16 --score-dtype fp32 --iterations 20 --repeats 9 \
+  --only candidate_prepare_compute --profile candidate-profile --output candidate.json
+```
+
+Use `--variant baseline` for the fixed PR31 source. The driver rejects an
+unexpected import root and reports failed cases with a nonzero exit status.
+`--profile` captures one warmup step and three active steps in native
+`*_ascend_pt` format. `--distributed` requires a real HCCL world matching
+`--world`; direct batched LSE probes are restricted to single-device mode.
+For the single-node HCCL comparison, use the assigned 16 logical devices and:
+
+```bash
+PYTHONPATH="$CANDIDATE:$PAIRED_VLLM" torchrun --standalone --local-addr=127.0.0.1 \
+  --nnodes=1 --nproc-per-node=16 "$CANDIDATE/benchmarks/dcp_four_point_ab.py" \
+  --expected-source-root "$CANDIDATE" --variant candidate --distributed --world 16 \
+  --score-dtype fp32 --iterations 20 --repeats 9 --only distributed_topk_local \
+  --profile candidate-hccl-profile --output 'candidate-rank{rank}.json'
+```
+
+The historical measurements below refer to their stated source revisions.
+
+## Fused DCP candidate exchange and LSE combine: 2026-10-29
+
+Measured on Ascend950DT_9581 with eight NPUs, 64 vector cores, CANN 9.2.0,
+torch 2.10.0+cpu, torch_npu 2.10.0.post7 and Triton 3.6.0. The release baseline
+is `4edde6e1ceea71426f8243676919a76cb62c2f9a`; paired vLLM remains unmodified
+at `ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
+
+The workload uses 128 query rows, DCP8, K=2048 and interleave=768. Input
+indices/scores are `[128,1,2048]` INT32/BF16, packed candidates are
+`[128,2048,2]`, and the gathered buffer is `[1024,2048,2]`. The 128 dimension
+counts query rows, not requests. LSE combine output is `[128,12,512]` BF16.
+
+| Real eight-rank HCCL candidate path | Release | Fused path |
+| --- | ---: | ---: |
+| Graph latency, median rank medians | 364.63 us | 226.84 us |
+| Peak temporary allocation | 83 MiB | 19 MiB |
+
+Candidate-path latency decreases 37.8%. Measurements use nine samples of ten
+calls per mode and rank, in a same-host release/previous/final/previous/release
+sweep; compilation, graph capture and profiling are excluded. Individually
+measured graph medians are 53.95 us for sorted pack, 90.95 us for global merge,
+105.52 us for owner-local merge and 26.16 us for LSE combine. These component
+measurements must not be added to the complete-path improvement; LSE combine
+is outside the candidate path.
+
+Profiling confirms one Triton pack/local-sort, one logical AllGather and one
+Triton merge/finalize per call, without standalone cast, sort or gather
+computation. Packing converts native BF16 comparison scores losslessly to FP32.
+Merge preserves exact score-desc/ID-asc order, discards losing halves and keeps
+only the K winners in UB. LSE fields are decoded once; normalization operates
+on the small rank/row tile before output-feature accumulation.
+
+The fused merge is selected by K=2048, without a chip-model check. Smaller K encountered a CANN
+`consolidateToTail` compiler error and retain the existing merge implementation.
+Shared shape-based byte-budget tiling includes the 256-row single-tile floor
+from PR35. All ranks follow the same collective boundaries.
+
+Validation passed 58 device transport/merge/graph cases, 104 device DCP pack/LSE
+cases, 89 topology/reference cases and 251 CPU arithmetic cases. All 40 rank
+results in the five HCCL sweep groups match independent CPU oracles. These
+operator tests do not establish full-model accuracy, throughput, DSpark
+acceptance or combined PCP+DCP model execution.
+Two additional CPU dispatch tests verify that candidate fusion does not query
+the chip model; removing those dispatch checks leaves the kernel bodies unchanged.
+
+Use the benchmark driver from this revision with separately selected baseline
+and candidate source roots. It rejects an unexpected imported checkout:
+
+```bash
+PYTHONPATH="$CANDIDATE:$PAIRED_VLLM" torchrun --standalone --nnodes=1 --nproc-per-node=8 \
+  "$CANDIDATE/benchmarks/dcp_four_point_ab.py" \
+  --expected-source-root "$CANDIDATE" --variant candidate --distributed \
+  --only distributed_topk_local --output 'candidate-rank{rank}.json'
+```
+
+For the release comparison, select `$BASELINE` in `PYTHONPATH` and
+`--expected-source-root`, and use `--variant baseline` with the same driver.
+An image's `.pth` must not override the selected source checkout.
+The sections below retain measurements of earlier source revisions.
 
 ## Triton-only follow-up
 
