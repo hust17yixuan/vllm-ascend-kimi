@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -135,6 +136,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else get_ascend_config().eplb_config.dynamic_eplb
         self.use_expert_weight_list = self.dynamic_eplb or (
             vllm_config.use_v2_model_runner is True and vllm_config.parallel_config.enable_eplb is True
+        )
+        # A2/A3 上 GMM1 + SiTU + per-token 量化可以合成一个算子（见 _fused_gmm1_situ_quant）。
+        self._fuse_gmm_situ_quant = get_current_hardware_profile().supports(
+            HardwareCapability.GROUPED_MATMUL_SITU_QUANT
         )
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > 16:
             raise ValueError("The current weight does not support moe part tp>16.")
@@ -444,6 +449,69 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             w2_scale_bias=[layer.w2_scale_bias.detach()] if hasattr(layer, "w2_scale_bias") else None,
         )
 
+    def _fused_gmm1_situ_quant(
+        self,
+        *,
+        x: torch.Tensor,
+        weight,
+        weight_scale,
+        weight_assist_matrix,
+        x_scale: torch.Tensor,
+        group_list: torch.Tensor,
+        group_list_type: int,
+        beta: float,
+        linear_beta: float,
+    ):
+        """GMM1 + SiTU + per-token 量化的融合入口（A8W4 MSD，ND / NZ 两种权重排布）。
+
+        权重、scale、补偿矩阵按「堆叠单张量」还是「逐专家列表」自动选 aclnn 形态：逐专家
+        元素的维数是 2（ND ``[K, N/8]``）/ 4（NZ ``[N/64, K/16, 16, 8]``），堆叠形态各多
+        一个 E 维。补偿矩阵直接复用加载时算好的 ``w13_scale_bias``（``8*Σw``），不重算。
+
+        返回 ``(y, y_scale)``：``y`` 是 int8 ``[M, N/2]``，``y_scale`` 是 fp32 ``[M]``。
+        """
+        weights = weight if isinstance(weight, (list, tuple)) else [weight]
+        scales = weight_scale if isinstance(weight_scale, (list, tuple)) else [weight_scale]
+        assists = (
+            weight_assist_matrix
+            if isinstance(weight_assist_matrix, (list, tuple))
+            else [weight_assist_matrix]
+        )
+        nz = weights[0].dim() in (4, 5)
+        op = (
+            torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz
+            if nz
+            else torch.ops._C_ascend.grouped_matmul_situ_quant
+        )
+        if weights[0].dim() in (3, 5):
+            # 堆叠形态：E 维在张量自身，走单张量入口；逐专家形态才走 .list 入口。
+            weights, scales, assists = weights[0], scales[0], assists[0]
+        else:
+            if len(weights) == 1:
+                # aclnn 用「list 长度 == 1」判定单张量形态（isSingle），此时三份逐专家输入
+                # 都要带 E 维；单专家（E == 1）的逐专家元素是 2 维，这里补一维。
+                weights = [weights[0].unsqueeze(0)]
+                scales = [scales[0].unsqueeze(0)]
+                assists = [assists[0].unsqueeze(0)]
+            op = op.list
+        return op(
+            x=x,
+            weight=weights,
+            weight_scale=scales,
+            weight_assist_matrix=assists,
+            bias=None,
+            x_scale=x_scale,
+            smooth_scale=None,
+            group_list=group_list,
+            dequant_mode=0,
+            dequant_dtype=0,
+            quant_mode=0,
+            group_list_type=group_list_type,
+            tuning_config=None,
+            beta=beta,
+            linear_beta=linear_beta,
+        )
+
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
@@ -453,6 +521,24 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
 
         if mlp_compute_input.activation == MoEActivation.SITU:
+            beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
+            linear_beta = mlp_compute_input.activation_situ_linear_beta or 0.0
+            if self._fuse_gmm_situ_quant and bias1 is not None:
+                # GMM1、SiTU-GLU 与 per-token 量化合成一个算子；补偿矩阵复用 w13_scale_bias。
+                hidden_states, swiglu_out_scale = self._fused_gmm1_situ_quant(
+                    x=hidden_states,
+                    weight=w1,
+                    weight_scale=w1_scale,
+                    weight_assist_matrix=bias1,
+                    x_scale=pertoken_scale,
+                    # 融合算子按 INT64 读每个专家的行数；group_list 从路由过来是 int32。
+                    group_list=group_list.to(torch.int64),
+                    group_list_type=group_list_type,
+                    beta=beta,
+                    linear_beta=linear_beta,
+                )
+                dispose_tensor(mlp_compute_input.hidden_states)
+                return hidden_states, swiglu_out_scale
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with dynamic output quantization (Kimi K3 W4A8).
             # W4A8 only supports per-channel weights (is_per_channel_weight is
@@ -484,8 +570,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 # skips the dead tail rows of the worst-case expanded
                 # buffer; group_list arrives as int32 from routing.
                 group_index=(group_list.to(torch.int64) if group_list is not None else None),
-                beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
-                linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
+                beta=beta,
+                linear_beta=linear_beta,
                 activate_left=True,
                 quant_mode="dynamic",
             )
