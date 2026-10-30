@@ -16,7 +16,16 @@ def sort_candidates():
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_sort_local_candidates"
     ]
     assert len(functions) == 1
-    scope = {"torch": torch}
+
+    def prepare(indices, scores):
+        # The kernel preparation is checked separately against NumPy and on NPU.
+        valid = (indices >= 0) & torch.isfinite(scores)
+        return (
+            torch.where(valid, indices.float(), torch.inf),
+            torch.where(valid, scores.float(), -torch.inf),
+        )
+
+    scope = {"torch": torch, "_local_sort_inputs": prepare}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
     return scope["_sort_local_candidates"]
 
@@ -108,6 +117,25 @@ def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, stride
             captured = npu_pack(device_ids, device_scores, world, world - 1, 768, sort_candidates=True)
         for _ in range(10):
             graph.replay()
+        torch.npu.synchronize()
+        assert torch.equal(captured.cpu(), expected)
+        # Refresh both ordering and validity without changing captured addresses.
+        ids = ids.flip(-1).clone()
+        scores = -scores.flip(-1)
+        ids[1] = -1
+        device_ids.copy_(ids)
+        device_scores.copy_(scores.to(dtype))
+        for row in range(3):
+            local, values = ids[row, 0], scores[row, 0]
+            valid = (local >= 0) & torch.isfinite(values)
+            global_ids = local // 768 * (world * 768) + (world - 1) * 768 + local % 768
+            global_ids = torch.where(valid, global_ids, -1)
+            values = torch.where(valid, values, -torch.inf)
+            order = sorted(
+                range(k), key=lambda i: (-float(values[i]), int(global_ids[i])) if valid[i] else (torch.inf, torch.inf)
+            )
+            expected[row] = torch.stack((global_ids[order], values[order].view(torch.int32)), -1)
+        graph.replay()
         torch.npu.synchronize()
         assert torch.equal(captured.cpu(), expected)
     finally:
