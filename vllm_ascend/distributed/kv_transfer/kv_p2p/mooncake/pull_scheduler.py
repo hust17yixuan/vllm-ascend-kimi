@@ -191,7 +191,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 for tp_rank, worker_metadata in workers_by_tp_rank.items():
                     mismatched_fields = [
                         field_name
-                        for field_name in ("block_size", "num_blocks")
+                        for field_name in ("block_size", "num_blocks", "cp_kv_cache_interleave_size")
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
                     if mismatched_fields:
@@ -206,7 +206,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
             # have been checked against the corresponding structural signature.
             layer_source_by_name: dict[str, tuple[MooncakeTransferMetadata, int]] = {}
             # layer_name -> (group index, block size, strides, lengths, shapes,
-            #                block-size scales).
+            #                block-size scales, indexer replication size).
             layer_signature_by_name: dict[str, tuple[object, ...]] = {}
             reference_layer_names: set[str] | None = None
             for pcp_rank, workers_by_tp_rank in sorted(workers_by_pcp_rank.items()):
@@ -232,11 +232,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                             worker_metadata.block_lens[local_layer_index],
                             worker_metadata.block_shapes[local_layer_index],
                             worker_metadata.block_size_scales[local_layer_index],
-                            (
-                                worker_metadata.indexer_replication_sizes[local_layer_index]
-                                if worker_metadata.indexer_replication_sizes is not None
-                                else None
-                            ),
+                            worker_metadata.indexer_replication_sizes[local_layer_index],
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -271,7 +267,6 @@ class MooncakeSchedulerSendingThread(threading.Thread):
             block_shapes: list[list[tuple[int, ...]]] = []
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
-            has_explicit_replication = True
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
@@ -280,9 +275,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 block_lens.append(worker_metadata.block_lens[local_layer_index])
                 block_shapes.append(worker_metadata.block_shapes[local_layer_index])
                 block_size_scales.append(worker_metadata.block_size_scales[local_layer_index])
-                factors = worker_metadata.indexer_replication_sizes
-                has_explicit_replication &= factors is not None
-                indexer_replication_sizes.append(factors[local_layer_index] if factors is not None else 1)
+                indexer_replication_sizes.append(worker_metadata.indexer_replication_sizes[local_layer_index])
 
             layer_index_by_name = {layer_name: layer_index for layer_index, layer_name in enumerate(layer_names)}
             metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata] = {}
@@ -309,6 +302,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
 
             merged[pp_rank] = MooncakePPTransferMetadata(
                 block_size=reference.block_size,
+                cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
                 layer_names=layer_names,
                 layer_block_sizes=layer_block_sizes,
@@ -318,7 +312,7 @@ class MooncakeSchedulerSendingThread(threading.Thread):
                 block_shapes=block_shapes,
                 block_size_scales=block_size_scales,
                 metadata_by_pcp_rank=metadata_by_pcp_rank,
-                indexer_replication_sizes=indexer_replication_sizes if has_explicit_replication else None,
+                indexer_replication_sizes=indexer_replication_sizes,
             )
         return merged
 

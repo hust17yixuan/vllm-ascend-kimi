@@ -360,7 +360,7 @@ class MooncakeBaseConnectorWorker:
                 block_shapes_per_layer.append(block_shapes)
                 block_size_scales_per_layer.append(block_size_scales)
                 indexer_replication_sizes.append(
-                    spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 1
+                    spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
                 )
 
         unexpected_layers = kv_caches.keys() - configured_layer_names
@@ -375,6 +375,7 @@ class MooncakeBaseConnectorWorker:
             engine_id=self.engine_id,
             te_rpc_port=self.te_rpc_port,
             block_size=self.block_size,
+            cp_kv_cache_interleave_size=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
             num_blocks=self.num_blocks,
             layer_names=layer_names,
             layer_block_sizes=layer_block_sizes,
