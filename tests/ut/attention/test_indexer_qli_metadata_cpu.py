@@ -71,7 +71,10 @@ def runtime(monkeypatch):
         get_current_hardware_profile=lambda: None,
     )
     adaptor = load_methods(
-        DEVICE, "A5DeviceAdaptor", ["build_indexer_local_metadata", "indexer_select_local_candidates"], scope
+        DEVICE,
+        "A5DeviceAdaptor",
+        ["build_indexer_local_metadata", "indexer_select_local_candidates", "indexer_select_dcp_candidates"],
+        scope,
     )
     scope["DeviceOperator"] = adaptor
     backend = load_methods(INDEXER, "AscendSFAIndexerBackend", ["_get_local_qli_inputs"], scope)
@@ -103,6 +106,7 @@ def make_metadata(query_starts=(0, 2, 4), local_lengths=(31, 65), dtype=torch.in
         seq_lens=torch.tensor(local_lengths, dtype=dtype),
         qli_metadata=None,
         qli_metadata_group_id=None,
+        qli_dcp_args=None,
     )
 
 
@@ -433,3 +437,125 @@ def test_v2_runner_only_enables_supported_metadata_producers(a5, architecture, s
         sharded_check.assert_called_once_with(runner.vllm_config)
     else:
         sharded_check.assert_not_called()
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_a5_native_dcp_metadata_and_consumer_share_causal_contract(runtime, monkeypatch, rank):
+    metadata = make_metadata((0, 4, 8), (768, 1536))
+    global_lens = torch.tensor([6190, 12320], dtype=torch.int32)
+    metadata.qli_dcp_args = dict(global_seq_lens=global_lens, cp_world=8, cp_rank=rank, cp_interleave=768)
+    layers = [make_layer(runtime, f"layer{i}") for i in range(24)]
+    shared = [layer._get_local_qli_inputs(metadata) for layer in layers]
+    runtime.kernel.assert_called_once()
+    producer = runtime.kernel.call_args.kwargs
+    assert producer["causal_seqlens_kv_global"] is global_lens
+    assert producer["enable_dcp"] is True and producer["mask_mode"] == 3
+
+    key = torch.zeros(2, 16896, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    key = key.as_strided((2, 128, 1, 128), (16896, 128, 128, 1))
+    scale = torch.ones(2, 4224).as_strided((2, 128, 1, 1), (4224, 1, 1, 1))
+    output = (torch.zeros(12, 1, 2048, dtype=torch.int32), torch.zeros(12, 1, 2048, dtype=torch.bfloat16))
+    native = Mock(return_value=output)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", native, raising=False)
+    result = runtime.adaptor.indexer_select_dcp_candidates(
+        torch.zeros(12, 32, 128, dtype=torch.float8_e4m3fn),
+        torch.ones(12, 32),
+        key,
+        scale,
+        torch.zeros(2, 1, dtype=torch.int32),
+        shared[0][0],
+        shared[0][1],
+        torch.ones(12, 32),
+        qli_metadata=shared[0][2],
+        **metadata.qli_dcp_args,
+    )
+    assert result is output  # No standalone BF16 -> FP32 conversion.
+    args, consumer = native.call_args
+    assert args[1] is key and args[4].stride(0) == scale.stride(0)
+    assert args[4].data_ptr() == scale.data_ptr()
+    for name in (
+        "enable_dcp",
+        "cp_world",
+        "cp_rank",
+        "cp_kv_cache_interleave_size",
+        "causal_seqlens_kv_global",
+        "mask_mode",
+    ):
+        assert consumer[name] is producer[name] or consumer[name] == producer[name]
+    assert consumer["return_value"] == 1 and consumer["output_idx_offset"] is None
+    runtime.candidates.assert_not_called()
+
+
+def test_native_dcp_deferred_producer_refreshes_global_lengths(deferred_runtime):
+    env = deferred_runtime
+    global_lens = torch.tensor([6144, 12288], dtype=torch.int32)
+    seen = []
+    original = env.runtime.kernel.side_effect
+
+    def observe(*args, **kwargs):
+        seen.append(kwargs["causal_seqlens_kv_global"].clone())
+        assert kwargs["enable_dcp"] and kwargs["cp_rank"] == 7 and kwargs["mask_mode"] == 3
+        return original(*args, **kwargs)
+
+    env.runtime.kernel.side_effect = observe
+    for _ in range(2):
+        metadata = make_metadata()
+        metadata.qli_dcp_args = dict(global_seq_lens=global_lens, cp_world=8, cp_rank=7, cp_interleave=768)
+        global_lens.add_(4)
+        env.prepare(metadata, full_graph=True)
+        env.target.begin_forward()
+        for i in range(24):
+            make_layer(env.runtime, f"layer{i}")._get_local_qli_inputs(metadata)
+        env.target.finish()
+    assert env.runtime.kernel.call_count == 2
+    torch.testing.assert_close(seen[1] - seen[0], torch.tensor([4, 4], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("native,a3", [(False, False), (True, False), (False, True)])
+def test_metadata_builder_selects_row_lengths_or_native_dcp(runtime, monkeypatch, native, a3):
+    module = ModuleType("vllm_ascend.ops.triton.sharded_indexer")
+    module.build_local_key_lengths = Mock(side_effect=lambda seq, out, *args: out.copy_(seq))
+    module.build_local_lengths = Mock(side_effect=lambda seq, ends, out, visible, *args: out.copy_(seq))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    runtime.scope.update(
+        uses_native_int8_sparse_adaptor=lambda _: a3,
+        get_dcp_group=lambda: SimpleNamespace(world_size=8, rank_in_group=7),
+        get_cos_and_sin_mla=lambda positions, **kwargs: (positions, positions),
+        AscendSFAIndexerMetadata=SimpleNamespace,
+    )
+    builder = load_methods(INDEXER, "AscendSFAIndexerMetadataBuilder", ["_build"], runtime.scope)()
+    builder.use_dcp = builder.use_pcp = builder.use_dsa_cp = builder._device_metadata_enabled = False
+    builder.use_sharded_dcp, builder.use_native_dcp_qli = True, native
+    builder._mask_lim_slot_mapping = Mock()
+    builder._sharded_seq_buffers, builder._slot_capacity = {}, 16
+    builder.device, builder.kernel_block_size, builder.use_rope = torch.device("cpu"), 128, False
+    builder.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768),
+    )
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_input_tokens=12,
+        num_actual_tokens=8,
+        slot_mapping=torch.zeros(12, dtype=torch.int32),
+        positions=torch.zeros(12, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        seq_lens=torch.tensor([6144, 12288], dtype=torch.int32),
+        block_table_tensor=torch.zeros(2, 1, dtype=torch.int32),
+    )
+    metadata = builder._build(common, "target", False, False)
+    if native:
+        assert metadata.local_visible_lengths is None
+        assert metadata.qli_dcp_args["global_seq_lens"].data_ptr() == common.seq_lens.data_ptr()
+        assert metadata.qli_dcp_args["cp_rank"] == 7
+        assert builder._sharded_seq_buffers["target"][1].numel() == 0
+        module.build_local_key_lengths.assert_called_once()
+        module.build_local_lengths.assert_not_called()
+    elif a3:
+        assert metadata.qli_dcp_args is None and metadata.local_visible_lengths is None
+        module.build_local_key_lengths.assert_called_once()
+        module.build_local_lengths.assert_not_called()
+    else:
+        assert metadata.qli_dcp_args is None and metadata.local_visible_lengths.shape == (12, 1)
+        module.build_local_key_lengths.assert_not_called()
+        module.build_local_lengths.assert_called_once()

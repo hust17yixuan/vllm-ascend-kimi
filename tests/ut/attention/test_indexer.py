@@ -236,6 +236,7 @@ def test_sfa_indexer_builder_defers_local_qli_only_in_target_scope(mock_cos_sin,
     mock_cos_sin.return_value = (torch.zeros(5, 1, 1, 8), torch.zeros(5, 1, 1, 8))
     builder = _make_builder()
     builder.use_sharded_dcp = True
+    builder.use_native_dcp_qli = False
     builder.vllm_config.parallel_config.cp_kv_cache_interleave_size = 2
     config = builder.vllm_config.model_config.hf_text_config
     config.index_n_heads, config.index_head_dim = 32, 128
@@ -249,6 +250,7 @@ def test_sfa_indexer_builder_defers_local_qli_only_in_target_scope(mock_cos_sin,
 
     length_ops = ModuleType("vllm_ascend.ops.triton.sharded_indexer")
     length_ops.build_local_lengths = build_local_lengths
+    length_ops.build_local_key_lengths = Mock(side_effect=AssertionError("legacy producer test"))
     with (
         patch.dict("sys.modules", {length_ops.__name__: length_ops}),
         patch(

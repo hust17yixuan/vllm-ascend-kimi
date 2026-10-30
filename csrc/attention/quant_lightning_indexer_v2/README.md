@@ -79,7 +79,7 @@
 
 CP 场景下 KV cache 按 token 轮转切分到各卡，算子不再需要框架构造二维 mask，而是由 `enable_dcp` + `cp_world`/`cp_rank`/`cp_kv_cache_interleave_size` + `causal_seqlens_kv_global` 直接计算每行本 rank 的可见长度：
 
-```
+```text
 global_q = C - Q_len + i
 global_k = ((local_k // S) * P + r) * S + local_k % S
 visible  = (local_k < L) and (global_k <= global_q)
@@ -88,6 +88,7 @@ visible  = (local_k < L) and (global_k <= global_q)
 其中 `C = causal_seqlens_kv_global[b]`，`L = seqused_k[b]`（本地有效长度），`P/cp_world`、`r/cp_rank`、`S/cp_kv_cache_interleave_size`。
 
 DCP 约束（arch22：Atlas A2/A3；arch35：Ascend950/A5）：
+
 - `layout_q` 必须为 TND，`layout_k` 必须为 PA_BBND；
 - `cmp_ratio` 必须为 1（CP 不与 KV 压缩叠加）；
 - `candidate_mode` 必须为 3（DCP 与两级 candidate 互斥）；
@@ -110,6 +111,29 @@ DCP 的详细设计文档仅保留在本地，不入库；仓库内的接口、�
 | aclnn API | [test_aclnn_quant_lightning_indexer_v2](examples/test_aclnn_quant_lightning_indexer_v2.cpp) | 通过[aclnnQuantLightningIndexerV2](docs/aclnnQuantLightningIndexerV2.md)两段式接口调用QuantLightningIndexerV2算子。 |
 
 ## DCP 本地候选入口（Ascend 950 C8）
+
+### Kimi A5 native DCP 框架路径
+
+启用现有 sharded DCP indexer 时，A5 C8 自动使用 `npu_quant_lightning_indexer_v2`
+的 `enable_dcp=True` 路径，无需新增环境变量或服务参数。依赖包含 DCP 接口的
+QLI V2 和 metadata 算子包，以及重新编译的 vllm-ascend C++ 扩展。
+
+- 保持 FP8 E4M3 query/key、FP32 weights/descale、`quant_mode=1`、
+  `mask_mode=3`、`return_value=1`，key/scale 仍可共享非连续物理页。
+- metadata producer 和 QLI consumer 使用同一份全局 `causal_seqlens_kv_global`
+  及实际 DCP group 的 world/rank/interleave；`seqused_k` 仍是各请求本地有效 KV 长度。
+  metadata 在同一 forward 内跨层复用，保留 V2 runner 的提前生成和等待机制。
+- 框架只计算请求级本地 KV 长度，逐 query 因果可见范围由 QLI 内部计算。
+- 每个 rank 返回完整本地 K 个候选；现有候选打包算子将 BF16 score 转为 FP32
+  传输值，再映射全局 ID、交换并合并 TopK。这不提高原始 score 的精度。
+  C++ 绑定初始化图 padding 行为 `(-1, -inf)`，防止未写输出进入候选交换。
+
+非 A5、非 sharded DCP 及非 C8 路由不由本次接入切换。
+原有私有本地候选接口继续保留，其契约如下。
+
+回归入口：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_a5_qli_native_dcp.py`。
+覆盖因果边界、共享页 stride、长 KV、旧路径/CPU 数值对照、图重放和候选合并。
+单卡模拟 owner 合并不等于真实 DCP 通信或整网性能验证。
 
 `torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates` 使用现有 QLI
 Cube/Vector 计算和 BF16 派生比较键，输出本地 INT32 索引以及 FP32 传输格式的比较值，
