@@ -259,9 +259,20 @@ ge::graphStatus GroupedMatmulSituQuantBaseTiling::ParseInputAndAttr()
         }
     }
 
+    // tiling 只用到 compileInfo 里的 ubSize_ / aicNum_。CANN 9.3 由自动生成的 aclnn 入口走单算子
+    // 执行器（individual op）时不会构建 TilingParse 上下文，GetCompileInfo 返回空；此时用
+    // platformInfo 现场补齐，取值与 TilingPrepare4GroupedMatmulSituQuant 完全一致。
     auto compileInfoPtr = context_->GetCompileInfo<GMMSituCompileInfo>();
-    OP_CHECK_IF(compileInfoPtr == nullptr, OP_LOGE(context_->GetNodeName(), "CompileInfo is nullptr"),
-                return ge::GRAPH_FAILED);
+    GMMSituCompileInfo compileInfoOnPlatform;
+    if (compileInfoPtr == nullptr) {
+        const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
+        compileInfoOnPlatform.aicNum_ = ascendcPlatform.GetCoreNumAic();
+        compileInfoOnPlatform.aivNum_ = ascendcPlatform.GetCoreNumAiv();
+        ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, compileInfoOnPlatform.ubSize_);
+        ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::L1, compileInfoOnPlatform.l1Size_);
+        ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::L0_C, compileInfoOnPlatform.l0CSize_);
+        compileInfoPtr = &compileInfoOnPlatform;
+    }
 
     m_ = xShape->GetStorageShape().GetDim(0);
     k_ = xShape->GetStorageShape().GetDim(1);
