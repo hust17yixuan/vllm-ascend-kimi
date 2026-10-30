@@ -14,6 +14,7 @@
  */
 #include "attn_res_fwd_tiling.h"
 #include "attn_res_fwd_parallel_plan.h"
+#include "attn_res_fwd_legacy_plan.h"
 #include "../attn_res_fwd_validation.h"
 
 #include <algorithm>
@@ -45,13 +46,9 @@ constexpr size_t ATTR_NEED_BACKWARD_INDEX = 1;
 
 constexpr int64_t SYS_WORKSPACE_SIZE = 16777216;
 constexpr uint32_t UB_AVAIL_BYTES = 192U * 1024U; // DAV_2201 按 192KB 估算
-// TPipe/对齐/Que 头开销；过小会导致大 H RESIDENT 运行时 507035
-constexpr uint32_t UB_OVERHEAD_BYTES = 32U * 1024U;
 constexpr uint32_t ELEM_PER_BLK_BF16 = 16U;
 constexpr uint32_t ELEM_PER_BLK_FP32 = 8U;
 constexpr uint32_t ELEM_PER_REP_FP32 = 64U;
-constexpr uint32_t SCALAR_LOCAL_ELEMS = 8U;
-constexpr uint32_t STAGING_ALIGN_BYTES = 512U;
 constexpr uint32_t COOPERATIVE_BATCH_MODE = 1U;
 
 static inline uint32_t AlignUpU32(uint32_t val, uint32_t align)
@@ -60,14 +57,6 @@ static inline uint32_t AlignUpU32(uint32_t val, uint32_t align)
         return val;
     }
     return (val + align - 1U) / align * align;
-}
-
-static inline uint32_t AlignDownU32(uint32_t val, uint32_t align)
-{
-    if (align == 0) {
-        return val;
-    }
-    return (val / align) * align;
 }
 
 void AttnResFwdTiling::InitCompileInfo()
@@ -117,32 +106,12 @@ ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-uint32_t AttnResFwdTiling::GetMinStagingBytes() const
-{
-    // inv/probs 均经 Que 逐 token 直写 GM，不再占用 staging
-    return 0;
-}
-
 uint32_t AttnResFwdTiling::CalcMaxResidentRows(uint32_t hiddenSize) const
 {
-    // UB ≈ B*H*2 + 4*H*4(scoreWeight/vRow/out/brc) + B*4 + 2*H*2(Que) + overhead (+ minStaging)
-    // N_ub_max = floor( (UB - 4*H*4 - 2*H*2 - overhead - minStaging) / (H*2 + 4) )
-    // 保持保守估计，避免误选 RESIDENT（大 H 下 B 稍大即可能 UB 打满/精度异常）
-    if (hiddenSize == 0) {
-        return 0;
-    }
-    const uint64_t ubAvailBytes = compileInfo_.ubSize != 0 ? compileInfo_.ubSize : UB_AVAIL_BYTES;
-    const uint64_t workBytes =
-        static_cast<uint64_t>(4U) * hiddenSize * sizeof(float) +
-        static_cast<uint64_t>(2U) * hiddenSize * sizeof(uint16_t) + UB_OVERHEAD_BYTES +
-        static_cast<uint64_t>(GetMinStagingBytes()) +
-        (fuseAdd_ ? static_cast<uint64_t>(hiddenSize) * sizeof(uint16_t) : 0);
-    if (workBytes >= ubAvailBytes) {
-        return 0;
-    }
-    const uint64_t remain = ubAvailBytes - workBytes;
-    const uint64_t perRow = static_cast<uint64_t>(hiddenSize) * sizeof(uint16_t) + sizeof(float);
-    return static_cast<uint32_t>(remain / perRow);
+    const uint64_t available = compileInfo_.ubSize != 0 ? compileInfo_.ubSize : UB_AVAIL_BYTES;
+    const AttnResFwd::LegacyUbConfig config{true, fuseAdd_ || tilingData_.fusedChain != 0,
+        tilingData_.needBackward != 0, compileInfo_.regBase, false};
+    return AttnResFwd::LegacyResidentRowLimit(hiddenSize, available, config, fuseAdd_);
 }
 
 bool AttnResFwdTiling::CanResidentAllBlocks(uint32_t blockCount, uint32_t hiddenSize) const
@@ -152,41 +121,9 @@ bool AttnResFwdTiling::CanResidentAllBlocks(uint32_t blockCount, uint32_t hidden
 
 uint64_t AttnResFwdTiling::EstimateUbComputeBytes(bool resident) const
 {
-    const uint32_t H = tilingData_.hiddenSize;
-    const uint32_t B = tilingData_.blockCount;
-    const uint32_t HAlignBf16 = AlignUpU32(H, ELEM_PER_BLK_BF16);
-    const uint32_t HAlignFp32 = AlignUpU32(H, ELEM_PER_BLK_FP32);
-    // 与 arch22 / kernel 一致：meta 按 32B block（8 fp32）对齐
-    const uint32_t metaAlign = AlignUpU32(B, ELEM_PER_BLK_FP32);
-
-    uint64_t ub = 0;
-    if (resident) {
-        ub += static_cast<uint64_t>(1) * HAlignBf16 * sizeof(uint16_t); // inQue
-        ub += static_cast<uint64_t>(1) * HAlignBf16 * sizeof(uint16_t); // outQue
-        ub += static_cast<uint64_t>(B) * HAlignBf16 * sizeof(uint16_t); // vBf16 resident
-    } else {
-        ub += static_cast<uint64_t>(2) * HAlignBf16 * sizeof(uint16_t); // inQue BUFFER_NUM=2
-        ub += static_cast<uint64_t>(1) * HAlignBf16 * sizeof(uint16_t); // outQue
-    }
-    ub += static_cast<uint64_t>(3) * HAlignFp32 * sizeof(float); // scoreWeight + vRow + outFp32
-    // A5's generic softmax loads complete registers, including the masked tail.
-    const uint32_t scoreElems = compileInfo_.regBase && B > 2U * ELEM_PER_REP_FP32 ?
-        AlignUpU32(metaAlign, ELEM_PER_REP_FP32) : metaAlign;
-    ub += static_cast<uint64_t>(scoreElems) * sizeof(float); // vecMeta
-    const uint32_t scratchElems = compileInfo_.supportsCooperative && !compileInfo_.regBase ?
-        std::max(metaAlign, ELEM_PER_REP_FP32) : metaAlign;
-    ub += static_cast<uint64_t>(scratchElems) * sizeof(float); // metaSoftmax; arch22 Brcb needs 256B.
-    ub += static_cast<uint64_t>(metaAlign) * ELEM_PER_BLK_FP32 * sizeof(float); // metaBrc[n*8] after Softmax Brcb
-    ub += static_cast<uint64_t>(SCALAR_LOCAL_ELEMS) * sizeof(float);
-    if (tilingData_.needBackward != 0) {
-        ub += static_cast<uint64_t>(ELEM_PER_BLK_FP32) * sizeof(float); // invQue_ 1 block
-        ub += static_cast<uint64_t>(metaAlign) * sizeof(float);         // probsQue_ AlignUp(B, 8)
-    }
-    if (fuseAdd_) {
-        ub += static_cast<uint64_t>(HAlignBf16) * sizeof(uint16_t);
-    }
-    ub += UB_OVERHEAD_BYTES;
-    return ub;
+    const AttnResFwd::LegacyUbConfig config{resident, fuseAdd_ || tilingData_.fusedChain != 0,
+        tilingData_.needBackward != 0, compileInfo_.regBase, false};
+    return AttnResFwd::LegacyUbBytes(tilingData_.hiddenSize, tilingData_.blockCount, config);
 }
 
 ge::graphStatus AttnResFwdTiling::FillStagingFields()

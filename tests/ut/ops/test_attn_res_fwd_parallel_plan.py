@@ -14,6 +14,63 @@ from pathlib import Path
 
 
 class AttnResParallelPlanTest(unittest.TestCase):
+    def test_legacy_ub_budget_and_resident_boundary(self):
+        compiler = shutil.which("c++")
+        if compiler is None:
+            self.skipTest("A C++ compiler is required to exercise the legacy UB planner")
+        root = Path(__file__).resolve().parents[3]
+        source = r"""
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+#include "csrc/attention/attn_res_fwd/op_host/attn_res_fwd_legacy_plan.h"
+using namespace AttnResFwd;
+int main() {
+    LegacyUbConfig config{true, true, false, false, false};
+    assert(LegacyUbBytes(7168, 2, config) == 176704);
+    assert(LegacyMaxResidentRows(7168, 192*1024, config) == 3);
+    assert(LegacyResidentRowLimit(7168, 192*1024, config, true) == 3);
+    config.regBase = true;
+    assert(LegacyUbBytes(7168, 6, config) == 233824);
+    assert(LegacyMaxResidentRows(7168, 248*1024, config) == 7);
+    assert(LegacyMaxResidentRows(7168, 256*1024, config) == 7);
+    assert(LegacyResidentRowLimit(7168, 248*1024, config, true) == 4);
+    assert(LegacyResidentRowLimit(7168, 256*1024, config, true) == 4);
+    assert(LegacyMaxResidentRows(0, 256*1024, config) == 0);
+    assert(LegacyMaxResidentRows(7168, LEGACY_UB_RESERVE_BYTES, config) == 0);
+    for (uint32_t hidden : {1U, 15U, 16U, 17U, 1537U, 7168U, 8193U, 32769U})
+    for (uint32_t rows : {1U, 2U, 5U, 6U, 7U, 9U, 65U, 128U, 129U, 2049U})
+    for (bool fused : {false, true})
+    for (bool backward : {false, true})
+    for (bool reg : {false, true})
+    for (bool cached : {false, true}) {
+        LegacyUbConfig c{true, fused, backward, reg, cached};
+        const auto bytes = LegacyUbBytes(hidden, rows, c);
+        assert(LegacyMaxResidentRows(hidden, bytes, c) == rows);
+        const auto admitted = LegacyResidentRowLimit(hidden, bytes, c, fused);
+        assert(admitted <= rows);
+        if (admitted) assert(LegacyUbBytes(hidden, admitted, c) <= bytes);
+        assert(LegacyMaxResidentRows(hidden, bytes-1, c) == rows-1);
+        c.cacheOutputNorm = !cached;
+        const uint64_t rowBytes = ((uint64_t(hidden)+15)/16)*32;
+        const auto changed = LegacyUbBytes(hidden, rows, c);
+        assert(cached ? bytes-changed == rowBytes : changed-bytes == rowBytes);
+        c.resident = false;
+        assert(LegacyUbBytes(hidden, rows, c) >= LEGACY_UB_RESERVE_BYTES);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            cpp = Path(directory) / "legacy_ub.cpp"
+            binary = Path(directory) / "legacy_ub.exe"
+            cpp.write_text(source, encoding="utf-8")
+            subprocess.run(
+                [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(root), str(cpp), "-o", str(binary)],
+                check=True,
+                timeout=180,
+            )
+            subprocess.run([str(binary)], check=True, timeout=60)
+
     def test_production_kernel_with_cpu_api_shim(self):
         self._run_production_kernel_with_cpu_api_shim(False)
 

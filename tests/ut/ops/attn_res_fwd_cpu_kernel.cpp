@@ -6,6 +6,7 @@
 #include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_cooperative.h"
 #include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_token_group.h"
 #include "csrc/attention/attn_res_fwd/op_kernel/arch22/attn_res_fwd_resident.h"
+#include "csrc/attention/attn_res_fwd/op_host/attn_res_fwd_legacy_plan.h"
 #ifdef ATTN_RES_TEST_REGBASE
   #include "attn_res_fwd_regbase_cpu_stubs.h"
   #include "csrc/attention/attn_res_fwd/op_kernel/arch35/attn_res_fwd_cooperative.h"
@@ -34,8 +35,7 @@ void CheckPrecision(const std::vector<bfloat16_t>& actual, const std::vector<bfl
   assert(passed >= (actual.size() * 99 + 99) / 100);
 }
 
-void Run(Case c, Path path = Path::COOPERATIVE) {
-  constexpr uint64_t ubBytes = 192 * 1024;
+void Run(Case c, Path path = Path::COOPERATIVE, uint64_t ubBytes = 192 * 1024) {
 #ifdef ATTN_RES_TEST_REGBASE
   constexpr bool regBase = true;
 #else
@@ -221,11 +221,17 @@ void Run(Case c, Path path = Path::COOPERATIVE) {
           AttnResFwd::AttnResFwdResident<bfloat16_t, true> kernel(&pipe, &tiling);
           kernel.Init(params);
           assert(pipe.ubBytes <= ubBytes);
+          const AttnResFwd::LegacyUbConfig budget{path == Path::RESIDENT, true, false, false, false};
+          assert(AttnResFwd::LegacyUbBytes(c.hidden, c.valid + 1, budget) ==
+                 pipe.ubBytes + AttnResFwd::LEGACY_UB_RESERVE_BYTES);
           kernel.Process();
         } else {
           AttnResFwd::AttnResFwdReload<bfloat16_t, true> kernel(&pipe, &tiling);
           kernel.Init(params);
           assert(pipe.ubBytes <= ubBytes);
+          const AttnResFwd::LegacyUbConfig budget{path == Path::RESIDENT, true, false, false, false};
+          assert(AttnResFwd::LegacyUbBytes(c.hidden, c.valid + 1, budget) ==
+                 pipe.ubBytes + AttnResFwd::LEGACY_UB_RESERVE_BYTES);
           kernel.Process();
         }
       } catch (...) {
@@ -327,6 +333,10 @@ int main() {
   Run({16, 4, 7168, 40, true, true, false, false}, Path::RELOAD);
   Run({1, 2048, 1, 40, true, false, true, true}, Path::RESIDENT);
   Run({1, 2048, 32, 40, true, false, true, true}, Path::RELOAD);
+  Run({16, 0, 7168, 40, true, true, true, true}, Path::RESIDENT);
+  Run({16, 2, 7168, 40, true, true, true, true}, Path::RESIDENT);
+  Run({16, 5, 7168, 56, false, true, true, true}, Path::RESIDENT, 248 * 1024);
+  Run({16, 6, 7169, 56, true, true, true, true}, Path::RESIDENT, 248 * 1024);
   std::cout << "CPU shim: " << sizeof(cases) / sizeof(cases[0]) << " cooperative kernel cases passed\n";
-  std::cout << "CPU shim: 5 resident/reload regression cases passed\n";
+  std::cout << "CPU shim: 9 resident/reload regression cases passed\n";
 }
