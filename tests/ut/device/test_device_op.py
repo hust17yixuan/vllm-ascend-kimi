@@ -95,7 +95,7 @@ def test_sparse_attention_query_group_padding_preserves_outputs(group_size, num_
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
 @pytest.mark.parametrize("return_lse,native_tensor", [(False, False), (False, True), (True, False)])
 @pytest.mark.parametrize("rope_dim", [0, 2])
-def test_fp8_sparse_attention_padding_preserves_attention_and_lse(
+def test_fp8_sparse_attention_native_heads_preserve_attention_and_lse(
     group_size, num_kv_heads, return_lse, native_tensor, rope_dim
 ):
     generator = torch.Generator().manual_seed(42)
@@ -120,7 +120,8 @@ def test_fp8_sparse_attention_padding_preserves_attention_and_lse(
     def native_op(**kwargs):
         q = kwargs["query"]
         assert q.is_contiguous()
-        assert q.shape[1] // num_kv_heads in (1, 2, 4, 8, 16, 32, 48, 64, 128)
+        assert q.shape[1] // num_kv_heads == group_size
+        assert kwargs["return_softmax_lse"]
         assert kwargs["key"] is key and kwargs["block_table"] is table and kwargs["sparse_indices"] is topk
         output, maximum, total = reference(q[..., :dim], q[..., dim:])
         if native_tensor:
@@ -135,7 +136,7 @@ def test_fp8_sparse_attention_padding_preserves_attention_and_lse(
         mock.patch(
             "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
             create=True,
-            side_effect=native_op,
+            side_effect=AssertionError("QSFA must use the custom operator"),
         ),
     ):
         actual = BaseDeviceAdaptor.execute_sparse_flash_attention_process(

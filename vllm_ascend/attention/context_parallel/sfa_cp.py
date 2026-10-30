@@ -1904,7 +1904,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         packed_query_kwargs = {}
         if kv_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
             # Quantized SFA consumes the complete gathered query on A3/A5.
-            # The adaptor handles contiguity and any required head padding.
+            # The adaptor materializes contiguous TND storage when needed.
             packed_query_kwargs["packed_query"] = self._finish_dcp_packed_gather(
                 gather_context,
                 keep_view=not enable_sfa_dcp_force_tmajor_restore(),

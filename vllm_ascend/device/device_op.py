@@ -693,87 +693,37 @@ class BaseDeviceAdaptor:
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
+        # Reuse the packed gather without splitting and concatenating it again.
         query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
-        qk_rope_head_dim = (
+        rope_head_dim = (
             sfa_impl.qk_rope_head_dim
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         )
-        pad_query_groups = False
-        supported_groups = None
-        if kv.dtype == torch.int8 and uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
-            supported_groups = (1, 2, 4, 8, 16, 32, 64, 128)
-        elif kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
-        if supported_groups is not None:
-            num_kv_heads = kv.shape[2]
-            query_group_size = query.shape[1] // num_kv_heads
-            padded_group_size = next((size for size in supported_groups if size >= query_group_size), query_group_size)
-            pad_query_groups = padded_group_size != query_group_size
-            if pad_query_groups:
-                # Keep legacy group padding in the adaptor, operating on the
-                # complete query so NoPE never pads a zero-width RoPE tensor.
-                query = F.pad(
-                    query.unflatten(1, (num_kv_heads, query_group_size)),
-                    (0, 0, 0, padded_group_size - query_group_size),
-                ).flatten(1, 2)
-        query = query.contiguous()
-        if return_lse or qk_rope_head_dim == 0:
-            result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                query=query,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-                key_quant_mode=2,
-                value_quant_mode=2,
-                rope_head_dim=qk_rope_head_dim,
-                return_softmax_lse=return_lse,
-            )
-        else:
-            result = torch_npu.npu_kv_quant_sparse_flash_attention(
-                query=query,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-                key_quant_mode=2,
-                value_quant_mode=2,
-                rope_head_dim=qk_rope_head_dim,
-            )
-        if not pad_query_groups:
-            return result
-        output = result[0] if isinstance(result, tuple) else result
-        output = (
-            output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size].flatten(1, 2).contiguous()
+        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            query=query.contiguous(),
+            key=kv,
+            value=kv,
+            sparse_indices=topk_indices,
+            scale_value=sfa_impl.scale,
+            sparse_block_size=1,
+            block_table=block_table,
+            actual_seq_lengths_query=actual_seq_lengths_query,
+            actual_seq_lengths_kv=actual_seq_lengths_key,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=sparse_mode,
+            attention_mode=2,
+            quant_scale_repo_mode=1,
+            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
+            key_quant_mode=2,
+            value_quant_mode=2,
+            rope_head_dim=rope_head_dim,
+            # The A5 kernel trims trailing -1 indices only in its LSE path.
+            # The caller discards statistics when return_lse is false.
+            return_softmax_lse=True,
         )
-        if isinstance(result, tuple):
-            _, softmax_max, softmax_sum = result
-            if return_lse:
-                softmax_max = softmax_max[..., :query_group_size].contiguous()
-                softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-            return output, softmax_max, softmax_sum
-        return output
 
     # ===== SWA / Compressor KV Scatter =====
 
@@ -1235,53 +1185,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             num_heads=num_heads,
             scale=scale,
             **kwargs,
-        )
-
-    @staticmethod
-    def _execute_kv_quant_sparse_flash_attention_vllm(
-        sfa_impl,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        kv: torch.Tensor,
-        block_table: torch.Tensor,
-        topk_indices: torch.Tensor,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
-        *,
-        sparse_mode: int = 3,
-        return_lse: bool = False,
-        packed_query: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # The custom A5 kernel supports native query groups 1..128.
-        # Packed DCP input avoids materializing two split views and cat.
-        query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
-        rope_head_dim = (
-            sfa_impl.qk_rope_head_dim
-            if packed_query is not None
-            else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
-        )
-        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-            query=query.contiguous(),
-            key=kv,
-            value=kv,
-            sparse_indices=topk_indices,
-            scale_value=sfa_impl.scale,
-            sparse_block_size=1,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_key,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=sparse_mode,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-            key_quant_mode=2,
-            value_quant_mode=2,
-            rope_head_dim=rope_head_dim,
-            # The A5 kernel trims trailing -1 indices only in its LSE path.
-            # The caller discards statistics when return_lse is false.
-            return_softmax_lse=True,
         )
 
     @staticmethod

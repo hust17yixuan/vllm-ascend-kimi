@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A5 QSFA native heads, statistics, and graph replay (requires PR #54)."""
+"""A3/A5 QSFA native heads, statistics, and graph replay (requires PR #54)."""
 
 from types import SimpleNamespace
 
@@ -10,12 +10,12 @@ import torch_npu  # noqa: F401
 
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.device.device_op import get_device_adaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 
 pytestmark = pytest.mark.skipif(
-    get_ascend_device_type() != AscendDeviceType.A5,
-    reason="Requires Ascend950 and the custom QSFA kernel from PR #54.",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires A2/A3/A5 and the custom QSFA kernel from PR #54.",
 )
 
 
@@ -24,13 +24,14 @@ def _make_case(heads, rope_dim, query_tokens, count):
     page_size, nope_dim, tile_size = 128, 512, 128
     length = 4096 if count == 2048 else 128
     query = torch.randn(query_tokens, heads, nope_dim + rope_dim, generator=generator).to(torch.bfloat16)
-    key_nope = (torch.randn(length, 1, nope_dim, generator=generator) * 2).to(torch.float8_e4m3fn)
+    kv_dtype = torch.float8_e4m3fn if get_ascend_device_type() == AscendDeviceType.A5 else torch.int8
+    key_nope = (torch.randn(length, 1, nope_dim, generator=generator) * 2).to(kv_dtype)
     key_rope = torch.randn(length, 1, rope_dim, generator=generator).to(torch.bfloat16)
     scales = torch.rand(length, 1, nope_dim // tile_size, generator=generator) * 0.1 + 0.05
     cache = (
         torch.cat((key_nope.view(torch.uint8), key_rope.view(torch.uint8), scales.view(torch.uint8)), -1)
         .reshape(length // page_size, page_size, 1, -1)
-        .view(torch.float8_e4m3fn)
+        .view(kv_dtype)
     )
     indices = torch.full((query_tokens, 1, 2048), -1, dtype=torch.int32)
     # All selected tokens are visible to every query in this chunk.
@@ -84,7 +85,7 @@ def _run_adaptor(inputs, return_lse, *, packed=False):
     rope_dim = inputs["rope_head_dim"]
     query = inputs["query"]
     nope, rope = query.split((512, rope_dim), dim=-1)
-    return A5DeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+    return get_device_adaptor()._execute_kv_quant_sparse_flash_attention_vllm(
         SimpleNamespace(scale=inputs["scale_value"], qk_rope_head_dim=rope_dim),
         nope,
         rope,
@@ -103,7 +104,7 @@ def _run_adaptor(inputs, return_lse, *, packed=False):
 @pytest.mark.parametrize("rope_dim", [0, 64])
 @pytest.mark.parametrize("query_tokens,count,sparse_mode", [(1, 0, 0), (1, 32, 3), (4, 2048, 0)])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_a5_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
+def test_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, return_lse):
     inputs, key, value = _make_case(heads, rope_dim, query_tokens, count)
     inputs["sparse_mode"] = sparse_mode
     result = _run_adaptor(inputs, return_lse)
@@ -112,7 +113,7 @@ def test_a5_native_heads(heads, rope_dim, query_tokens, count, sparse_mode, retu
 
 @pytest.mark.parametrize("heads", [12, 24, 65, 96, 97, 128])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_a5_mixed_empty_and_nonempty_rows(heads, return_lse):
+def test_mixed_empty_and_nonempty_rows(heads, return_lse):
     inputs, key, value = _make_case(heads, 64, 4, 2048)
     counts = (0, 32, 256, 2048)
     indices = inputs["sparse_indices"].cpu()
@@ -139,7 +140,7 @@ def test_a5_mixed_empty_and_nonempty_rows(heads, return_lse):
 
 @pytest.mark.parametrize("heads", [12, 24, 65, 96, 97, 128])
 @pytest.mark.parametrize("rope_dim", [0, 64])
-def test_a5_packed_query_changed_input_graph_replay(heads, rope_dim):
+def test_packed_query_changed_input_graph_replay(heads, rope_dim):
     inputs, key, value = _make_case(heads, rope_dim, 4, 32)
     inputs["sparse_mode"] = 0
     storage = inputs["query"].transpose(0, 1).contiguous()
