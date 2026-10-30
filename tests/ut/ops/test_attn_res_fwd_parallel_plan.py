@@ -274,7 +274,7 @@ int main() {
             assert(p.usedCores == tokens * p.tokenGroupSize);
             assert(p.cachedRows < (rows + p.tokenGroupSize - 1) / p.tokenGroupSize);
             assert(TokenGroupUbBytes(rows, tile, regBase, p.tokenGroupSize) + uint64_t(p.cachedRows) * tile * 2 <= ub);
-            if (p.tokenGroupSize > 1)
+            if (p.tokenGroupSize > 1 && tokens <= cores / COOPERATIVE_LOW_TOKEN_OCCUPANCY)
                 assert((rows + p.tokenGroupSize - 1) / p.tokenGroupSize == (tasks + cores - 1) / cores);
         } else {
             assert(p.usedCores == std::min<uint64_t>(cores, tasks));
@@ -315,11 +315,11 @@ int main() {
     assert(!MakeParallelPlan(1, 9, 7168, 40, paddedBudget - 1, true, true).rowParallel);
     assert(MakeParallelPlan(1, 9, 7168, 40, 192*1024, true, true).usedCores == 9);
     assert(MakeParallelPlan(4, 9, 7168, 40, 192*1024, true, true).usedCores == 36);
-    // B=16 keeps full-H output ownership and uses all AIVs for scoring.
+    // B=16 keeps full-H output ownership with multiple score workers per token.
     for (bool regBase : {false, true}) {
         const uint32_t cores = regBase ? 56 : 40;
         auto batch16 = MakeParallelPlan(16, 9, 7168, cores, 192*1024, true, true, regBase);
-        assert(batch16.rowParallel && batch16.usedCores == (regBase ? 48U : 40U));
+        assert(batch16.rowParallel && batch16.usedCores == (regBase ? 48U : 32U));
         assert(batch16.scoreSplits == 1 && batch16.outputSplits == 1);
         assert(batch16.workspaceBytes == uint64_t(16 * 9) * COOPERATIVE_SLOT_BYTES);
         assert(MakeParallelPlan(cores / 2, 17, 7168, cores, 192*1024, true, true, regBase).rowParallel);
@@ -332,16 +332,16 @@ int main() {
         assert(bool(a5.rowParallel));
         assert(MakeParallelPlan(8, n + 1, 7168, 56, 192*1024, true, true, true).rowParallel);
     }
-    // Host dispatch must reserve the new kernels for cross-core scoring.
-    // These cases cover the boundary where a one-worker plan is declined;
-    // the existing RESIDENT/RELOAD selector then owns the token.
+    // Every target case must stay on a new cross-core scoring path.
+    // Whole-row high-occupancy plans use uniform groups rather than falling
+    // back to a one-worker token plan or the legacy kernels.
     for (bool regBase : {false, true}) {
         const uint32_t cores = regBase ? 56 : 40;
         const uint64_t ub = (regBase ? 248ULL : 192ULL) * 1024;
         for (uint32_t n = 1; n <= 8; ++n) {
             auto candidate = MakeParallelPlan(16, n + 1, 7168, cores, ub, true, true, regBase);
-            const bool legacyToken = regBase ? n <= 6 : n <= 5;
-            assert(ShouldUseCooperativeKernel(candidate) == !legacyToken);
+            assert(ShouldUseCooperativeKernel(candidate));
+            assert(candidate.usedCores > 16 && candidate.tokenGroupSize > 1);
             for (uint32_t tokens : {1U, 4U, 8U}) {
                 auto parallel = MakeParallelPlan(tokens, n + 1, 7168, cores, ub, true, true, regBase);
                 assert(ShouldUseCooperativeKernel(parallel));
@@ -363,7 +363,7 @@ int main() {
     auto group = MakeParallelPlan(16, 8, 7168, 56, 192*1024, true, true, true);
     assert(group.usedCores == 48 && group.tokenGroupSize == 3 && group.cachedRows == 2);
     auto local = MakeParallelPlan(16, 3, 7168, 56, 248*1024, true, true, true);
-    assert(local.usedCores == 16 && local.tokenGroupSize == 1 && local.cachedRows == 2);
+    assert(local.usedCores == 48 && local.tokenGroupSize == 3 && local.cachedRows == 0);
     assert(MakeParallelPlan(1, 9, 32768, 40, 192*1024, true, true).scoreSplits > 1);
     auto large = MakeParallelPlan(4, 9, 32768, 40, 192*1024, true, true);
     assert(large.usedCores && uint64_t(4*9) * large.scoreSplits > large.usedCores);

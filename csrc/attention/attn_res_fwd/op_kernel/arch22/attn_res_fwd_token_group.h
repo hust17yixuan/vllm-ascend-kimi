@@ -82,14 +82,20 @@ class AttnResFwdTokenGroup {
     const uint32_t token = core_ / groupSize_;
     const uint32_t lane = core_ % groupSize_;
     LoadScoreWeight(0, hidden_);
-    if (groupSize_ == 1) {
-      Duplicate(scores_, 0.0f, metaElems_);
+    if (lane == 0) {
+      Duplicate(scores_, SOFTMAX_PAD, metaElems_);
       PipeBarrier<PIPE_V>();
     }
     for (uint32_t position = lane; position < rows_; position += groupSize_) {
       const uint32_t residual = position == 0 ? tiling_->numBlocks : position - 1;
-      ScoreRow(token, residual, groupSize_ == 1 ? scores_[residual] : scalar_);
-      if (groupSize_ > 1) WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+      ScoreRow(token, residual, lane == 0 ? scores_[residual] : scalar_);
+      if (lane != 0) WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+    }
+    // Prefix GM emission may overlap read-only scoring of its BF16 source.
+    // Retire every pending write before cross-core readiness or output reuse.
+    if (prefixWritePending_) {
+      WaitForOutput();
+      prefixWritePending_ = false;
     }
     // The condition is common to every launched AIV. Local groups need no GM exchange.
     if (groupSize_ > 1) SyncAll<true>();
@@ -220,22 +226,27 @@ class AttnResFwdTokenGroup {
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
     auto in = ReadRow(prefix_, offset, count);
-    CopyBf16(rowBf16_, in, count);
-    inQue_.FreeTensor(in);
     if (tiling_->fusedAdd != 0) {
-      CastToFloat(row_, rowBf16_, count);
-      in = ReadRow(addend_, offset, count);
+      // The dequeued prefix owns one physical buffer. Prefetch addend into
+      // the other while casting prefix, and avoid the redundant BF16 copy.
+      EnqueueRow(addend_, offset, count);
+      CastToFloat(row_, in, count);
+      inQue_.FreeTensor(in);
+      in = inQue_.template DeQue<D_IN>();
       CastToFloat(acc_, in, count);
       inQue_.FreeTensor(in);
       Add(row_, row_, acc_, count);
       PipeBarrier<PIPE_V>();
       CastToBf16(rowBf16_, row_, count);
-      WriteRow(prefixOut_, offset, count);
+      WritePrefixRow(prefixOut_, offset, count);
+    } else {
+      CopyBf16(rowBf16_, in, count);
+      inQue_.FreeTensor(in);
     }
     if (tiling_->blockWriteIdx >= 0) {
       const uint64_t bankOffset = static_cast<uint64_t>(token) * tiling_->blockTokenStride +
                                   static_cast<uint64_t>(tiling_->blockWriteIdx) * hidden_ + start;
-      WriteRow(bank_, bankOffset, count);
+      WritePrefixRow(bank_, bankOffset, count);
     }
   }
 
@@ -297,6 +308,7 @@ class AttnResFwdTokenGroup {
     DataCopyExtParams copy{1, FLOAT_BLOCK_ELEMS * sizeof(float), 0, 0, 0};
     DataCopyPad(workspace_[slot * FLOAT_BLOCK_ELEMS], out, copy);
     WaitForOutput();
+    prefixWritePending_ = false;
     statQue_.FreeTensor(out);
   }
 
@@ -310,16 +322,23 @@ class AttnResFwdTokenGroup {
   }
 
   __aicore__ inline void ReadScores() {
-    auto in = ReadSlots(static_cast<uint64_t>(outputToken_) * rows_, rows_);
-    Duplicate(scores_, SOFTMAX_PAD, metaElems_);
-    PipeBarrier<PIPE_V>();
-    for (uint32_t n = 0; n < rows_; ++n) {
-      // WholeReduceSum permits a compact, four-byte-aligned destination.
-      // Each slot contains one score partial and seven initialized zeros.
-      // Reduce the aligned score slot into a compact scalar.
-      ReduceSumHalfInterval(scores_[n], in[n * FLOAT_BLOCK_ELEMS], FLOAT_BLOCK_ELEMS);
+    // Leader-owned scores already reside in scores_. Read only remote slots;
+    // those runs stop before each leader-owned candidate and before prefix.
+    const uint64_t base = static_cast<uint64_t>(outputToken_) * rows_;
+    for (uint32_t start = 0; start < tiling_->numBlocks;) {
+      if ((start + 1) % groupSize_ == 0) {
+        ++start;
+        continue;
+      }
+      const uint32_t run = groupSize_ - 1 - start % groupSize_;
+      const uint32_t count = run < tiling_->numBlocks - start ? run : tiling_->numBlocks - start;
+      auto in = ReadSlots(base + start, count);
+      for (uint32_t i = 0; i < count; ++i) {
+        ReduceSumHalfInterval(scores_[start + i], in[i * FLOAT_BLOCK_ELEMS], FLOAT_BLOCK_ELEMS);
+      }
+      metaQue_.FreeTensor(in);
+      start += count;
     }
-    metaQue_.FreeTensor(in);
   }
 
   __aicore__ inline void Softmax() {
@@ -428,6 +447,16 @@ class AttnResFwdTokenGroup {
     CastToBf16(rowBf16_, row_, outputCount_);
   }
 
+  __aicore__ inline void WritePrefixRow(const GlobalTensor<D_IN>& gm, uint64_t offset, uint32_t count) {
+    // Direct UB output: fence Vector production before MTE3 consumption.
+    const auto event = static_cast<event_t>(pipe_->FetchEventID(HardEvent::V_MTE3));
+    SetFlag<HardEvent::V_MTE3>(event);
+    WaitFlag<HardEvent::V_MTE3>(event);
+    DataCopyExtParams copy{1, static_cast<uint32_t>(count * sizeof(D_IN)), 0, 0, 0};
+    DataCopyPad(gm[offset], rowBf16_, copy);
+    prefixWritePending_ = true;
+  }
+
   __aicore__ inline void WriteRow(const GlobalTensor<D_IN>& gm, uint64_t offset, uint32_t count) {
     // Direct UB output: fence Vector production before MTE3 consumption.
     const auto event = static_cast<event_t>(pipe_->FetchEventID(HardEvent::V_MTE3));
@@ -438,6 +467,7 @@ class AttnResFwdTokenGroup {
     WaitForOutput();
   }
 
+  bool prefixWritePending_{false};
   TPipe* pipe_;
   const AttnResFwdTilingData* tiling_;
   uint32_t core_;
