@@ -7,7 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MambaSpec
+from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    build_sfa_dcp_compact_kv_metadata,
+    get_sfa_dcp_local_block_table,
+    get_sfa_dcp_max_local_block_table_cols,
+)
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.core.paired_sfa_cache import (
     is_paired_sfa_cache,
@@ -70,6 +76,51 @@ def test_token_blocks_unchanged_and_components_share_ids():
     assert len(plan.kv_cache_tensors) == 48
     assert len(groups[0].kv_cache_spec.kv_cache_specs) == 48
     assert all(t.offset == t.layer_stride == 0 for t in plan.kv_cache_tensors)
+
+
+@pytest.mark.parametrize("suffix", [".attn", ".indexer.k_cache"])
+def test_metadata_kernel_view_preserves_physical_dcp_pages(suffix):
+    specs = make_specs()
+    paired_sfa_cache_groups(make_config(), specs)
+    name = "model.layers.3" + suffix
+
+    class Builder:
+        requires_block_table_width = False
+
+        def __init__(self, spec, *_args, **_kwargs):
+            self.spec = spec
+
+        def set_kernel_block_size(self, size):
+            self.kernel_block_size = size
+
+    group = AttentionGroup(
+        backend=SimpleNamespace(get_builder_cls=lambda: Builder),
+        layer_names=[name],
+        kv_cache_spec=specs[name],
+        kv_cache_group_id=0,
+    )
+    group.create_metadata_builders(make_config(), torch.device("cpu"), kernel_block_size=128)
+    builder = group.get_metadata_builder(0)
+    assert builder.kernel_block_size == 128
+    physical = builder.spec.block_size
+    local_cols = get_sfa_dcp_max_local_block_table_cols(32768, physical, 8, physical // 128)
+    # The scheduler allocated three physical pages, each containing 12 kernel pages.
+    actual_table = torch.arange(36, dtype=torch.int32).view(1, 36)
+    local_table = get_sfa_dcp_local_block_table(actual_table, 1, local_cols)
+    order = torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], dtype=torch.int32)
+    ids, table = build_sfa_dcp_compact_kv_metadata(
+        local_table,
+        torch.arange(local_cols * 8),
+        order,
+        128,
+        1536,
+        global_dcp_block_table=local_table,
+        global_dcp_num_blocks=torch.tensor([36]),
+    )
+    assert physical == 1536 and local_cols == 36
+    assert ids.tolist() == list(range(36))
+    expected = [order[column // 12 % 8].item() * 36 + column // 96 * 12 + column % 12 for column in range(36 * 8)]
+    assert table.tolist() == [expected]
 
 
 def test_pipeline_projection_retains_only_local_slot_cost():

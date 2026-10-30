@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,26 @@ def test_matching_ascend_mla_specs_merge():
     spec = _mla_spec()
     assert AscendMLAAttentionSpec.merge([spec, spec]) == spec
     assert is_kv_cache_spec_uniform({"layer0": spec, "layer1": spec})
+
+
+@pytest.mark.parametrize("storage_block_size", [None, 1536])
+def test_indexer_merge_preserves_storage_block_size(storage_block_size):
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=1536,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.int8,
+        storage_block_size=storage_block_size,
+    )
+    assert AscendSFAIndexerCacheSpec.merge([spec, spec]) == spec
+
+
+def test_indexer_merge_rejects_inconsistent_storage_block_size():
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=1536, num_kv_heads=1, head_size=128, dtype=torch.int8, storage_block_size=1536
+    )
+    with pytest.raises(AssertionError, match="storage block size"):
+        AscendSFAIndexerCacheSpec.merge([spec, replace(spec, storage_block_size=768)])
 
 
 def test_get_storage_block_size_and_dcp_memory():

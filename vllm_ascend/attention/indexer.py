@@ -33,6 +33,9 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     is_pcp_decode_sharding_enabled,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    _index_select_kv_blocks,
+    as_byte_view,
+    build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
     get_sfa_dcp_local_block_table,
@@ -113,6 +116,9 @@ class AscendSFAIndexerMetadata:
     # V2's deferred producer fills this before the first indexer consumes it.
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
+    # Present only for a temporary full-history read; writes remain sharded.
+    # block_table already addresses the gathered cache in this case.
+    kv_gather_block_ids: torch.Tensor | None = None
 
 
 class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
@@ -700,7 +706,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
         fuse_cache = self._can_fuse_k_cache(k_hidden_states)
-        q_stream = getattr(self, "_q_stream", None) if compute_topk and k_hidden_states.shape[0] > 0 else None
+        q_stream = (
+            getattr(self, "_q_stream", None)
+            if compute_topk and indexer_metadata.num_actual_tokens > 0 and k_hidden_states.shape[0] > 0
+            else None
+        )
         q_result = None
         if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
@@ -730,6 +740,23 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if not compute_topk:
             return None
 
+        kv_cache = self.k_cache.kv_cache
+        if indexer_metadata.kv_gather_block_ids is not None:
+            gathered_cache, handles = [], []
+            for cache in kv_cache:
+                blocks = _index_select_kv_blocks(cache, indexer_metadata.kv_gather_block_ids)
+                gathered, handle = all_gather_async(as_byte_view(blocks).contiguous(), get_dcp_group())
+                gathered_cache.append(gathered.view(cache.dtype))
+                handles.append(handle)
+            for handle in handles:
+                if handle is not None:
+                    handle.wait()
+            kv_cache = tuple(gathered_cache)
+        # Empty PCP receivers still supply their cache above. Shared-index
+        # layers instead return before gathering because no rank selects Q.
+        if indexer_metadata.num_actual_tokens == 0:
+            return None
+
         assert self.wk_weights_proj is not None
         assert self.wq_b is not None
         assert indexer_metadata.actual_seq_lengths_query is not None
@@ -751,7 +778,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
-        if self._sharded_dcp:
+        if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
@@ -784,7 +811,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li_scale,
             q_li_shape_ori,
             weights,
-            self.k_cache.kv_cache,
+            kv_cache,
             INDEXER_K_CACHE_SLOT,
             INDEXER_SCALE_CACHE_SLOT,
             indexer_metadata,
@@ -871,7 +898,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 )
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
-        if not self.use_dcp:
+        if not (self.use_dcp or (self.use_sharded_dcp and self.use_pcp)):
             return
 
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -901,6 +928,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             dtype=torch.int32,
             device=device,
         )
+        if self.use_sharded_dcp:
+            group = get_dcp_group()
+            collective_ranks = sorted(group.ranks)
+            self.dcp_collective_rank_order = torch.tensor(
+                [collective_ranks.index(rank) for rank in group.ranks], dtype=torch.int32, device=device
+            )
         if self.use_pcp:
             self._pcp_indexer_slot_capacity = (
                 max_num_input_tokens * vllm_config.parallel_config.prefill_context_parallel_size
@@ -1398,7 +1431,29 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         actual_seq_lengths_key = seq_lens
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
-        if self.use_sharded_dcp:
+        kv_gather_block_ids = None
+        pcp_context = kwargs.get("pcp_context")
+        if self.use_sharded_dcp and pcp_context is not None and bool(pcp_context.global_batch.is_prefilling_np.any()):
+            group_idx = kwargs.get("pcp_cache_group_idx")
+            if group_idx is None:
+                raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")
+            global_table = get_sfa_dcp_local_block_table(
+                pcp_context.global_block_tables[group_idx],
+                pcp_context.global_batch.num_reqs,
+                self.max_local_block_table_cols,
+            )
+            block_table = get_sfa_dcp_local_block_table(block_table, num_reqs, self.max_local_block_table_cols)
+            counts = pcp_context.global_block_table_num_blocks
+            kv_gather_block_ids, block_table = build_sfa_dcp_compact_kv_metadata(
+                block_table,
+                self.replicated_col_idx_buf,
+                self.dcp_collective_rank_order,
+                self.kernel_block_size,
+                self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+                global_dcp_block_table=global_table,
+                global_dcp_num_blocks=None if counts is None else counts[group_idx],
+            )
+        elif self.use_sharded_dcp:
             from vllm_ascend.ops.triton.sharded_indexer import build_local_lengths
 
             group = get_dcp_group()
@@ -1451,7 +1506,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
-                    self.use_dcp and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+                    (self.use_dcp or self.use_sharded_dcp)
+                    and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
                 ),
             )
 
@@ -1469,7 +1525,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             num_decode_tokens=num_decode_tokens,
             local_visible_lengths=local_visible,
             query_start_loc=query_start_loc,
+            kv_gather_block_ids=kv_gather_block_ids,
         )
-        if self._device_metadata_enabled:
+        if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)
         return metadata
