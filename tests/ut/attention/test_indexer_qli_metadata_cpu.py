@@ -18,6 +18,39 @@ INDEXER = "vllm_ascend/attention/indexer.py"
 DEVICE = "vllm_ascend/device/device_op.py"
 
 
+def test_a3_inline_metadata_receives_global_bounds_and_geometry(runtime):
+    runtime.scope["uses_native_int8_sparse_adaptor"] = lambda _: True
+    runtime.scope["get_dcp_group"] = lambda: SimpleNamespace(world_size=16, rank_in_group=7)
+    producer = Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    runtime.scope["DeviceOperator"] = SimpleNamespace(build_indexer_local_metadata=producer)
+    metadata = make_metadata()
+    metadata.seq_lens = torch.tensor([10000, 20000], dtype=torch.int32)
+    layer = make_layer(runtime, "first")
+    layer._dcp_interleave = 768
+    layer._get_local_qli_inputs(metadata)
+    kw = producer.call_args.kwargs
+    assert kw["causal_seqlens_kv_global"] is metadata.seq_lens
+    assert (kw["cp_world"], kw["cp_rank"], kw["cp_kv_cache_interleave_size"]) == (16, 7, 768)
+
+
+def test_a3_deferred_metadata_receives_global_bounds_and_geometry(deferred_runtime):
+    env = deferred_runtime
+    env.runtime.scope["uses_native_int8_sparse_adaptor"] = lambda _: True
+    env.runtime.scope["get_dcp_group"] = lambda: SimpleNamespace(world_size=16, rank_in_group=7)
+    producer = Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    env.runtime.scope["DeviceOperator"] = SimpleNamespace(build_indexer_local_metadata=producer)
+    env.builder.vllm_config.parallel_config = SimpleNamespace(cp_kv_cache_interleave_size=768)
+    metadata = make_metadata()
+    metadata.seq_lens = torch.tensor([10000, 20000], dtype=torch.int32)
+    env.builder._defer_local_qli_metadata(metadata)
+    tasks = env.builder.take_device_metadata_tasks()
+    assert producer.call_count == 0
+    tasks[0].run()
+    kw = producer.call_args.kwargs
+    assert kw["causal_seqlens_kv_global"] is metadata.seq_lens
+    assert (kw["cp_world"], kw["cp_rank"], kw["cp_kv_cache_interleave_size"]) == (16, 7, 768)
+
+
 def load_methods(path, owner, names, scope):
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner)
@@ -33,6 +66,10 @@ def load_methods(path, owner, names, scope):
 def runtime(monkeypatch):
     state = SimpleNamespace(context=SimpleNamespace())
     scope = {"torch": torch, "dataclass": dataclass, "get_forward_context": lambda: state.context}
+    scope.update(
+        uses_native_int8_sparse_adaptor=lambda _: False,
+        get_current_hardware_profile=lambda: None,
+    )
     adaptor = load_methods(
         DEVICE, "A5DeviceAdaptor", ["build_indexer_local_metadata", "indexer_select_local_candidates"], scope
     )
@@ -63,6 +100,7 @@ def make_metadata(query_starts=(0, 2, 4), local_lengths=(31, 65), dtype=torch.in
     return SimpleNamespace(
         query_start_loc=torch.tensor(query_starts, dtype=dtype),
         actual_seq_lengths_key=torch.tensor(local_lengths, dtype=dtype),
+        seq_lens=torch.tensor(local_lengths, dtype=dtype),
         qli_metadata=None,
         qli_metadata_group_id=None,
     )

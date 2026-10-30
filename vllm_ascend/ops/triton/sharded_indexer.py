@@ -447,3 +447,61 @@ def build_local_lengths(
         128,
         requests.bit_length(),
     )
+
+
+@triton.jit
+def _local_key_lengths(
+    seq_lens,
+    key_lengths,
+    REQUESTS: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    request = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    seq = tl.load(seq_lens + request, request < REQUESTS, 0).to(tl.int32)
+    cycle = WORLD * INTERLEAVE
+    local = seq // cycle * INTERLEAVE
+    local += tl.minimum(tl.maximum(seq % cycle - RANK * INTERLEAVE, 0), INTERLEAVE)
+    tl.store(key_lengths + request, local, request < REQUESTS)
+
+
+def build_local_key_lengths(seq_lens, key_lengths, world_size: int, rank: int, interleave: int) -> None:
+    """Build local cache lengths when QLI computes causal rows internally."""
+    requests = seq_lens.numel()
+    if requests:
+        _local_key_lengths[(triton.cdiv(requests, 128),)](
+            seq_lens, key_lengths, requests, world_size, rank, interleave, 128
+        )
+
+
+@triton.jit
+def _normalize_dcp_candidates(
+    indices, scores, query_start_loc, REQUESTS: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    active_rows = tl.load(query_start_loc + REQUESTS)
+    active = (row < active_rows) & (col < K)
+    idx = tl.load(indices + row * K + col, active, -1)
+    score = tl.load(scores + row * K + col, active, -float("inf")).to(tl.float32)
+    valid = active & (idx >= 0) & (tl.abs(score) < float("inf"))
+    tl.store(indices + row * K + col, tl.where(valid, idx, -1), col < K)
+    tl.store(scores + row * K + col, tl.where(valid, score, -float("inf")), col < K)
+
+
+def normalize_dcp_candidates(indices, scores, query_start_loc):
+    """Clear invalid candidates and graph padding in native FP32 outputs in place.
+
+    QLI does not initialize rows beyond the cumulative query endpoint. Each
+    kernel lane owns its index/score slot, so no extra transport buffer is needed.
+    """
+    if scores.dtype != torch.float32:
+        raise TypeError("A3 DCP QLI requires native FP32 scores; rebuild the extension and PR48 OPP together")
+    rows, _, topk = indices.shape
+    if rows:
+        _normalize_dcp_candidates[(rows, triton.cdiv(topk, 256))](
+            indices, scores, query_start_loc, query_start_loc.numel() - 1, topk, 256
+        )
+    return indices, scores
