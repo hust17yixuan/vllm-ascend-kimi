@@ -203,6 +203,12 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& 
                                  currSplitValue;
 
             int32_t splitValue = (currSplitValue - prevSplitValue) * 2; // 2: int8 has been split in 2 int4
+            // 自算补偿矩阵时，每个非空专家块在有效行之后再占一行：A 里是全 -8 的 int4 行，
+            // cube 顺手算出 cAux = -8*sum_k(w)*scale。挂在块尾是为了落在同一个 M tile 里，
+            // 让这一行和其它行共用 B，不必单独把该专家的权重再流一遍。
+            if (gmmSituQuantBaseParams->assistRowsPerExpert != 0 && splitValue > 0) {
+                splitValue += 1;
+            }
             prevSplitValue = currSplitValue;
 
             SetMNConfig(splitValue, mnConfig);

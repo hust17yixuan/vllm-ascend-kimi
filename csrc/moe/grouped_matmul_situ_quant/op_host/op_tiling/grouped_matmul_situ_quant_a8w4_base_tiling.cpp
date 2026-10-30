@@ -100,12 +100,12 @@ int64_t GroupedMatmulSituQuantBaseTiling::CalMaxRowInUbA8W4(const uint64_t ubSiz
     const float WEIGHT_FACTOR = 8.5f;
     const uint64_t ALIGNMENT_TERM_FACTOR = 4;
     // 本算子把 reduceWorkspace 由 n/2 个 float 扩到 n 个 float（SiTU 暂存 + Tanh tmp），
-    // 线性项因此由 6n 变为 8n。
-    const uint64_t LINEAR_TERM_FACTOR = 8;
+    // 线性项因此由 6n 变为 8n。自算补偿矩阵时后处理还要一行 fp16 的 cAux 暂存，再 +2n。
+    const uint64_t LINEAR_TERM_FACTOR = assistRowsPerExpert_ != 0 ? 10 : 8;
     const uint64_t CONSTANT_TERM = 64;
     const int64_t MIN_ROW_THRESHOLD = 1;
 
-    // A8W4 表达式：8.5 * row * n + 4 * alignUp(row, 8) + 8n + 64 <= ubSize
+    // A8W4 表达式：8.5 * row * n + 4 * alignUp(row, 8) + (8 或 10)n + 64 <= ubSize
 
     // 忽略对齐项的初始估计
     if (n == 0 || ubSize <= CONSTANT_TERM + LINEAR_TERM_FACTOR * n) {
@@ -232,6 +232,15 @@ ge::graphStatus GroupedMatmulSituQuantBaseTiling::ParseInputAndAttr()
 
     isA8W4MSD_ = (xDType == ge::DataType::DT_INT8 && weightDType == ge::DataType::DT_INT4);
     isA4W4_ = (xDType == ge::DataType::DT_INT4 && weightDType == ge::DataType::DT_INT4);
+    if (isA8W4MSD_) {
+        // 调用方没给补偿矩阵时，op_api 的 Handler 会下发一个 [1] FLOAT32 占位（GE 侧 GenKey
+        // 不接受空列表），这里按 numel 识别：真正的补偿矩阵是 [N] 或 [E, N]，N 至少 16 对齐，
+        // 不可能只有 1 个元素。占位即「自算」信号，kernel 在每个专家块末尾自己打一行 -8。
+        const gert::StorageShape* assistShape = context_->GetDynamicInputShape(WEIGHT_ASSIST_MATRIX_INDEX, 0);
+        const bool isPlaceholder = (assistShape == nullptr) || (assistShape->GetStorageShape().GetShapeSize() == 1);
+        assistRowsPerExpert_ = isPlaceholder ? 1 : 0;
+    }
+
     if (isA8W4MSD_) {
         // bias 未实现：DoOpTiling 里固定 SetBias(false)，kernel 的 BiasT 只是占位模板参数。
         // 与 grouped_matmul_swiglu_quant_v2 的做法一致，非空直接拒绝，避免调用方拿到
@@ -529,8 +538,12 @@ ge::graphStatus GroupedMatmulSituQuantBaseTiling::DoOpTiling()
     usrWorkspaceLimit_ = USER_WORKSPACE_LIMIT;
     mLimit_ = 0;
     if (isA8W4MSD_) {
-        mLimit_ =
-            ((usrWorkspaceLimit_ / DOUBLE_WORKSPACE_SPLIT) / (k_ * sizeof(int8_t) + DOUBLE_ROW * n_ * SIZE_OF_HALF_2));
+        // 自算补偿矩阵时每个 split 内每个非空专家块多占一行：A 里是 K/2 字节（一行 int4），
+        // C 里是 N*2 字节（一行 fp16）。这是与 m 无关的常数，先扣掉再按行均分。
+        const int64_t auxBytesPerSplit =
+            assistRowsPerExpert_ * groupNum_ * (k_ / 2 + n_ * static_cast<int64_t>(SIZE_OF_HALF_2));
+        mLimit_ = ((usrWorkspaceLimit_ / DOUBLE_WORKSPACE_SPLIT) - auxBytesPerSplit) /
+                  (k_ * sizeof(int8_t) + DOUBLE_ROW * n_ * SIZE_OF_HALF_2);
     } else if (isA4W4_) {
         mLimit_ = ((usrWorkspaceLimit_ / DOUBLE_WORKSPACE_SPLIT) / (n_ * SIZE_OF_HALF_2));
     } else {
@@ -547,13 +560,19 @@ ge::graphStatus GroupedMatmulSituQuantBaseTiling::DoOpTiling()
 
     if (isA8W4MSD_) {
         int workSpaceMTemp = mLimit_ * DOUBLE_WORKSPACE_SPLIT;
-        tilingData_.gmmSituQuantBaseParams.set_workSpaceOffset1(workSpaceMTemp * k_ * sizeof(int8_t));
-        tilingData_.gmmSituQuantBaseParams.set_workSpaceOffset2(DOUBLE_ROW * workSpaceMTemp * n_ * SIZE_OF_HALF_2);
-        workspaceSize_ =
-            SYS_WORKSPACE_SIZE +                     // 系统预留16MB
-            (workSpaceMTemp * k_ * sizeof(int8_t)) + // 第一阶段 预处理左矩阵 (mLimit_, K) * int8 * 2(double WorkSpace)
-            (DOUBLE_ROW * workSpaceMTemp * n_ *
-             SIZE_OF_HALF_2); // 第二阶段 矩阵乘结果 (2 * mLimit_, N) * fp16 * 2(double WorkSpace)
+        // 每个 split 内每个非空专家块多一行（自算补偿矩阵时）：A 区一行 K 个 int4 = K/2 字节，
+        // C 区一行 N 个 fp16 = N*2 字节。按专家总数 groupNum_ 上界预留。
+        const int64_t auxRowsPerBuffer = assistRowsPerExpert_ * groupNum_;
+        const int64_t aBytesTotal =
+            workSpaceMTemp * k_ + DOUBLE_WORKSPACE_SPLIT * auxRowsPerBuffer * (k_ / 2);
+        const int64_t cBytesTotal =
+            DOUBLE_ROW * workSpaceMTemp * n_ * SIZE_OF_HALF_2 +
+            DOUBLE_WORKSPACE_SPLIT * auxRowsPerBuffer * n_ * SIZE_OF_HALF_2;
+        tilingData_.gmmSituQuantBaseParams.set_workSpaceOffset1(aBytesTotal);
+        tilingData_.gmmSituQuantBaseParams.set_workSpaceOffset2(cBytesTotal);
+        workspaceSize_ = SYS_WORKSPACE_SIZE + // 系统预留16MB
+                         aBytesTotal +       // 第一阶段 预处理左矩阵 (mLimit_, K) * int8 * 2(double WorkSpace)
+                         cBytesTotal;        // 第二阶段 矩阵乘结果 (2 * mLimit_, N) * fp16 * 2(double WorkSpace)
     } else if (isA4W4_) {
         int workSpaceMTemp = mLimit_ * DOUBLE_WORKSPACE_SPLIT;
         tilingData_.gmmSituQuantBaseParams.set_workSpaceOffset1(mLimit_ * n_ * SIZE_OF_HALF_2);
@@ -592,6 +611,7 @@ void GroupedMatmulSituQuantBaseTiling::FillTilingData()
     tilingData_.gmmSituQuantBaseParams.set_isSingleTensor(isSingleTensor_);
     tilingData_.gmmSituQuantBaseParams.set_groupListType(groupListType_);
     tilingData_.gmmSituQuantBaseParams.set_smoothScaleDimNum(smoothScaleDimNum_);
+    tilingData_.gmmSituQuantBaseParams.set_assistRowsPerExpert(assistRowsPerExpert_);
     tilingData_.gmmSituQuant.set_maxProcessRowNum(maxProcessRowNum_);
     tilingData_.gmmSituQuant.set_groupListLen(groupNum_);
     tilingData_.gmmSituQuant.set_tokenLen(n_);

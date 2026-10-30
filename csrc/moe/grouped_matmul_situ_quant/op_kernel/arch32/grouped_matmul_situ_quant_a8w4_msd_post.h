@@ -43,6 +43,16 @@ private:
 
     __aicore__ inline void UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig& vecConfig);
 
+    // 自算通路用：把第 curGroupIdx 个专家块的 cAux（C 区末尾那一行）load 进辅助矩阵缓冲。
+    __aicore__ inline void LoadAssistRowFromWorkspace(VecConfig& vecConfig);
+
+    // 自算通路用：一个专家块的 token 处理完，跳过它的补偿行并切到下一个非空专家块。
+    __aicore__ inline void AdvanceGroupForAssist(VecConfig& vecConfig);
+
+    // 自算通路的后处理主循环：块不跨专家，块内行号连续。
+    __aicore__ inline void ProcessWithAssistRows(GlobalTensor<half>& mmOutGM, VecConfig& vecConfig,
+                                                 WorkSpaceSplitConfig& workspaceSplitConfig);
+
     __aicore__ inline void VectorCompute(uint32_t loopIdx, VecConfig& vecConfig,
                                          WorkSpaceSplitConfig& workspaceSplitConfig);
 
@@ -72,6 +82,9 @@ private:
     GlobalTensor<half> mmOutGM2;
     GlobalTensor<half> mmOutGM;
     TQue<QuePosition::VECIN, 1> weightAuxiliaryMatrixInQueue;
+    // 自算补偿矩阵时，cAux 直接从 C 区该专家块末尾那一行读（fp16），再 cast 进
+    // weightAuxiliaryMatrixInQueue 的 float 缓冲 —— 两条通路的消费端因此完全一样。
+    TQue<QuePosition::VECIN, 1> assistRowInQueue;
     TQue<QuePosition::VECIN, 1> mmOutQueue;
     TQue<QuePosition::VECOUT, 1> quantOutQueue;
     TQue<QuePosition::VECOUT, 1> quantScaleOutQueue;
@@ -80,6 +93,8 @@ private:
     int64_t aicCoreNum = 0;
     int64_t aivCoreNum = 0;
     GM_ADDR weightAuxiliaryMatrixTensorPtr;
+    // 补偿矩阵自算开关（tiling 的 assistRowsPerExpert）。
+    int64_t assistRows = 0;
 };
 
 __aicore__ inline void GMMA8W4PostProcess::Init(
@@ -92,6 +107,7 @@ __aicore__ inline void GMMA8W4PostProcess::Init(
         blockIdx = GetBlockIdx();
         gmmSituQuantBaseParams = gmmSituQuantBaseParamsIN;
         gmmSituQuant = gmmSwigluIN;
+        assistRows = gmmSituQuantBaseParams->assistRowsPerExpert;
         weightAuxiliaryMatrixGM.SetGlobalBuffer(GetTensorAddr<float>(0, gmAddrParams.weightAuxiliaryMatrixGM));
         groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM, gmmSituQuant->groupListLen);
         mmOutGM1.SetGlobalBuffer(
@@ -115,7 +131,8 @@ __aicore__ inline void GMMA8W4PostProcess::customDataCopyIn(uint32_t outLoopIdx,
     const int64_t processNum = 2 * vecConfig.innerLoopNum * gmmSituQuant->tokenLen;
     DataCopyExtParams copyParams_0{1, static_cast<uint32_t>(processNum * SIZE_OF_HALF_2), 0, 0, 0};
     DataCopyPadExtParams<half> padParams_0{false, 0, 0, 0};
-    DataCopyPad(_inMMLocal_0[processNum], mmOutGM[vecConfig.curOffset * DOUBLE_ROW], copyParams_0, padParams_0);
+    DataCopyPad(_inMMLocal_0[processNum], mmOutGM[vecConfig.curRowOffset * gmmSituQuant->tokenLen], copyParams_0,
+                padParams_0);
     GmmsqSetWaitFlag<HardEvent::MTE2_V>();
 
     mmOutQueue.EnQue(_inMMLocal_0);
@@ -139,6 +156,8 @@ __aicore__ inline void GMMA8W4PostProcess::customDataCopyIn(uint32_t outLoopIdx,
         vecConfig.curIdx++;
     }
     vecConfig.curOffset = vecConfig.curIdx * gmmSituQuant->tokenLen;
+    // 行号跟着块走：自算通路里块不跨专家，块内行连续，块尾那一行 cAux 由调用方跳过。
+    vecConfig.curRowOffset += DOUBLE_ROW * vecConfig.innerLoopNum;
     mmOutQueue.EnQue(_inMMLocal_2);
 }
 
@@ -160,8 +179,15 @@ __aicore__ inline void GMMA8W4PostProcess::MergeAuxiliaryMatrix(uint32_t loopIdx
     // perChanelScale * perTokenScale
     LocalTensor<float> mmLocal = mmOutQueue.DeQue<float>();
     LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
-    Add(mmLocal[loopIdx * gmmSituQuant->tokenLen], mmLocal[loopIdx * gmmSituQuant->tokenLen],
-        weightAuxiliaryMatrixLocal, gmmSituQuant->tokenLen);
+    if (assistRows == 0) {
+        // 外部补偿矩阵：值就是 8*sum_k(w)*scale，加回去。
+        Add(mmLocal[loopIdx * gmmSituQuant->tokenLen], mmLocal[loopIdx * gmmSituQuant->tokenLen],
+            weightAuxiliaryMatrixLocal, gmmSituQuant->tokenLen);
+    } else {
+        // 自算补偿行：cube 算出来的是 -8*sum_k(w)*scale（A 里那一行是 -8），减掉即可。
+        Sub(mmLocal[loopIdx * gmmSituQuant->tokenLen], mmLocal[loopIdx * gmmSituQuant->tokenLen],
+            weightAuxiliaryMatrixLocal, gmmSituQuant->tokenLen);
+    }
     PipeBarrier<PIPE_V>();
     vecConfig.nextUpdateInterVal--;
     mmOutQueue.EnQue(mmLocal);
@@ -263,6 +289,10 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
             totalTmp += groupListGM.GetValue(i);
         }
     }
+    // 自算补偿矩阵时 C 区每个非空专家块末尾多一行，起始行号因此要加上本核第一行之前
+    // 已经插进去的补偿行数。
+    int64_t splitPos = 0;
+    int64_t auxBefore = 0;
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
         int64_t currM = 0;
@@ -277,9 +307,21 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
             vecConfig.curGroupIdx = groupIdx;
             vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+            // 自算通路拿它算「本组 cAux 在 C 区的行号」，必须按本 split 的剩余量截断：
+            // 最后一组可能被 split 边界切开，只有落在本 split 里的那部分才有 cAux。
+            if (assistRows != 0 && vecConfig.nextUpdateInterVal > vecConfig.M - vecConfig.startIdx) {
+                vecConfig.nextUpdateInterVal = vecConfig.M - vecConfig.startIdx;
+            }
+        }
+        if (tempM > 0) {
+            if (splitPos + tempM <= vecConfig.startIdx) {
+                auxBefore++;
+            }
+            splitPos += tempM;
         }
         curStartIdx -= tempM;
     }
+    vecConfig.curRowOffset = DOUBLE_ROW * vecConfig.startIdx + (assistRows != 0 ? auxBefore : 0);
     // 第三步 计算总数据量
     vecConfig.outLoopNum =
         (vecConfig.taskNum + gmmSituQuant->maxProcessRowNum - 1) / gmmSituQuant->maxProcessRowNum;
@@ -299,6 +341,10 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     pipe->InitBuffer(quantScaleOutQueue, 1,
                      AlignUp<int32_t>(gmmSituQuant->maxProcessRowNum, ALIGN_8_ELE) * sizeof(float));
     pipe->InitBuffer(weightAuxiliaryMatrixInQueue, 1, gmmSituQuant->tokenLen * sizeof(float));
+    if (assistRows != 0) {
+        // 自算通路：cAux 在 C 区里是 fp16 的一行，先落到 UB 再 cast 成 float。
+        pipe->InitBuffer(assistRowInQueue, 1, gmmSituQuant->tokenLen * SIZE_OF_HALF_2);
+    }
     // SiTU 暂存 + Tanh tmp；尾部两个 32 byte 块留给 Quant 的 reduceMax。
     const uint32_t halfTokenLen = static_cast<uint32_t>(gmmSituQuant->tokenLen) / SWIGLU_REDUCE_FACTOR;
     pipe->InitBuffer(reduceWorkspace,
@@ -309,6 +355,10 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
 
 __aicore__ inline void GMMA8W4PostProcess::PreLoadAuxiliaryMatrix(VecConfig& vecConfig)
 {
+    if (assistRows != 0) {
+        LoadAssistRowFromWorkspace(vecConfig);
+        return;
+    }
     LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
     DataCopyExtParams copyAuxiliaryMatrixParams{1, static_cast<uint32_t>(gmmSituQuant->tokenLen * sizeof(float)), 0,
                                                 0, 0};
@@ -324,6 +374,91 @@ __aicore__ inline void GMMA8W4PostProcess::PreLoadAuxiliaryMatrix(VecConfig& vec
     }
     GmmsqSetWaitFlag<HardEvent::MTE2_V>();
     weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
+}
+
+// 自算补偿矩阵：cAux 就在 C 区该专家块有效行之后的那一行（cube 用它跑了一行全 -8 的 A）。
+// 这里读成 fp16 再 cast 成 float，后续 MergeAuxiliaryMatrix 与外部补偿矩阵完全共用。
+__aicore__ inline void GMMA8W4PostProcess::LoadAssistRowFromWorkspace(VecConfig& vecConfig)
+{
+    LocalTensor<half> auxHalfLocal = assistRowInQueue.DeQue<half>();
+    const int64_t auxRow = vecConfig.curRowOffset + DOUBLE_ROW * vecConfig.nextUpdateInterVal;
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(gmmSituQuant->tokenLen * SIZE_OF_HALF_2), 0, 0, 0};
+    DataCopyPadExtParams<half> padParams{false, 0, 0, 0};
+    DataCopyPad(auxHalfLocal, mmOutGM[auxRow * gmmSituQuant->tokenLen], copyParams, padParams);
+    GmmsqSetWaitFlag<HardEvent::MTE2_V>();
+    assistRowInQueue.EnQue(auxHalfLocal);
+
+    LocalTensor<half> auxHalf = assistRowInQueue.DeQue<half>();
+    LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
+    Cast(weightAuxiliaryMatrixLocal, auxHalf, RoundMode::CAST_NONE, gmmSituQuant->tokenLen);
+    PipeBarrier<PIPE_V>();
+    assistRowInQueue.EnQue(auxHalf);
+    weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
+}
+
+// 一个专家块的 token 处理完：跳过它的补偿行，再切到下一个非空专家块并把它那行的 cAux 读进来。
+__aicore__ inline void GMMA8W4PostProcess::AdvanceGroupForAssist(VecConfig& vecConfig)
+{
+    vecConfig.curRowOffset += 1; // 刚结束那一组末尾的 cAux 行，不参与后处理
+    int64_t loop = gmmSituQuant->groupListLen - vecConfig.curGroupIdx - 1;
+    while (loop--) {
+        if (gmmSituQuantBaseParams->groupListType == 0) {
+            int64_t curTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+            vecConfig.curGroupIdx++;
+            int64_t nextTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+            if (nextTemp != curTemp) {
+                vecConfig.nextUpdateInterVal = nextTemp - curTemp;
+                break;
+            }
+        } else {
+            vecConfig.curGroupIdx++;
+            int64_t nextUpdateInterValTmp = groupListGM.GetValue(vecConfig.curGroupIdx);
+            if (nextUpdateInterValTmp != 0) {
+                vecConfig.nextUpdateInterVal = nextUpdateInterValTmp;
+                break;
+            }
+        }
+    }
+    // 同理按本 split 的剩余量截断（最后一组可能被 split 切开）。
+    const int64_t splitRemain = vecConfig.M - vecConfig.startIdx;
+    if (vecConfig.nextUpdateInterVal > splitRemain) {
+        vecConfig.nextUpdateInterVal = splitRemain;
+    }
+    LoadAssistRowFromWorkspace(vecConfig);
+}
+
+// 自算通路的主循环：块绝不跨专家块，因此 C 区里这一段行号连续，一次 DataCopy 就能取完；
+// 换组时下一次搬入的起点由 curRowOffset 跳过补偿行给出。
+__aicore__ inline void GMMA8W4PostProcess::ProcessWithAssistRows(GlobalTensor<half>& mmOutGM,
+                                                                 VecConfig& vecConfig,
+                                                                 WorkSpaceSplitConfig& workspaceSplitConfig)
+{
+    int64_t remaining = vecConfig.taskNum;
+    while (remaining > 0) {
+        int64_t rowNum = remaining < gmmSituQuant->maxProcessRowNum ? remaining : gmmSituQuant->maxProcessRowNum;
+        if (rowNum > vecConfig.nextUpdateInterVal) {
+            rowNum = vecConfig.nextUpdateInterVal;
+        }
+        if (rowNum <= 0) {
+            break; // 正常不可达：剩余 token 必属于某个非空专家块
+        }
+        vecConfig.innerLoopNum = rowNum;
+        int32_t eventIdMTE3ToMTE2 = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+        SetFlag<HardEvent::MTE3_MTE2>(eventIdMTE3ToMTE2);
+        WaitFlag<HardEvent::MTE3_MTE2>(eventIdMTE3ToMTE2);
+        customDataCopyIn(0, mmOutGM, vecConfig, workspaceSplitConfig);
+        for (int64_t innerLoopIdx = 0; innerLoopIdx < rowNum; innerLoopIdx++) {
+            VectorCompute(static_cast<uint32_t>(innerLoopIdx), vecConfig, workspaceSplitConfig);
+        }
+        int32_t eventIdVToMTE3 = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+        SetFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
+        WaitFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
+        customDataCopyOut(vecConfig, workspaceSplitConfig);
+        remaining -= rowNum;
+        if (remaining > 0 && vecConfig.nextUpdateInterVal == 0) {
+            AdvanceGroupForAssist(vecConfig);
+        }
+    }
 }
 
 __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig& vecConfig)
@@ -391,7 +526,14 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig& workspa
             quantScaleOutQueue.EnQue(quantScaleLocal);
             quantOutQueue.EnQue(quantLocal);
             weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
+            if (assistRows != 0) {
+                LocalTensor<half> auxHalfLocal = assistRowInQueue.AllocTensor<half>();
+                assistRowInQueue.EnQue(auxHalfLocal);
+            }
             PreLoadAuxiliaryMatrix(vecConfig);
+            if (assistRows != 0) {
+                ProcessWithAssistRows(mmOutGM, vecConfig, workspaceSplitConfig);
+            } else {
             for (uint32_t outLoopIdx = 0; outLoopIdx < vecConfig.outLoopNum; outLoopIdx++) {
                 vecConfig.innerLoopNum = outLoopIdx == (vecConfig.outLoopNum - 1) ? vecConfig.tailLoopNum :
                                                                                     gmmSituQuant->maxProcessRowNum;
@@ -412,11 +554,16 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig& workspa
                 WaitFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 customDataCopyOut(vecConfig, workspaceSplitConfig);
             }
+            }
             weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
             mmLocal = mmOutQueue.DeQue<half>();
             quantScaleLocal = quantScaleOutQueue.DeQue<float>();
             quantLocal = quantOutQueue.DeQue<int8_t>();
 
+            if (assistRows != 0) {
+                LocalTensor<half> auxHalfLocal = assistRowInQueue.DeQue<half>();
+                assistRowInQueue.FreeTensor(auxHalfLocal);
+            }
             weightAuxiliaryMatrixInQueue.FreeTensor(weightAuxiliaryMatrixLocal);
             mmOutQueue.FreeTensor(mmLocal);
             quantScaleOutQueue.FreeTensor(quantScaleLocal);

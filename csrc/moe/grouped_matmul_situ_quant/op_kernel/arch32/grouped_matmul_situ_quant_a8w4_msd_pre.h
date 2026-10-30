@@ -39,6 +39,61 @@ public:
     __aicore__ inline void CustomInitBuffer(TPipe* pipe);
 
 private:
+    // 第 e 个专家在 groupList 上的绝对累计行数（type0 是累计末值，type1 是前缀和）。
+    __aicore__ inline int64_t GroupCumEnd(uint32_t e, int64_t cumPrev) const
+    {
+        return groupListType == 0 ? groupListGM.GetValue(e) : cumPrev + groupListGM.GetValue(e);
+    }
+    // 本 split 内 [0, splitTokens) 里，位于 pos 之后的第一个非空专家块的结束下标；
+    // 没有更多块时返回 splitTokens。splitStartAbs 是本 split 在整个 groupList 上的起点。
+    __aicore__ inline uint32_t NextChunkEnd(uint32_t pos, uint32_t splitTokens, int64_t splitStartAbs) const
+    {
+        const int64_t splitEnd = splitStartAbs + splitTokens;
+        int64_t cumPrev = 0;
+        uint32_t localTok = 0;
+        for (uint32_t e = 0; e < groupNum; e++) {
+            const int64_t cumE = GroupCumEnd(e, cumPrev);
+            const int64_t cs = cumPrev > splitStartAbs ? cumPrev : splitStartAbs;
+            const int64_t ce = cumE < splitEnd ? cumE : splitEnd;
+            if (ce > cs) {
+                localTok += static_cast<uint32_t>(ce - cs);
+                if (localTok > pos) {
+                    return localTok;
+                }
+            }
+            cumPrev = cumE;
+        }
+        return splitTokens;
+    }
+    // 本 split 内 start 之前（含刚好在该点结束的）非空专家块数 —— 也就是该 token 之前
+    // 已经插进去的补偿行数。
+    __aicore__ inline uint32_t CountAuxBefore(uint32_t start, uint32_t splitTokens, int64_t splitStartAbs) const
+    {
+        const int64_t splitEnd = splitStartAbs + splitTokens;
+        int64_t cumPrev = 0;
+        uint32_t localTok = 0;
+        uint32_t aux = 0;
+        for (uint32_t e = 0; e < groupNum; e++) {
+            const int64_t cumE = GroupCumEnd(e, cumPrev);
+            const int64_t cs = cumPrev > splitStartAbs ? cumPrev : splitStartAbs;
+            const int64_t ce = cumE < splitEnd ? cumE : splitEnd;
+            if (ce > cs) {
+                localTok += static_cast<uint32_t>(ce - cs);
+                if (localTok <= start) {
+                    aux++;
+                } else {
+                    break;
+                }
+            }
+            cumPrev = cumE;
+        }
+        return aux;
+    }
+    // 把本核区间 [rangeStart, rangeEnd) 负责的补偿行一次性写出去。
+    // 所有补偿行的内容完全相同（一行全 -8 的 int4，即每字节 0x88），所以只 Duplicate 一次，
+    // 后面都是同源不同目的的 DMA，MTE3 上背靠背下发，不串行等。
+    __aicore__ inline void WriteAssistRows(uint32_t rangeStart, uint32_t rangeEnd, uint32_t splitTokens,
+                                           int64_t splitStartAbs, LocalTensor<int4b_t>& assistI4Tensor);
     TQue<QuePosition::VECIN, BUFFER_NUM_A8W4_PRE> vecInQueueX, vecInQueueXBak;
     TQue<QuePosition::VECOUT, BUFFER_NUM_A8W4_PRE> vecOutQueueA1;
     TQue<QuePosition::VECOUT, BUFFER_NUM_A8W4_PRE> vecOutQueueA2;
@@ -61,6 +116,7 @@ private:
     GlobalTensor<int8_t> yGm;
     GlobalTensor<int8_t> yGm1;
     GlobalTensor<int8_t> yGm2;
+    GlobalTensor<int64_t> groupListGM;
 
     uint32_t vK{0};
     uint32_t vKAlign{0};
@@ -72,6 +128,11 @@ private:
     uint32_t curCoreOuterLoopNum{0};
     uint32_t curCoreInnerTailLoopNum{0};
     uint32_t groupNum{0};
+    int64_t groupListType{0};
+    // 补偿矩阵自算开关（tiling 的 assistRowsPerExpert）。为 1 时，本 split 内每个非空专家块
+    // 的有效行之后再打一行全 -8 的 int4，cube 顺手算出 cAux = -8*sum_k(w)*scale，
+    // post 减掉即可。这一行必须贴着专家自己的行放，才能和其它行落在同一个 M tile 里共用 B。
+    int64_t assistRows{0};
 };
 
 __aicore__ inline void GMMA8W4PreProcess::Init(
@@ -84,6 +145,9 @@ __aicore__ inline void GMMA8W4PreProcess::Init(
         gmmSituQuantBaseParams = gmmSituQuantBaseParamsIN;
         vK = gmmSituQuantBaseParams->K;
         groupNum = static_cast<uint32_t>(gmmSituQuantBaseParams->groupNum);
+        groupListType = gmmSituQuantBaseParams->groupListType;
+        assistRows = gmmSituQuantBaseParams->assistRowsPerExpert;
+        groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM);
         // M * K * 7B (1B + 0.5B + 0.5B + 2B + 4B) <= UBsize - 256B
         blockDim = GetBlockNum() * GetTaskRation();
     }
@@ -120,6 +184,42 @@ __aicore__ inline void GMMA8W4PreProcess::CalculateTaskInfoEachCore(uint32_t& cu
         curCoreId < tailCoreIdx ? eachCoreTaskNum * curCoreId : ((eachCoreTaskNum - 1) * curCoreId + tailCoreIdx);
 }
 
+__aicore__ inline void GMMA8W4PreProcess::WriteAssistRows(uint32_t rangeStart, uint32_t rangeEnd,
+                                                          uint32_t splitTokens, int64_t splitStartAbs,
+                                                          LocalTensor<int4b_t>& assistI4Tensor)
+{
+    // 一行 K 个 int4 = K/2 字节，内容全是 -8：每字节两个 nibble 都是 0x8，按 int16 写就是 0x8888。
+    Duplicate(assistI4Tensor.ReinterpretCast<int16_t>(), static_cast<int16_t>(-30584), vK / 4);
+    PipeBarrier<PIPE_V>();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    const int64_t splitEnd = splitStartAbs + splitTokens;
+    int64_t cumPrev = 0;
+    uint32_t localTok = 0;
+    uint32_t aux = 0;
+    int32_t written = 0;
+    for (uint32_t e = 0; e < groupNum; e++) {
+        const int64_t cumE = GroupCumEnd(e, cumPrev);
+        const int64_t cs = cumPrev > splitStartAbs ? cumPrev : splitStartAbs;
+        const int64_t ce = cumE < splitEnd ? cumE : splitEnd;
+        if (ce > cs) {
+            localTok += static_cast<uint32_t>(ce - cs);
+            // 该专家块最后一个 token 落在本核区间内 → 它的补偿行由本核写。
+            if (localTok > rangeStart && localTok <= rangeEnd) {
+                const uint64_t dstRow = static_cast<uint64_t>(TWO * localTok + aux);
+                DataCopy(yGm[dstRow * (vK / 2)], assistI4Tensor.ReinterpretCast<int8_t>(), vK / 2);
+                written++;
+            }
+            aux++;
+        }
+        cumPrev = cumE;
+    }
+    if (written > 0) {
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    }
+}
+
 __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig& workspaceSplitConfig,
                                                   int64_t workspaceSplitLoopIdx, TPipe* pipe)
 {
@@ -152,12 +252,26 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig& workspac
         SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
         CalculateTaskInfoEachCore(curCoreTaskNum, curCoreStartOffset);
+        // 自算补偿矩阵时：本 split 内每个非空专家块末尾多一行，A 区的行号因此整体后移，
+        // 每个 token 的目标行 = 2*token + (它前面已经过去的专家块数)。本核负责的补偿行
+        // 先在主循环之前一次性写掉（地址互不相交，先后顺序无所谓）。
+        const int64_t splitStartAbs = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize;
+        uint32_t auxBefore = 0;
+        uint32_t nextBoundary = totalM;
+        if (assistRows != 0) {
+            auxBefore = CountAuxBefore(curCoreStartOffset, totalM, splitStartAbs);
+            nextBoundary = NextChunkEnd(curCoreStartOffset, totalM, splitStartAbs);
+            WriteAssistRows(curCoreStartOffset, curCoreStartOffset + curCoreTaskNum, totalM, splitStartAbs,
+                            xHighI4Tensor);
+        }
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0); // 0
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0); // 1
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1); // 2
 
         for (uint32_t xloop = 0; xloop < curCoreTaskNum; xloop++) {
-            uint64_t relStartAddr = (xloop + curCoreStartOffset) * vK;
+            const uint32_t tokenIdx = xloop + curCoreStartOffset;
+            uint64_t relStartAddr = static_cast<uint64_t>(tokenIdx) * vK;
+            uint64_t dstStartAddr = relStartAddr + static_cast<uint64_t>(auxBefore) * (vK / 2);
             uint64_t absStartAddr = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize * vK + relStartAddr;
             // 高四位处理开始
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0); // 0
@@ -172,7 +286,7 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig& workspac
             Cast(xHighI4Tensor, xHighHalfTensor, AscendC::RoundMode::CAST_FLOOR, vK);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);  // 4
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0); // 4
-            DataCopy(yGm[relStartAddr], xHighI4Tensor.ReinterpretCast<int8_t>(), vK / 2);
+            DataCopy(yGm[dstStartAddr], xHighI4Tensor.ReinterpretCast<int8_t>(), vK / 2);
             // 高四位处理结束
 
             // 低四位处理开始
@@ -196,9 +310,14 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig& workspac
             Cast(xLowI4Tensor, xHighHalfTensor.ReinterpretCast<half>(), AscendC::RoundMode::CAST_NONE, vK);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID1);  // 5
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID1); // 5
-            DataCopy(yGm[relStartAddr + vK / TWO], xLowI4Tensor.ReinterpretCast<int8_t>(), vK / TWO);
+            DataCopy(yGm[dstStartAddr + vK / TWO], xLowI4Tensor.ReinterpretCast<int8_t>(), vK / TWO);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0); // 1
             // 低四位处理结束
+
+            if (assistRows != 0 && tokenIdx + 1 == nextBoundary) {
+                auxBefore++;
+                nextBoundary = NextChunkEnd(tokenIdx + 1, totalM, splitStartAbs);
+            }
         }
 
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0); // 0

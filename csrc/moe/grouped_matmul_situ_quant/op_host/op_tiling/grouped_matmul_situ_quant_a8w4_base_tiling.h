@@ -75,6 +75,9 @@ private:
     bool isNz_ = false;
     bool isWeightTrans_ = false;
     bool isSplitWorkSpace_ = false;
+    // 补偿矩阵自算开关（见 GMMSituQuantBaseParams::assistRowsPerExpert 的注释）。
+    // 调用方没给 weight_assist_matrix 时，每个 split 内的非空专家块在 A/C 里各占一行。
+    int64_t assistRowsPerExpert_ = 0;
 
     // ---- SiTU 激活参数（本算子新增）----
     float situBeta_ = SITU_DEFAULT_BETA;

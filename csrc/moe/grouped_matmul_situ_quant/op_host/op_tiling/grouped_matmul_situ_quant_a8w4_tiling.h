@@ -48,6 +48,18 @@ TILING_DATA_FIELD_DEF(int64_t, singleN);
 // 放在这里而不是顶层结构体里，是因为 kernel 侧把 baseParams 指针一路传到 pre/mid/post，
 // 决策点只在这一个结构体上，省一次参数透传。
 TILING_DATA_FIELD_DEF(int64_t, altRowsPerExpertLimit);
+// 补偿矩阵的自算开关：调用方没有提供 weight_assist_matrix 时置 1，kernel 自己算。
+//
+// 为什么要多一行：pre 把 int8 的 x 拆成高低两个 int4 时，低半字节带了一个固定的 -8
+// （x = 16*high + low + 8），所以 cube 出来的是 (x-8)*w*scale，整体少了 8*sum_k(w)*scale。
+// 这一项只和权重有关。调用方给的时候是 host 上算好的 [E, N]；不给的时候，kernel 在每个
+// 专家块的有效行之后再打一行全 -8 的 int4 A 行（0x88），cube 顺手算出来
+// cAux = (-8)*sum_k(w)*scale，post 减掉即可。这一行贴着专家自己的行放，是为了让它落在
+// 同一个 M tile 里、跟那些行共用 B —— 否则要多流一遍该专家的权重，decode 档直接翻倍。
+//
+// 1 时每个「本 split 内非空」的专家块在 A/C 两个 workspace 里各多一行，pre/mid/post 三处
+// 都按「专家块末尾多一行」来寻址，见各自文件里的注释。
+TILING_DATA_FIELD_DEF(int64_t, assistRowsPerExpert);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(GMMSituQuantBaseParamsOp, GMMSituQuantBaseParams)
 

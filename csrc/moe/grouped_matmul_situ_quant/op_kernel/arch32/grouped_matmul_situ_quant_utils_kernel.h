@@ -127,6 +127,9 @@ struct VecConfig {
     int64_t innerLoopNum = 0;
     int64_t tailLoopNum = 0;
     int64_t nextUpdateInterVal = 0;
+    // 后处理在 C 区里的起始行号。外部给补偿矩阵时恒为 2*startIdx；自算时不等于 2*startIdx ——
+    // 每个专家块末尾多了一行 cAux，它之前的专家块会把行号整体往后推。
+    int64_t curRowOffset = 0;
 };
 
 struct WorkSpaceSplitConfig {

@@ -211,7 +211,9 @@ std::tuple<at::Tensor, at::Tensor> RunV2Core(const at::Tensor &x, const at::Tens
     at::TensorList weightScaleList(weightScales);
 
     // weight_assist_matrix 在原型里是 DYNAMIC 槽位，GE 侧不接受空列表。
-    // A2/A3 必须传真实矩阵（单张量形态是 [E, N]，多张量形态是逐专家 [N]）；
+    // A2/A3 两种形态都支持：不传时 tiling 按 numel == 1 认出占位，改由 kernel 在每个专家块
+    // 末尾打一行全 -8 的 int4，让 cube 顺手算出 cAux（省掉一次 O(E*K*N) 的离线展开）；
+    // 传了就用真实矩阵（单张量形态是 [E, N]，多张量形态是逐专家 [N]）。
     // Ascend950 不读它，按 op 定义补一份 [16] FLOAT32 占位。
     std::vector<at::Tensor> assistHolder;
     if (weightAssistMatrix.has_value() && !weightAssistMatrix->empty()) {
@@ -221,9 +223,11 @@ std::tuple<at::Tensor, at::Tensor> RunV2Core(const at::Tensor &x, const at::Tens
         TORCH_CHECK(assistHolder.size() == weights.size(),
                     "weightAssistMatrix must use the same stacked/list form as weight, got ", assistHolder.size(),
                     " assist tensors vs ", weights.size(), " weight tensors");
+    } else if (isA8W4Msd) {
+        // 占位必须是 numel == 1：真正的补偿矩阵是 [N] 或 [E, N]，N 至少 16 对齐，
+        // tiling 就靠「只有 1 个元素」判定调用方没给、kernel 自算。
+        assistHolder.push_back(at::empty({1}, dev.dtype(at::kFloat)));
     } else {
-        TORCH_CHECK(!isA8W4Msd,
-                    "gmm_situ_quant: A2/A3 A8W4 MSD requires weightAssistMatrix (the offline 8*sum(w) matrix)");
         assistHolder.push_back(at::empty({16}, dev.dtype(at::kFloat)));
     }
     at::TensorList assistList(assistHolder);
