@@ -128,6 +128,9 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
 
         This normally covers prefill; graph-mode decode keeps the existing
         quantization apply path. Eager decode uses the same eligibility check.
+        MRV2 captures FULL graphs with runtime mode NONE, so also check the
+        device stream before selecting an eager-only operator.
+        Compiled projections use QMM without tracing the NPU capture query.
         """
         quant_method = layer.quant_method
         inner_method = getattr(quant_method, "quant_method", quant_method)
@@ -142,6 +145,8 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
             and isinstance(inner_method, AscendW8A8MXFP8DynamicLinearMethod)
             and is_forward_context_available()
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and not torch.compiler.is_compiling()
+            and not torch.npu.is_current_stream_capturing()
             and can_use_gmm
         ):
             return inner_method.apply_single_group_gmm(layer, x)

@@ -72,11 +72,15 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     int64_t keyStride0 = key.stride(0);
     int64_t keyScaleStride0 = keyDequantScale.stride(0);
     c10::optional<at::Tensor> none = c10::nullopt;
+    bool enableDcp = false;
+    int64_t cpWorld = 1;
+    int64_t cpRank = 0;
+    int64_t cpInterleave = 1;
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, queryDequantScale,
               keyDequantScale, cuSeqlensQ, none, none, sequsedK, none, blockTable, localVisibleLengths,
-              metadata, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
+              metadata, none, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
               QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
-              keyStride0, keyScaleStride0, indices, values, unused);
+              keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpInterleave, indices, values, unused);
     return {indices, values};
 }
 
@@ -85,9 +89,12 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
                                          const c10::optional<at::Tensor> &cuSeqlensK,
                                          const c10::optional<at::Tensor> &sequsedQ,
                                          const c10::optional<at::Tensor> &sequsedK,
-                                         const c10::optional<at::Tensor> &cmpResidualK, int64_t batchSize,
+                                         const c10::optional<at::Tensor> &cmpResidualK,
+                                         const c10::optional<at::Tensor> &causalSeqlensKvGlobal, int64_t batchSize,
                                          int64_t maxSeqlenQ, int64_t maxSeqlenK, c10::string_view layoutQ,
-                                         c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio)
+                                         c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio,
+                                         int64_t enableDcp = 0, int64_t cpWorld = 1, int64_t cpRank = 0,
+                                         int64_t cpInterleaveSize = 1)
 {
     at::Device outputDevice = at::Device(std::string("npu"));
     if (cuSeqlensQ.has_value()) {
@@ -100,6 +107,8 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
         outputDevice = sequsedK.value().device();
     } else if (cmpResidualK.has_value()) {
         outputDevice = cmpResidualK.value().device();
+    } else if (causalSeqlensKvGlobal.has_value()) {
+        outputDevice = causalSeqlensKvGlobal.value().device();
     }
 
     at::Tensor output = torch::empty({QLI_V2_METADATA_SIZE}, torch::dtype(torch::kInt32).device(outputDevice));
@@ -108,6 +117,7 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
     auto sequsedQVal = valid_tensor(sequsedQ, outputDevice);
     auto sequsedKVal = valid_tensor(sequsedK, outputDevice);
     auto cmpResidualKVal = valid_tensor(cmpResidualK, outputDevice);
+    auto causalSeqlensKvGlobalVal = valid_tensor(causalSeqlensKvGlobal, outputDevice);
 
     std::string layoutQStr = std::string(layoutQ);
     std::string layoutKStr = std::string(layoutK);
@@ -116,8 +126,9 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
 
     if (output.device().is_meta()) return output;
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2Metadata, cuSeqlensQVal, cuSeqlensKVal, sequsedQVal, sequsedKVal,
-              cmpResidualKVal, numHeadsQ, numHeadsK, headDim, topk, quantMode, batchSize, maxSeqlenQ, maxSeqlenK,
-              layoutQPtr, layoutKPtr, maskMode, cmpRatio, output);
+              cmpResidualKVal, causalSeqlensKvGlobalVal, numHeadsQ, numHeadsK, headDim, topk, quantMode, batchSize,
+              maxSeqlenQ, maxSeqlenK, layoutQPtr, layoutKPtr, maskMode, cmpRatio, enableDcp, cpWorld, cpRank,
+              cpInterleaveSize, output);
     return output;
 }
 
@@ -167,7 +178,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
     const c10::optional<at::Tensor> &blockTable, const c10::optional<at::Tensor> &outputIdxOffset,
     const c10::optional<at::Tensor> &metadata, int64_t maxSeqlenQ, c10::string_view layoutQ,
     c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio, int64_t candidateMode,
-    int64_t candidateTopkBlocks, int64_t candidateBlockSize)
+    int64_t candidateTopkBlocks, int64_t candidateBlockSize, bool enableDcp, int64_t cpWorld, int64_t cpRank,
+    int64_t cpKvCacheInterleaveSize, const c10::optional<at::Tensor> &causalSeqlensKvGlobal, int64_t returnValue)
 {
     TORCH_CHECK(query.numel() > 0, "Tensor query is empty.")
     TORCH_CHECK(key.numel() > 0, "Tensor key is empty.")
@@ -176,7 +188,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
     std::string keyLayoutStr = std::string(layoutK);
 
     std::tuple<at::Tensor, at::Tensor> quantLightningIndexerOutput =
-        ConstructQuantLightningIndexerOutputTensor(query, key, topk, queryLayoutStr, keyLayoutStr, 0);
+        ConstructQuantLightningIndexerOutputTensor(query, key, topk, queryLayoutStr, keyLayoutStr, returnValue);
     at::Tensor sparseIndicesOut = std::get<0>(quantLightningIndexerOutput);
     at::Tensor sparseValuesOut = std::get<1>(quantLightningIndexerOutput);
 
@@ -196,7 +208,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
 
     char *queryLayoutPtr = const_cast<char *>(queryLayoutStr.c_str());
     char *keyLayoutPtr = const_cast<char *>(keyLayoutStr.c_str());
-    int64_t returnValue = 0;
 
     TORCH_CHECK(candidateMode >= 1 && candidateMode <= 3, "Invalid candidate_mode");
     TORCH_CHECK(candidateMode != 2 || candidateTopkIndexIn.has_value(), "Consumer requires candidate blocks");
@@ -209,9 +220,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
 
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, queryDequantScale, keyDequantScale,
               cuSeqlensQ, cuSeqlensK, sequsedQ, sequsedK, cmpResidualK, blockTable, outputIdxOffset,
-              metadata, candidateTopkIndexIn, topk, quantMode, maxSeqlenQ, queryLayoutPtr, keyLayoutPtr, maskMode,
-              cmpRatio, returnValue, candidateMode, candidateTopkBlocks, candidateBlockSize, keyStride0,
-              keyScaleStride0, sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut);
+              metadata, candidateTopkIndexIn, causalSeqlensKvGlobal, topk, quantMode, maxSeqlenQ, queryLayoutPtr,
+              keyLayoutPtr, maskMode, cmpRatio, returnValue, candidateMode, candidateTopkBlocks, candidateBlockSize,
+              keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpKvCacheInterleaveSize, sparseIndicesOut,
+              sparseValuesOut, candidateTopkIndexOut);
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut);
 }
