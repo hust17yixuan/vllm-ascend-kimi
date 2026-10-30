@@ -19,6 +19,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -39,17 +40,19 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
 )
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+from vllm_ascend.compilation.sfa_graph import SFAReplayInputs, supports_sfa_graph_input_updates
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
-from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.utils import enable_dsa_cp, use_updatable_graph
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -163,6 +166,9 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        self._sfa_graph_inputs: dict[BatchExecutionDescriptor, SFAReplayInputs] = {}
+        self._sfa_graph_updates_enabled = False
+        self._sfa_capture_model_state = None
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
@@ -170,6 +176,30 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
+
+    def _capture_stream(self, desc: BatchExecutionDescriptor):
+        stream = super()._capture_stream(desc)
+        if self._sfa_graph_updates_enabled:
+            # The upstream factory has finished prepare_attn, but the graph
+            # (including its QLI metadata producer) has not started capture.
+            assert self._sfa_capture_model_state is not None
+            self._sfa_graph_inputs[desc] = SFAReplayInputs.capture(self._sfa_capture_model_state.attn_metadata)
+        return stream
+
+    def _refresh_sfa_graph_inputs(self, desc, attn_metadata):
+        if not self._sfa_graph_updates_enabled:
+            return
+        from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+
+        if desc not in self._sfa_graph_inputs:
+            raise RuntimeError("SFA graph has no captured input bindings; recapture is required")
+        AscendSFAImpl.update_graph_params(
+            torch.npu.current_stream(),
+            SimpleNamespace(attn_metadata=attn_metadata),
+            desc.num_tokens,
+            self.vllm_config,
+            graph_inputs=self._sfa_graph_inputs[desc],
+        )
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -181,6 +211,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
 
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
+            # These are graph-external input copies, not native task updates.
+            # Replay's main-stream FIFO must follow them, including the first
+            # replay after a cache hit, eviction or return from recomputation.
+            self._refresh_sfa_graph_inputs(desc, attn_metadata)
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             if prepare_engram is not None:
                 # Match FULL replay's DP padding before lookup consumes it.
@@ -271,6 +305,11 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
+        self._sfa_graph_updates_enabled = supports_sfa_graph_input_updates(
+            self.vllm_config, model_state, get_ascend_config(), dsa_cp=enable_dsa_cp()
+        )
+        self._sfa_graph_inputs.clear()
+        self._sfa_capture_model_state = model_state
         model = ModelWithContext(model, device_metadata=metadata)
         pcp_manager = getattr(self.model_runner, "pcp_manager", None)
         if pcp_manager is not None:
@@ -280,7 +319,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             )
         try:
             with communicator_switch():
-                return super().capture(
+                result = super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -294,7 +333,14 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
+            for inputs in self._sfa_graph_inputs.values():
+                inputs.finish_capture()
+            return result
+        except BaseException:
+            self._sfa_graph_inputs.clear()
+            raise
         finally:
+            self._sfa_capture_model_state = None
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()

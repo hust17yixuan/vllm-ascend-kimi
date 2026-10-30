@@ -486,6 +486,11 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
     manager.model_runner = SimpleNamespace()
+    manager.vllm_config = None
+    manager._sfa_graph_inputs = {}
+    monkeypatch.setattr(aclgraph_utils, "supports_sfa_graph_input_updates", lambda *a, **k: False)
+    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", lambda: None)
+    monkeypatch.setattr(aclgraph_utils, "enable_dsa_cp", lambda: False)
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):

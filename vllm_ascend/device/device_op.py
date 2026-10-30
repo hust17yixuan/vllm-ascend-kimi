@@ -1830,7 +1830,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
-        indices, scores = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float32).contiguous(),
@@ -1853,19 +1853,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             cp_rank=cp_rank,
             cp_kv_cache_interleave_size=cp_interleave,
             causal_seqlens_kv_global=global_seq_lens,
-        )
-        from vllm_ascend.ops.triton.sharded_indexer import bound_dcp_candidates
-
-        return bound_dcp_candidates(
-            indices,
-            scores,
-            query_start_loc,
-            global_seq_lens,
-            seq_lens,
-            world_size=cp_world,
-            rank=cp_rank,
-            interleave=cp_interleave,
-            table_token_capacity=block_table.shape[1] * kv_cache.shape[1],
         )
 
     @staticmethod
