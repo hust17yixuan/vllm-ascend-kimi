@@ -11,7 +11,7 @@
 namespace AttnResFwd {
 
 // Whole-H token groups retain the output owner's original BF16 rows.
-// One-worker groups exchange no scores through GM and need no global barrier.
+// Host dispatch admits only groups with multiple score workers.
 template <typename D_IN>
 class AttnResFwdTokenGroupRegBase {
  public:
@@ -45,10 +45,8 @@ class AttnResFwdTokenGroupRegBase {
     workspace_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace));
 
     pipe_->InitBuffer(inQue_, 2, tileElems_ * sizeof(D_IN));
-    if (groupSize_ > 1) {
-      pipe_->InitBuffer(statQue_, 1, FLOAT_BLOCK_ELEMS * sizeof(float));
-      pipe_->InitBuffer(metaQue_, 1, slotCount * FLOAT_BLOCK_ELEMS * sizeof(float));
-    }
+    pipe_->InitBuffer(statQue_, 1, FLOAT_BLOCK_ELEMS * sizeof(float));
+    pipe_->InitBuffer(metaQue_, 1, slotCount * FLOAT_BLOCK_ELEMS * sizeof(float));
     pipe_->InitBuffer(rowBf16Buf_, tileElems_ * sizeof(D_IN));
     // A5 does not apply the A2/A3-specific bank-padding tuning.
     pipe_->InitBuffer(rowBuf_, tileElems_ * sizeof(float));
@@ -86,7 +84,9 @@ class AttnResFwdTokenGroupRegBase {
     for (uint32_t position = lane; position < rows_; position += groupSize_) {
       const uint32_t residual = position == 0 ? tiling_->numBlocks : position - 1;
       ScoreRow(token, residual, lane == 0 ? scores_[residual] : scalar_);
-      if (lane != 0) WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+      if (lane != 0) {
+        WriteScalar(static_cast<uint64_t>(token) * rows_ + residual);
+      }
     }
     // Prefix GM emission may overlap read-only scoring of its BF16 source.
     // Retire every pending write before cross-core readiness or output reuse.
@@ -94,17 +94,19 @@ class AttnResFwdTokenGroupRegBase {
       WaitForOutput();
       prefixWritePending_ = false;
     }
-    // The condition is common to every launched AIV. Local groups need no GM exchange.
-    if (groupSize_ > 1) SyncAll<true>();
-    if (lane == 0) FinishWholeRow(token, true, groupSize_ == 1);
+    // Every launched score worker participates in the readiness barrier.
+    SyncAll<true>();
+    if (lane == 0) {
+      FinishWholeRow(token, true);
+    }
   }
 
-  __aicore__ inline void FinishWholeRow(uint32_t token, bool cachedPrefix, bool localScores) {
+  __aicore__ inline void FinishWholeRow(uint32_t token, bool cachedPrefix) {
     outputToken_ = token;
     outputStart_ = 0;
     outputCount_ = hidden_;
     outputOffset_ = static_cast<uint64_t>(token) * hidden_;
-    if (!localScores) ReadScores();
+    ReadScores();
     Softmax();
     // The group leader retains prefix and its cached original candidate rows.
     WeightedOutput(cachedPrefix);
@@ -138,18 +140,21 @@ class AttnResFwdTokenGroupRegBase {
   }
 
   __aicore__ inline bool IsCachedOutput(uint32_t residual, bool cachedPrefix) {
-    if (residual == tiling_->numBlocks) return cachedPrefix;
+    if (residual == tiling_->numBlocks) {
+      return cachedPrefix;
+    }
     return cachedRows_ != 0 && groupSize_ != 0 && (residual + 1) % groupSize_ == 0 &&
            (residual + 1) / groupSize_ <= cachedRows_;
   }
 
   __aicore__ inline LocalTensor<D_IN> CachedOutputRow(uint32_t residual) {
-    if (residual == tiling_->numBlocks) return rowBf16_;
+    if (residual == tiling_->numBlocks) {
+      return rowBf16_;
+    }
     return cachedRowsData_[((residual + 1) / groupSize_ - 1) * tileElems_];
   }
 
   static constexpr uint32_t FLOAT_BLOCK_ELEMS = 8;
-  static constexpr uint32_t VECTOR_FLOAT_ELEMS = 64;
   static constexpr uint32_t VECTOR_COPY_BYTES = 256;
   static constexpr uint32_t VECTOR_MAX_REPEATS = 255;
 
@@ -242,7 +247,9 @@ class AttnResFwdTokenGroupRegBase {
       auto in = retained ? ReadRetainedCandidate(offset, residual, hidden_) : ReadRow(bank_, offset, hidden_);
       RegBase::CastAndInvRms(row_, scalar_, in, hidden_, tiling_->invHiddenSize, tiling_->normEps);
       PipeBarrier<PIPE_V>();
-      if (!retained) inQue_.FreeTensor(in);
+      if (!retained) {
+        inQue_.FreeTensor(in);
+      }
     }
     PipeBarrier<PIPE_V>();
     NormalizeAndScore(hidden_, score);
@@ -318,16 +325,24 @@ class AttnResFwdTokenGroupRegBase {
     Duplicate(acc_, 0.0f, Align(outputCount_, FLOAT_BLOCK_ELEMS));
     PipeBarrier<PIPE_V>();
     uint32_t next = 0;
-    while (next < rows_ && IsCachedOutput(next, cachedPrefix)) ++next;
-    if (next < rows_) EnqueueOutputRow(next++);
+    while (next < rows_ && IsCachedOutput(next, cachedPrefix)) {
+      ++next;
+    }
+    if (next < rows_) {
+      EnqueueOutputRow(next++);
+    }
     for (uint32_t n = 0; n < rows_; ++n) {
       const bool residentRow = IsCachedOutput(n, cachedPrefix);
       LocalTensor<D_IN> in = residentRow ? CachedOutputRow(n) : inQue_.template DeQue<D_IN>();
       // At most one row is queued, with two physical buffers. The current
       // buffer remains owned until WeightedAdd finishes; the next copy uses the other.
       if (!residentRow) {
-        while (next < rows_ && IsCachedOutput(next, cachedPrefix)) ++next;
-        if (next < rows_) EnqueueOutputRow(next++);
+        while (next < rows_ && IsCachedOutput(next, cachedPrefix)) {
+          ++next;
+        }
+        if (next < rows_) {
+          EnqueueOutputRow(next++);
+        }
       }
       CooperativeRegBase::WeightedAdd(acc_, in, broadcast_[n * FLOAT_BLOCK_ELEMS], outputCount_);
       PipeBarrier<PIPE_V>();
@@ -358,11 +373,7 @@ class AttnResFwdTokenGroupRegBase {
   }
 
   __aicore__ inline void WeightedOutput(bool cachedPrefix) {
-    if (groupSize_ == 1 && cachedRows_ >= tiling_->numBlocks && cachedPrefix) {
-      CooperativeRegBase::ResidentWeightedSum(acc_, cachedRowsData_, rowBf16_, broadcast_, tiling_->numBlocks,
-                                              tileElems_, outputCount_);
-      PipeBarrier<PIPE_V>();
-    } else if (cachedRows_ == 0) {
+    if (cachedRows_ == 0) {
       WeightedOutputDoubleBuffer(cachedPrefix);
     } else {
       WeightedOutputCachedRows(cachedPrefix);

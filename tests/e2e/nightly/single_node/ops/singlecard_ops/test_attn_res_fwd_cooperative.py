@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A2/A3/A5 whole-row and H-split paths, plus bank mutation coverage."""
 
 import pytest
