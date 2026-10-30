@@ -12,6 +12,39 @@ KDA 使用 `TP × PCP` 个 head 分片，分片编号为 `tp_rank * pcp_size + p
 Q/K/V、gate、卷积、SSM、输出投影均使用同一个分片编号；`f_a` 保持复制。
 KDA 的 head 数必须能被 `TP × PCP` 整除。输出先在 PCP 组求和，再在 TP 组求和。
 
+## State page 与 block size
+
+文本与多模态模型的 `get_mamba_state_shape_from_config()` 都调用
+`get_kda_state_shape()`，以 `TP × PCP` 计算每个 rank 的 state shape。
+运行时 KDA 层也使用这个 head 分片数，因此缓存规划无需再额外除以 PCP。
+
+设 head 数为 H、head dimension 为 D、卷积宽度为 K、推测 token 数为 N，
+每个 rank 的 conv state 元素数为 `3 × H × D × (K - 1 + N) / (TP × PCP)`，
+recurrent state 元素数为 `H × D × D / (TP × PCP)`。
+将各 state 元素数乘以其 dtype 字节数后求和，得到未 padding 的 state page 大小 S。
+
+Hybrid cache planner 选择满足 `block_size × attention_bytes_per_token >= S`
+的对齐 block size，再将 Mamba page padding 到 attention page 大小。
+MLA 的每 token KV 存储量不随 KDA 的 head 分片数缩小，所以增加 PCP 与增加 TP
+一样，可以减小这里所需的 block size；最终结果仍受后端对齐、用户指定值和缓存模式约束。
+`mamba_block_size` 是 token 位置的缓存边界粒度，一个物理 page 保存一组 state，
+并不保存 `mamba_block_size` 组逐 token state。
+
+例如 H=96、D=128、K=4、N=0，conv 为 BF16、recurrent 为 FP32，
+MLA 每 token 为 576 个 BF16 元素、对齐粒度为 128 tokens 时：
+
+| TP × PCP | 每 rank state 字节数 | 最小对齐 block size（tokens） |
+| --- | --- | --- |
+| 1 | 6,512,640 | 5,760 |
+| 2 | 3,256,320 | 2,944 |
+| 4 | 1,628,160 | 1,536 |
+| 8 | 814,080 | 768 |
+
+这些数值描述上述 BF16 MLA 配置。量化 KV、其他后端约束或显式 block size
+会改变结果，应检查启动后的有效配置；不能直接对最终 block size 做整数除法。
+
+## PCP token 顺序
+
 每个 KDA 层先 gather PCP 的局部 hidden states，恢复每个请求的因果 token 顺序，
 计算所有请求对应的本地 head，再取回本 rank 的 token。KDA metadata 使用全局请求、
 block tables 和 slot mappings；SFA 继续使用原有局部 query 与 KV gather 方案。

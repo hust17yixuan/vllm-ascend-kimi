@@ -32,6 +32,64 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
 from vllm_ascend.platform import NPUPlatform
 
 
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (4, 1), (2, 2), (1, 4), (2, 4)])
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_kimi_hybrid_block_size_tracks_tp_pcp_state_shards(tp, pcp, multimodal, num_spec):
+    from vllm_ascend.models.kimi_k3 import AscendKimiK3ForConditionalGeneration, AscendKimiLinearForCausalLM
+    from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
+
+    text_config = SimpleNamespace(
+        linear_attn_config={"num_heads": 96, "head_dim": 128, "short_conv_kernel_size": 4},
+    )
+    model_cls = AscendKimiK3ForConditionalGeneration if multimodal else AscendKimiLinearForCausalLM
+    config = _config(prefix_caching=True, mamba_cache_mode="align")
+    config.cache_config.cache_dtype = "auto"
+    config.cache_config.mamba_cache_dtype = "auto"
+    config.cache_config.use_kda_recoverssm = False
+    config.cache_config.user_specified_mamba_block_size = False
+    config.cache_config.mamba_page_size_padded = None
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=tp, prefill_context_parallel_size=pcp)
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+    config.model_config = SimpleNamespace(
+        architecture=model_cls.__name__,
+        use_mla=True,
+        dtype=torch.bfloat16,
+        hf_text_config=text_config,
+        hf_config=SimpleNamespace(text_config=text_config) if multimodal else text_config,
+        get_num_kv_heads=lambda _: 1,
+        get_head_size=lambda: 576,
+    )
+    config.with_hf_config = lambda _: config
+    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
+
+    # Runtime KDA projections use the combined head group. Cache planning must
+    # describe the same tensors before any distributed groups are initialized.
+    layer = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = tp * pcp
+    layer.num_heads = 96
+    layer.head_dim = 128
+    layer.conv_size = 4
+    layer.num_spec = num_spec
+    layer.cache_config = config.cache_config
+    assert model_cls.get_mamba_state_shape_from_config(config) == layer.get_state_shape()
+
+    state_bytes = (3 * 96 * 128 * (3 + num_spec) * 2 + 96 * 128 * 128 * 4) // (tp * pcp)
+    token_bytes = 576 * 2
+    expected_block_size = ((state_bytes + token_bytes * 128 - 1) // (token_bytes * 128)) * 128
+    with (
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+    ):
+        NPUPlatform._align_hybrid_block_size(config, backend)
+
+    assert config.cache_config.block_size == expected_block_size
+    assert config.cache_config.mamba_block_size == expected_block_size
+    assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
+    assert config.cache_config.mamba_page_size_padded >= state_bytes
+
+
 def _model_config(**text_config):
     return SimpleNamespace(
         hf_text_config=SimpleNamespace(**text_config),
