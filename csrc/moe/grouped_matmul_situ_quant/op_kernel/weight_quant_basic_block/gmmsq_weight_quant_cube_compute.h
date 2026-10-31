@@ -15,31 +15,27 @@
 #ifndef GMMSQ_WEIGHT_QUANT_CUBE_COMPUTE_H
 #define GMMSQ_WEIGHT_QUANT_CUBE_COMPUTE_H
 
-#include "kernel_operator.h"
-#include "kernel_operator_intf.h"
+#include "kernel_cube_intf.h"
+#include "gmmsq_math_common.h"
 #include "basic_block_config.h"
 #include "basic_block_vf_mx.h"
-#include "../wqbmm/weight_quant_tool.h"
+#include "weight_quant_tool.h"
 #include "gmmsq_weight_quant_cube_compute_tools.h"
 
 using AscendC::Dn2NzParams;
-using AscendC::GetBlockIdx;
 using AscendC::GlobalTensor;
 using AscendC::HardEvent;
-using AscendC::IsSameType;
 using AscendC::LocalTensor;
 using AscendC::SetFlag;
 using AscendC::TPosition;
 using AscendC::WaitFlag;
 using namespace WeightQuantBatchMatmulV2::Arch35;
 
-
-
 namespace GMMSQWeightQuant {
 
-#define GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM                                                                           \
-    template <typename xType, typename weightScaleType, typename xScaleType, typename yType,                           \
-              const WqmmConfig &wqmmConfig>
+#define GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM \
+    template <typename xType, typename weightScaleType, typename xScaleType, typename yType, \
+              const WqmmConfig& wqmmConfig>
 
 #define GMMSQ_WQ_CUBE_COMPUTE_CLASS GMMSQWeightQuantCubeCompute<xType, weightScaleType, xScaleType, yType, wqmmConfig>
 
@@ -47,32 +43,30 @@ GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 class GMMSQWeightQuantCubeCompute {
 public:
     __aicore__ inline GMMSQWeightQuantCubeCompute(){};
-    __aicore__ inline void UpdateGlobalAddr(__gm__ xType *x, __gm__ yType *y, __gm__ weightScaleType *weightScale,
-                                            __gm__ xScaleType *xScale);
+    __aicore__ inline void UpdateGlobalAddr(__gm__ xType* x, __gm__ weightScaleType* weightScale,
+                                            __gm__ xScaleType* xScale);
     __aicore__ inline void MxA8W4Init(uint64_t l1RemainSize, uint64_t l1StartSize);
-    __aicore__ inline void LaunchMatmul(const LocalTensor<xType> &weightL1, int64_t kbOffset, uint64_t kbL1RealSize,
-                                        uint64_t kMutilLoadL1Size, const BasicBlockOffsetParam &param);
-    __aicore__ inline void WaitMTE1ToMTE2(uint64_t kaGmOffset, const BasicBlockOffsetParam &offsetParam,
-                                           uint64_t kbL1RealSize = 0);
-    __aicore__ inline void SetMTE1ToMTE2(uint64_t kaGmOffset, const BasicBlockOffsetParam &offsetParam,
+    __aicore__ inline void LaunchMatmul(const LocalTensor<xType>& weightL1, int64_t kbOffset, uint64_t kbL1RealSize,
+                                        uint64_t kMutilLoadL1Size, const BasicBlockOffsetParam& param);
+    __aicore__ inline void WaitMTE1ToMTE2(uint64_t kaGmOffset, const BasicBlockOffsetParam& offsetParam,
                                           uint64_t kbL1RealSize = 0);
-    __aicore__ inline void SetMTE1ToMTE2(const BasicBlockOffsetParam &offsetParam);
-    __aicore__ inline void SetWeightMTE1ToMTE2(const BasicBlockOffsetParam &offsetParam);
+    __aicore__ inline void SetMTE1ToMTE2(uint64_t kaGmOffset, const BasicBlockOffsetParam& offsetParam,
+                                         uint64_t kbL1RealSize = 0);
+    __aicore__ inline void SetWeightMTE1ToMTE2(const BasicBlockOffsetParam& offsetParam);
     __aicore__ inline void WaitScaleMTE1ToMTE2(uint64_t kbGmOffset);
-    __aicore__ inline void SetScaleMTE1ToMTE2(uint64_t kbGmOffset, const BasicBlockOffsetParam &offsetParam);
-    __aicore__ inline void CopyAGmToL1(const BasicBlockOffsetParam &param, int64_t kaGmOffset);
-    __aicore__ inline void CopyMxScaleGmToL1(const BasicBlockOffsetParam &param, uint64_t kbL1Offset);
-    __aicore__ inline void GetTensorC(LocalTensor<yType> &yUb, const BasicBlockOffsetParam &param,
-                                      bool epilogueSingleCore);
-    __aicore__ inline void PadL1IfNotAlign(const LocalTensor<xType> &l1Buf, uint64_t dbOffset, uint64_t dbIdx,
+    __aicore__ inline void SetScaleMTE1ToMTE2(uint64_t kbGmOffset, const BasicBlockOffsetParam& offsetParam);
+    __aicore__ inline void CopyAGmToL1(const BasicBlockOffsetParam& param, int64_t kaGmOffset);
+    __aicore__ inline void CopyMxScaleGmToL1(const BasicBlockOffsetParam& param, uint64_t kbL1Offset);
+    __aicore__ inline void GetTensorC(LocalTensor<yType>& yUb, const BasicBlockOffsetParam& param);
+    __aicore__ inline void PadL1IfNotAlign(const LocalTensor<xType>& l1Buf, uint64_t dbOffset, uint64_t dbIdx,
                                            uint64_t realSize, uint64_t dimSize);
     __aicore__ inline void EndSync();
 
 private:
-    __aicore__ inline void DoMmadCompute(uint64_t loopId, const L0CopyAndCalcParams &l0CopyAndCalcParams);
-    __aicore__ inline void FillL1WithZero(const LocalTensor<uint32_t> &l1Buf, uint64_t blockCount);
+    __aicore__ inline void DoMmadCompute(uint64_t loopId, const L0CopyAndCalcParams& l0CopyAndCalcParams);
+    __aicore__ inline void FillL1WithZero(const LocalTensor<uint32_t>& l1Buf, uint64_t blockCount);
     __aicore__ inline void ConfigScaleDn2NzParams(uint64_t rowNum, uint64_t scaleKGmSize, uint64_t scaleKL1RealSize,
-                                                  Dn2NzParams &dn2NzParams);
+                                                  Dn2NzParams& dn2NzParams);
     using L0DataType = typename AscendC::GetL0DataType<xType, true>::Type;
 
     static constexpr uint64_t L0_BUF_NUM = 2;
@@ -89,17 +83,12 @@ private:
     static constexpr uint32_t EVENT_ID_M_TO_MTE1 = 3;
     static constexpr uint32_t EVENT_ID_MTE1_TO_M = 3;
     static constexpr uint32_t EVENT_ID_MTE2_TO_MTE1 = 3;
-    uint64_t aL1Count_ = 0;
-    uint64_t aL1MaxHalfCount_ = 0;
     uint64_t scaleBufIdx_ = 0;
     uint64_t aL1BufIdx_ = 0;
 
-    AscendC::TEventID cubeEventIdsMxScaleMte1ToMte2_[DOUBLE_BUFFER_NUM];
-    AscendC::TEventID cubeEventIdsMte1ToMte2_[DOUBLE_BUFFER_NUM];
     GlobalTensor<xType> xGlobal_;
     GlobalTensor<fp8_e8m0_t> xScaleGlobal_;
     GlobalTensor<fp8_e8m0_t> weightScaleGlobal_;
-    GlobalTensor<yType> yGlobal_;
 
     uint64_t l0LoopIdx_ = 0;
 
@@ -122,8 +111,6 @@ private:
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::MxA8W4Init(uint64_t l1RemainSize, uint64_t l1StartSize)
 {
-    aL1Count_ = 0;
-    aL1MaxHalfCount_ = 0;
     aL1DbNum_ = DOUBLE_BUFFER_NUM;
 
     xScaleAL1_ = LocalTensor<fp8_e8m0_t>(TPosition::TSCM, l1StartSize, l1RemainSize / sizeof(fp8_e8m0_t));
@@ -147,12 +134,11 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::MxA8W4Init(uint64_t l1Remain
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::UpdateGlobalAddr(__gm__ xType *x, __gm__ yType *y,
-                                                                     __gm__ weightScaleType *weightScale,
-                                                                     __gm__ xScaleType *xScale)
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::UpdateGlobalAddr(__gm__ xType* x,
+                                                                     __gm__ weightScaleType* weightScale,
+                                                                     __gm__ xScaleType* xScale)
 {
     xGlobal_.SetGlobalBuffer(x);
-    yGlobal_.SetGlobalBuffer(y);
     xScaleGlobal_.SetGlobalBuffer(xScale);
     weightScaleGlobal_.SetGlobalBuffer(weightScale);
 }
@@ -167,7 +153,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::WaitScaleMTE1ToMTE2(uint64_t
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetScaleMTE1ToMTE2(uint64_t kbGmOffset,
-                                                                       const BasicBlockOffsetParam &offsetParam)
+                                                                       const BasicBlockOffsetParam& offsetParam)
 {
     if ((kbGmOffset + offsetParam.kbL1Size) % MX_SCALE_K_L1_SIZE == 0 ||
         kbGmOffset + offsetParam.kbL1Size >= offsetParam.kSize) {
@@ -178,7 +164,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetScaleMTE1ToMTE2(uint64_t 
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::WaitMTE1ToMTE2(uint64_t kaGmOffset,
-                                                                   const BasicBlockOffsetParam &offsetParam,
+                                                                   const BasicBlockOffsetParam& offsetParam,
                                                                    uint64_t kbL1RealSize)
 {
     if (kbL1RealSize > 0) {
@@ -194,7 +180,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::WaitMTE1ToMTE2(uint64_t kaGm
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetWeightMTE1ToMTE2(const BasicBlockOffsetParam &offsetParam)
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetWeightMTE1ToMTE2(const BasicBlockOffsetParam& offsetParam)
 {
     if (offsetParam.kbL1Size >= offsetParam.kSize && offsetParam.kSize % K_ALIGNMENT64 != 0) {
         // 首轮weight清零
@@ -204,7 +190,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetWeightMTE1ToMTE2(const Ba
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetMTE1ToMTE2(uint64_t kaGmOffset,
-                                                                  const BasicBlockOffsetParam &offsetParam,
+                                                                  const BasicBlockOffsetParam& offsetParam,
                                                                   uint64_t kbL1RealSize)
 {
     if (kbL1RealSize > 0) {
@@ -212,8 +198,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetMTE1ToMTE2(uint64_t kaGmO
         // Condition: current is NOT the last iteration, but the next iteration IS the last,
         // and the last block's K size is not 64-aligned.
         if (kaGmOffset + kbL1RealSize < offsetParam.kSize &&
-            kaGmOffset + kbL1RealSize + kbL1RealSize >= offsetParam.kSize &&
-            offsetParam.kSize % K_ALIGNMENT64 != 0) {
+            kaGmOffset + kbL1RealSize + kbL1RealSize >= offsetParam.kSize && offsetParam.kSize % K_ALIGNMENT64 != 0) {
             SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID_WEIGHT_MTE1_TO_MTE2);
         }
     } else {
@@ -226,13 +211,13 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::SetMTE1ToMTE2(uint64_t kaGmO
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const BasicBlockOffsetParam &param,
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const BasicBlockOffsetParam& param,
                                                                       uint64_t kbL1Offset)
 {
     if (kbL1Offset % MX_SCALE_K_L1_SIZE != 0) {
         return;
     }
-    uint64_t nHalfSize = param.nL1Size / 2;  // SwiGLU splits N into swish/gate halves
+    uint64_t nHalfSize = param.nL1Size / 2; // SwiGLU splits N into swish/gate halves
     uint64_t kSizeAligned = CeilAlign(param.kSize, K_ALIGNMENT64);
     uint64_t scaleKGmSize = kSizeAligned / MX_GROUPSIZE;
     uint64_t scaleKL1RealSize = (kbL1Offset + MX_SCALE_K_L1_SIZE) > param.kSize ?
@@ -244,7 +229,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const Basi
     ConfigScaleDn2NzParams(param.mL1Size, scaleKGmSize, scaleKL1RealSize, scaleAdn2NzParams);
     int64_t scaleAGmOffset = param.mOffset * scaleKGmSize + kbL1Offset / MX_GROUPSIZE;
     GlobalTensor<half> f16ScaleAGlobal;
-    f16ScaleAGlobal.SetGlobalBuffer((__gm__ half *)xScaleGlobal_[scaleAGmOffset].GetPhyAddr(),
+    f16ScaleAGlobal.SetGlobalBuffer((__gm__ half*)xScaleGlobal_[scaleAGmOffset].GetPhyAddr(),
                                     (param.mL1Size * scaleKL1RealSize) >> 1);
     auto f16ScaleALocal = xScaleAL1_[(scaleBufIdx_ & 1) * xScaleAL1DbOffset_].template ReinterpretCast<half>();
     DataCopy(f16ScaleALocal, f16ScaleAGlobal, scaleAdn2NzParams);
@@ -258,7 +243,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const Basi
     ConfigScaleDn2NzParams(nHalfSize, scaleKGmSize, scaleKL1RealSize, scaleBdn2NzParamsSwish);
     int64_t scaleBGmOffsetSwish = swishNOffset + kScaleOffset;
     GlobalTensor<half> f16ScaleBSwishGlobal;
-    f16ScaleBSwishGlobal.SetGlobalBuffer((__gm__ half *)weightScaleGlobal_[scaleBGmOffsetSwish].GetPhyAddr(),
+    f16ScaleBSwishGlobal.SetGlobalBuffer((__gm__ half*)weightScaleGlobal_[scaleBGmOffsetSwish].GetPhyAddr(),
                                          (nHalfSize * scaleKL1RealSize) >> 1);
     auto f16ScaleBSwishLocal =
         weightScaleBL1_[(scaleBufIdx_ & 1) * weightScaleBL1DbOffset_].template ReinterpretCast<half>();
@@ -269,7 +254,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const Basi
     ConfigScaleDn2NzParams(nHalfSize, scaleKGmSize, scaleKL1RealSize, scaleBdn2NzParamsGate);
     int64_t scaleBGmOffsetGate = gateNOffset + kScaleOffset;
     GlobalTensor<half> f16ScaleBGateGlobal;
-    f16ScaleBGateGlobal.SetGlobalBuffer((__gm__ half *)weightScaleGlobal_[scaleBGmOffsetGate].GetPhyAddr(),
+    f16ScaleBGateGlobal.SetGlobalBuffer((__gm__ half*)weightScaleGlobal_[scaleBGmOffsetGate].GetPhyAddr(),
                                         (nHalfSize * scaleKL1RealSize) >> 1);
     auto f16ScaleBGateLocal =
         weightScaleBL1_[(scaleBufIdx_ & 1) * weightScaleBL1DbOffset_ + (nHalfSize * scaleKL1RealSize)]
@@ -278,7 +263,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyMxScaleGmToL1(const Basi
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyAGmToL1(const BasicBlockOffsetParam &param, int64_t kaGmOffset)
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyAGmToL1(const BasicBlockOffsetParam& param, int64_t kaGmOffset)
 {
     if (kaGmOffset % param.kaL1Size != 0) {
         return;
@@ -302,9 +287,9 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::CopyAGmToL1(const BasicBlock
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::LaunchMatmul(const LocalTensor<xType> &weightL1, int64_t kbOffset,
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::LaunchMatmul(const LocalTensor<xType>& weightL1, int64_t kbOffset,
                                                                  uint64_t kbL1RealSize, uint64_t kMutilLoadL1Size,
-                                                                 const BasicBlockOffsetParam &param)
+                                                                 const BasicBlockOffsetParam& param)
 {
     SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID_MTE2_TO_MTE1);
     WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID_MTE2_TO_MTE1);
@@ -354,7 +339,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::LaunchMatmul(const LocalTens
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::DoMmadCompute(uint64_t loopId,
-                                                                  const L0CopyAndCalcParams &l0CopyAndCalcParams)
+                                                                  const L0CopyAndCalcParams& l0CopyAndCalcParams)
 {
     SetFlag<HardEvent::MTE1_M>(EVENT_ID_MTE1_TO_M);
     WaitFlag<HardEvent::MTE1_M>(EVENT_ID_MTE1_TO_M);
@@ -367,7 +352,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::DoMmadCompute(uint64_t loopI
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
 __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::ConfigScaleDn2NzParams(uint64_t rowNum, uint64_t scaleKGmSize,
                                                                            uint64_t scaleKL1RealSize,
-                                                                           Dn2NzParams &dn2NzParams)
+                                                                           Dn2NzParams& dn2NzParams)
 {
     dn2NzParams.dnNum = 1;
     // 矩阵行数，即要搬运数据M/N轴大小
@@ -395,7 +380,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::EndSync()
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::PadL1IfNotAlign(const LocalTensor<xType> &l1Buf, uint64_t dbOffset,
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::PadL1IfNotAlign(const LocalTensor<xType>& l1Buf, uint64_t dbOffset,
                                                                     uint64_t dbIdx, uint64_t realSize, uint64_t dimSize)
 {
     if (realSize % K_ALIGNMENT64 != 0) {
@@ -407,7 +392,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::PadL1IfNotAlign(const LocalT
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::FillL1WithZero(const LocalTensor<uint32_t> &l1Buf,
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::FillL1WithZero(const LocalTensor<uint32_t>& l1Buf,
                                                                    uint64_t blockCount)
 {
     AscendC::InitConstValueParams<uint32_t> initParams;
@@ -419,9 +404,8 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::FillL1WithZero(const LocalTe
 }
 
 GMMSQ_WQ_CUBE_COMPUTE_TEMPLATE_PARAM
-__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::GetTensorC(LocalTensor<yType> &yUb,
-                                                               const BasicBlockOffsetParam &param,
-                                                               bool epilogueSingleCore)
+__aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::GetTensorC(LocalTensor<yType>& yUb,
+                                                               const BasicBlockOffsetParam& param)
 {
     FixL0CToDstParams fixL0CToDstParams;
     fixL0CToDstParams.mL0Size = param.mL1Size;
@@ -429,10 +413,7 @@ __aicore__ inline void GMMSQ_WQ_CUBE_COMPUTE_CLASS::GetTensorC(LocalTensor<yType
     fixL0CToDstParams.outNSize = param.nL1Size;
     fixL0CToDstParams.splitNSize = 0;
     fixL0CToDstParams.dstNdStride = 0;
-    // sv3：整 tile fixpipe 到 epilogue 专核（sub 1）的 relay 区（原 dualDstCtl=1 按 M 对半
-    // 分投两核；epilogue 收归 sub 1 后单投，行布局不变）
-    // sv3_cont：epilogueSingleCore=false（原始模式）恢复 dualDstCtl=1 对半分投
-    FixL0CToDst(yUb, l0c_[l0cOffset_], fixL0CToDstParams, epilogueSingleCore);
+    FixL0CToDst(yUb, l0c_[l0cOffset_], fixL0CToDstParams);
     l0cOffset_ += Ops::Base::CeilAlign(fixL0CToDstParams.mL0Size, static_cast<uint64_t>(BLOCK_CUBE)) *
                   CeilAlign(fixL0CToDstParams.nL0Size, static_cast<uint64_t>(BLOCK_CUBE));
 }

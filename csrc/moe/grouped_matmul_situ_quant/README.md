@@ -14,20 +14,25 @@ Two data paths share one prototype, selected by the dtype of `x`:
 
 ## Layout
 
-- `op_kernel/grouped_matmul_situ_quant.cpp` — A5 device kernel entry (device
+- `op_kernel/grouped_matmul_situ_quant.cpp` — A5 device kernel entry
+  (`GMMSQWeightQuantResplitController` + `GmmVecActivationSitu`; device
   group_list, graph-capturable static grid, in-kernel pruning)
-- `op_kernel/{gmsq_vcv_controller.h,situ_epilogue.h,grouped_matmul_situ_quant_tiling.h}`
-  and `op_kernel/vendor/{wqbmm,gmsq2}` — A5 (arch35) kernel body and the
-  vendored official weight-quant VCV data path (self-contained, no external
-  deps); kept at the original paths so the A5 tree stays byte-identical
+- `op_kernel/weight_quant_basic_block/` — A5 (arch35) MX A8W4 kernel body,
+  byte-synced from ops-transformer's `gmm/grouped_matmul_situ_quant`, so the
+  data path matches the released op exactly; self-contained apart from the
+  CANN public headers
+- `op_kernel/{situ_activation.h,grouped_matmul_situ_quant_tiling_key.h,grouped_matmul_situ_quant_arch35_tiling_data.h}`
+  — SiTU activation VF, `ASCENDC_TPL` tiling-key declaration and the
+  arch35 tiling-struct alias
 - `op_kernel/grouped_matmul_situ_quant_apt.cpp` + `op_kernel/arch32/` — A2/A3
   A8W4 MSD kernel (arch32), registered through its own `opFile.value`
   (the `_apt` suffix follows the repo's second-entry convention, e.g.
   `grouped_matmul_swiglu_quant_v2_apt.cpp`, and is auto-resolved by
   `add_bin_compile_target`)
-- `op_host/grouped_matmul_situ_quant_tiling.cpp` — host tiling; the four
-  V2-aligned entries (aclnnGroupedMatmulSwigluQuantV2 API habits; our op
-  itself carries no version suffix)
+- `op_host/grouped_matmul_situ_quant_tiling.cpp` — host tiling entry: dispatches
+  on `x` dtype (INT8 → A2/A3 A8W4 template, otherwise → arch35)
+- `op_host/grouped_matmul_situ_quant_arch35_tiling.{h,cpp}` — A5 (arch35)
+  tiling, collected by the standard `op_host/*_tiling*.cpp` glob
 - `op_host/grouped_matmul_situ_quant_a8w4_*.{h,cpp}` — A2/A3 A8W4 MSD tiling
   implementation, collected by the standard `op_host/*_tiling*.cpp` glob
 - `op_host/op_api/` — `aclnnGroupedMatmulSituQuantV2`: A2/A3 int32 packed int4
