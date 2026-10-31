@@ -7,6 +7,8 @@ is streamed, so it does not multiply the accumulator size.
 
 from vllm.triton_utils import tl, triton
 
+MAX_UNROLLED_COMBINE_ELEMENTS = 36 * 1024
+
 
 @triton.jit
 def _encode_dcp_lse_kernel(
@@ -205,6 +207,7 @@ def _fused_dcp_lse_combine_batched_kernel(
     BLOCK_ROWS: tl.constexpr,
     HAS_LOCAL: tl.constexpr = True,
     COALESCED_LSE: tl.constexpr = False,
+    RANK_UNROLL: tl.constexpr = 1,
 ):
     # The caller selects BF16, scatter-head, no-return-LSE cases.
     # Each received row therefore ends with four packed LSE values.
@@ -222,13 +225,16 @@ def _fused_dcp_lse_combine_batched_kernel(
         if COALESCED_LSE:
             # Coalesced four-slot loads use the upstream streaming-rank
             # formulation; only one output accumulator stays live.
-            tl.static_assert(HAS_LOCAL)
-            local_lse = tl.load(
-                local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h, mask=row_mask, other=0.0
-            ).to(tl.float32)
-            local_valid = (local_lse == local_lse) & (local_lse != float("inf")) & (local_lse != -float("inf"))
-            lse_max = tl.where(local_valid, local_lse, -float("inf"))
-            for rank_idx in tl.static_range(DCP_SIZE):
+            lse_max = tl.full((BLOCK_ROWS, 1), -float("inf"), tl.float32)
+            if HAS_LOCAL:
+                local_lse = tl.load(
+                    local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h,
+                    mask=row_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                local_valid = tl.abs(local_lse) < float("inf")
+                lse_max = tl.where(local_valid, local_lse, -float("inf"))
+            for rank_idx in tl.range(0, DCP_SIZE, loop_unroll_factor=RANK_UNROLL):
                 recv_base = (
                     rank_idx * recv_stride_rank + head_idx * recv_stride_scatter + token_idx * recv_stride_replicated
                 )
@@ -247,17 +253,20 @@ def _fused_dcp_lse_combine_batched_kernel(
                 packed_valid = exponent_code != 0.0
                 sign = tl.where(exponent_code < 0.0, -1.0, 1.0)
                 exponent_magnitude = tl.where(exponent_code < 0.0, -exponent_code, exponent_code)
-                safe_exponent = exponent_magnitude - 128.0
                 significand = significand_hi * 65536.0 + significand_mid * 256.0 + significand_lo
-                lse = sign * significand * tl.exp2(safe_exponent - 23.0)
+                # Reconstruct IEEE FP32 bits directly, including subnormals.
+                magnitude = exponent_magnitude.to(tl.int32)
+                lse_bits = (tl.maximum(magnitude - 2, 0) << 23) + significand.to(tl.int32)
+                lse_bits = tl.where(significand != 0.0, lse_bits, 0)
+                lse = sign * lse_bits.to(tl.float32, bitcast=True)
                 valid_lse = packed_valid & (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
                 lse_max = tl.maximum(lse_max, tl.where(valid_lse, lse, -float("inf")))
             any_valid_lse = lse_max != -float("inf")
             safe_lse_max = tl.where(any_valid_lse, lse_max, 0.0)
-            weight_sum = 0.0
+            weight_sum = tl.zeros((BLOCK_ROWS, 1), tl.float32)
             merged = tl.zeros([BLOCK_ROWS, BLOCK_D], dtype=tl.float32)
             d_mask = (d_offsets < head_dim) & row_mask
-            for rank_idx in tl.static_range(DCP_SIZE):
+            for rank_idx in tl.range(0, DCP_SIZE, loop_unroll_factor=RANK_UNROLL):
                 recv_base = (
                     rank_idx * recv_stride_rank + head_idx * recv_stride_scatter + token_idx * recv_stride_replicated
                 )
@@ -276,9 +285,12 @@ def _fused_dcp_lse_combine_batched_kernel(
                 packed_valid = exponent_code != 0.0
                 sign = tl.where(exponent_code < 0.0, -1.0, 1.0)
                 exponent_magnitude = tl.where(exponent_code < 0.0, -exponent_code, exponent_code)
-                safe_exponent = exponent_magnitude - 128.0
                 significand = significand_hi * 65536.0 + significand_mid * 256.0 + significand_lo
-                lse = sign * significand * tl.exp2(safe_exponent - 23.0)
+                # Reconstruct IEEE FP32 bits directly, including subnormals.
+                magnitude = exponent_magnitude.to(tl.int32)
+                lse_bits = (tl.maximum(magnitude - 2, 0) << 23) + significand.to(tl.int32)
+                lse_bits = tl.where(significand != 0.0, lse_bits, 0)
+                lse = sign * lse_bits.to(tl.float32, bitcast=True)
                 valid_lse = packed_valid & (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
                 weight = tl.where(valid_lse, tl.exp(lse - safe_lse_max), 0.0)
                 partial_output = tl.load(recv_ptr + recv_base + d_offsets * recv_stride_d, mask=d_mask, other=0.0).to(
@@ -287,13 +299,16 @@ def _fused_dcp_lse_combine_batched_kernel(
                 partial_output = tl.where(valid_lse, partial_output, 0.0)
                 merged += partial_output * weight
                 weight_sum += weight
-            local_weight = tl.where(local_valid, tl.exp(local_lse - safe_lse_max), 0.0)
-            local_offsets = (
-                token_idx * local_output_stride_t + head_idx * local_output_stride_h + d_offsets * local_output_stride_d
-            )
-            local_output = tl.load(local_output_ptr + local_offsets, mask=d_mask, other=0.0).to(tl.float32)
-            merged += tl.where(local_valid, local_output, 0.0) * local_weight
-            weight_sum += local_weight
+            if HAS_LOCAL:
+                local_weight = tl.where(local_valid, tl.exp(local_lse - safe_lse_max), 0.0)
+                local_offsets = (
+                    token_idx * local_output_stride_t
+                    + head_idx * local_output_stride_h
+                    + d_offsets * local_output_stride_d
+                )
+                local_output = tl.load(local_output_ptr + local_offsets, mask=d_mask, other=0.0).to(tl.float32)
+                merged += tl.where(local_valid, local_output, 0.0) * local_weight
+                weight_sum += local_weight
             denominator = tl.where(weight_sum > 0.0, weight_sum, 1.0)
             merged /= denominator
             output_offsets = token_idx * output_stride_t + head_idx * output_stride_h + d_offsets * output_stride_d

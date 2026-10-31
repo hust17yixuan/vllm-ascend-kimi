@@ -61,6 +61,7 @@ class ArrayLanguage(SimpleNamespace):
             trans=lambda value: value.T,
             join=lambda a, b: array(np.stack((a, b), axis=-1)),
             reshape=lambda value, shape: value.reshape(shape),
+            split=lambda value: (value[..., 0], value[..., 1]),
         )
         self.pid = (0,)
         self.grid = (1,)
@@ -292,11 +293,12 @@ def test_fused_merge_exact_order_and_program_owned_rows(world, local_rank, local
         np.testing.assert_array_equal(output[row], expected)
 
 
-@pytest.mark.parametrize("world", [1, 3, 8])
+@pytest.mark.parametrize("world", [1, 3, 8, 16, 17])
 @pytest.mark.parametrize("has_local", [False, True])
 @pytest.mark.parametrize("block_rows", [8, 16, 32])
 @pytest.mark.parametrize("scale", [1.0, 2.0**-100, 2.0**100])
-def test_lse_combine_invalid_ranks_and_strided_local(world, has_local, block_rows, scale):
+@pytest.mark.parametrize("coalesced", [False, True])
+def test_lse_combine_invalid_ranks_and_strided_local(world, has_local, block_rows, scale, coalesced):
     tl, kernels = load_kernels(
         "vllm_ascend/ops/triton/dcp/dcp_a2a_batched.py", ("_fused_dcp_lse_combine_batched_kernel",)
     )
@@ -351,6 +353,7 @@ def test_lse_combine_invalid_ranks_and_strided_local(world, has_local, block_row
                 dim,
                 block_rows,
                 has_local,
+                coalesced,
             )
     all_values = values.transpose(0, 2, 1, 3)
     all_lses = lses.transpose(0, 2, 1)

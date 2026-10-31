@@ -41,8 +41,7 @@ def test_deferred_exchange_skips_combine(monkeypatch, scatter_size):
 def combine_launch_spies(monkeypatch):
     monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), raising=False)
     monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: dcp_a2a.AscendDeviceType.A3)
-    monkeypatch.setattr(dcp_a2a, "is_950", lambda: False)
+    monkeypatch.setattr(dcp_a2a, "is_950", Mock(side_effect=AssertionError("combine must not query chip model")))
     monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
     launches = {}
@@ -56,36 +55,25 @@ def combine_launch_spies(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "ranks,tokens,heads,expected",
+    "ranks,tokens,heads",
     [
-        (4, 4, 8, False),
-        (4, 64, 24, True),
-        (5, 12, 24, False),
-        (5, 64, 24, True),
-        (8, 4, 8, False),
-        (8, 32, 12, False),
-        (9, 32, 24, True),
-        (4, 18, 24, False),
-        (4, 20, 24, True),
-        (5, 20, 24, False),
-        (5, 24, 24, True),
-        (8, 18, 12, False),
-        (8, 20, 12, False),
-        (8, 36, 12, False),
-        (8, 40, 12, False),
-        (8, 44, 12, False),
-        (8, 48, 12, True),
-        (9, 18, 24, False),
-        (9, 20, 24, False),
-        (9, 24, 24, True),
-        (6, 64, 24, False),
-        (16, 64, 24, False),
-        (8, 64, 4, False),
-        (8, 65, 24, False),
-        (8, 31, 24, False),
+        (1, 48, 6),
+        (2, 48, 6),
+        (4, 4, 8),
+        (4, 64, 24),
+        (5, 12, 24),
+        (8, 32, 12),
+        (9, 32, 24),
+        (16, 48, 6),
+        (17, 49, 6),
+        (16, 128, 12),
+        (8, 31, 24),
+        (8, 65, 24),
+        (16, 1, 6),
     ],
 )
-def test_a3_coalesced_batched_shape_dispatch(combine_launch_spies, ranks, tokens, heads, expected):
+def test_streaming_batched_shape_dispatch(combine_launch_spies, ranks, tokens, heads):
+    expected = tokens * heads >= 4 * 48
     with FakeTensorMode():
         recv = torch.empty(ranks, heads, tokens, 516, dtype=torch.bfloat16, device="npu:0")
         local = torch.empty(tokens, heads, 512, dtype=torch.bfloat16, device="npu:0")
@@ -98,18 +86,15 @@ def test_a3_coalesced_batched_shape_dispatch(combine_launch_spies, ranks, tokens
     if expected:
         assert batched.call_args.kwargs["COALESCED_LSE"] is True
         assert batched.call_args.kwargs["BLOCK_ROWS"] == 8
+        expected_unroll = ranks if tokens * heads >= 2 * 8 * 48 and ranks * 8 * 512 <= 36 * 1024 else 1
+        assert batched.call_args.kwargs["RANK_UNROLL"] == expected_unroll
 
 
-@pytest.mark.parametrize(
-    "guard", ["scatter", "dtype", "local_dtype", "no_local", "feature_stride", "row_stride", "A2", "A5"]
-)
-def test_a3_coalesced_batched_contract_guards(monkeypatch, combine_launch_spies, guard):
+@pytest.mark.parametrize("guard", ["scatter", "dtype", "local_dtype", "no_local", "feature_stride", "row_stride"])
+def test_streaming_batched_contract_guards(monkeypatch, combine_launch_spies, guard):
     dtype = torch.float16 if guard == "dtype" else torch.bfloat16
     local_dtype = torch.float32 if guard == "local_dtype" else dtype
     scatter = int(guard != "scatter")
-    if guard in ("A2", "A5"):
-        monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: getattr(dcp_a2a.AscendDeviceType, guard))
-        monkeypatch.setattr(dcp_a2a, "is_950", lambda: guard == "A5")
     with FakeTensorMode():
         recv_shape = (8, 24, 64, 516) if scatter else (8, 64, 24, 516)
         recv = torch.empty(recv_shape, dtype=dtype, device="npu:0")
@@ -127,6 +112,6 @@ def test_a3_coalesced_batched_contract_guards(monkeypatch, combine_launch_spies,
         dcp_a2a.fused_dcp_lse_combine(recv, 512, scatter, local_output=local, local_lse=lse)
     assert sum(launch.call_count for launch in combine_launch_spies.values()) == 1
     batched = combine_launch_spies["_batched"]
-    assert batched.call_count == int(guard == "A5")
+    assert batched.call_count == int(guard not in ("scatter", "dtype", "feature_stride"))
     if batched.called:
-        assert batched.call_args.kwargs["COALESCED_LSE"] is False
+        assert batched.call_args.kwargs["COALESCED_LSE"] is True
