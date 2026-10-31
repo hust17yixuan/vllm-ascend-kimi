@@ -87,6 +87,15 @@ def runtime(monkeypatch):
         INDEXER_SCALE_CACHE_SLOT=1,
         HAS_TRITON=False,
     )
+    # Load the metadata-only predicate without importing Triton on CPU.
+    cache_tree = ast.parse((ROOT / "vllm_ascend/ops/triton/indexer_quant_cache_int8.py").read_text())
+    metadata_nodes = [
+        n
+        for n in cache_tree.body
+        if isinstance(n, ast.Assign)
+        or isinstance(n, ast.FunctionDef) and n.name == "supports_indexer_quant_cache_int8"
+    ]
+    exec(compile(ast.Module(body=metadata_nodes, type_ignores=[]), "cache_metadata.py", "exec"), scope)
     tree = ast.parse((ROOT / "vllm_ascend/attention/indexer.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSFAIndexerBackend")
     stream_nodes = [
@@ -122,10 +131,13 @@ def runtime(monkeypatch):
         model.k_norm.register_forward_hook(lambda *args: events.append(f"{current[0].name}:k_norm"))
         if paired:
             # Independent K/scale planes in each padded physical page.
-            page_bytes = 4 * (128 + 4) + 64
+            scale_bytes = torch.empty((), dtype=model.c8_k_scale_cache_dtype).element_size()
+            page_bytes = ((4 * (128 + scale_bytes) + 31) // 32) * 32 + 64
             backing = torch.full((3 * page_bytes,), 17, dtype=torch.uint8)
             key = backing.view(dtype).as_strided((3, 4, 1, 128), (page_bytes, 128, 128, 1))
-            scale = backing.view(torch.float32).as_strided((3, 4, 1, 1), (page_bytes // 4, 1, 1, 1), 128)
+            scale = backing.view(model.c8_k_scale_cache_dtype).as_strided(
+                (3, 4, 1, 1), (page_bytes // scale_bytes, 1, 1, 1), 4 * 128 // scale_bytes
+            )
         else:
             backing = None
             key = torch.zeros(3, 4, 1, 128, dtype=dtype)
@@ -150,8 +162,9 @@ def runtime(monkeypatch):
         model.write_cache = Mock(side_effect=write)
 
         def fused_write(k_cache, s_cache, x, slots, *, quant_mode, round_scale=True):
-            assert quant_mode == "fp8" and slots.dtype == torch.int32
-            assert round_scale is False, "Preserve npu_dynamic_quant's unrounded FP8 scale"
+            assert quant_mode == ("int8" if dtype == torch.int8 else "fp8")
+            assert slots.dtype == (torch.int64 if dtype == torch.int8 else torch.int32)
+            assert round_scale is False, "Preserve npu_dynamic_quant's unrounded scale"
             assert k_cache is key and s_cache is scale
             events.append("fused_cache_write")
             k, s = quantize(x, key.dtype)
@@ -159,6 +172,8 @@ def runtime(monkeypatch):
             scatter(scale, s, slots)
 
         model._fused_k_cache = Mock(side_effect=fused_write) if fused else None
+        if fused and dtype == torch.int8:
+            scope["HAS_TRITON"] = True
         return model, backing
 
     return SimpleNamespace(make=make, events=events, npu=npu, scope=scope)
@@ -185,9 +200,10 @@ def inputs():
 
 @pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
-def test_fused_k_scale_cache_preserves_slots_pages_and_q(runtime, paired, overlap):
-    baseline, old_backing = runtime.make(paired=paired)
-    candidate, new_backing = runtime.make(fused=True, overlap=overlap, paired=paired)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_fused_k_scale_cache_preserves_slots_pages_and_q(runtime, paired, overlap, dtype):
+    baseline, old_backing = runtime.make(paired=paired, dtype=dtype)
+    candidate, new_backing = runtime.make(fused=True, overlap=overlap, paired=paired, dtype=dtype)
     x, q, metadata = inputs()
     expected = baseline(x, q, x, metadata)
     actual = candidate(x, q, x, metadata)
@@ -338,7 +354,11 @@ def test_pipeline_preparation_is_scoped_and_allocates_stream_once(runtime, monke
     runtime.scope["get_current_hardware_profile"] = lambda: SimpleNamespace(supports=lambda cap: case != "a3")
     runtime.scope["HardwareCapability"] = SimpleNamespace(INDEXER_QUANT_CACHE=object())
     runtime.scope["find_spec"] = lambda name: None if case == "missing_op" else object()
+    runtime.scope["HAS_TRITON"] = True
+    runtime.scope["uses_native_int8_sparse_adaptor"] = lambda profile: case == "a3"
     op = Mock()
+    int8_op = Mock()
+    runtime.scope["indexer_quant_cache_int8"] = int8_op
     monkeypatch.setitem(
         sys.modules, "cann_ops_transformer", SimpleNamespace(ops=SimpleNamespace(indexer_quant_cache=op))
     )
@@ -350,6 +370,28 @@ def test_pipeline_preparation_is_scoped_and_allocates_stream_once(runtime, monke
     assert create_stream.call_count == int(eligible)
     assert (model._q_stream is not None) is eligible
     assert (model._fused_k_cache is op) is (case == "a5")
+    assert (model._fused_k_cache is int8_op) is (case == "a3")
+
+
+@pytest.mark.parametrize("reason", ["large_batch", "unaligned_scale", "key_stride", "no_triton", "pcp", "dsa_cp"])
+def test_int8_fusion_rejects_unsupported_layouts(runtime, reason):
+    model, _ = runtime.make(fused=True, dtype=torch.int8)
+    x, _, _ = inputs()
+    key, scale = model.k_cache.kv_cache
+    if reason == "large_batch":
+        x = torch.empty(129, 128, dtype=torch.bfloat16)
+    elif reason == "unaligned_scale":
+        scale = torch.empty(scale.numel() + 1, dtype=torch.float16)[1:].view_as(scale)
+    elif reason == "key_stride":
+        key = torch.empty(3, 4, 1, 256, dtype=torch.int8)[..., ::2]
+    elif reason == "no_triton":
+        runtime.scope["HAS_TRITON"] = False
+    elif reason == "pcp":
+        model._pcp_active = True
+    elif reason == "dsa_cp":
+        model._dsa_cp_active = True
+    model.k_cache.kv_cache = key, scale
+    assert not model._can_fuse_k_cache(x)
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
