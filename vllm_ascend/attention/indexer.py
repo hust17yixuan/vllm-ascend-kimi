@@ -56,6 +56,12 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
+        indexer_quant_cache_int8,
+        supports_indexer_quant_cache_int8,
+    )
+
 _INDEXER_QK_STREAM: torch.npu.Stream | None = None
 
 
@@ -310,6 +316,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 from cann_ops_transformer import ops
 
                 self._fused_k_cache = getattr(ops, "indexer_quant_cache", None)
+            elif (
+                HAS_TRITON
+                and uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+                and self.c8_k_cache_dtype == torch.int8
+                and self.c8_k_scale_cache_dtype == torch.float16
+            ):
+                self._fused_k_cache = indexer_quant_cache_int8
 
     def _can_fuse_k_cache(self, hidden_states: torch.Tensor) -> bool:
         if (
@@ -322,6 +335,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         ):
             return False
         key, scale = self.k_cache.kv_cache
+        if self.c8_k_cache_dtype == torch.int8:
+            return HAS_TRITON and supports_indexer_quant_cache_int8(key, scale, hidden_states.shape[0])
         return (
             key.dtype == torch.float8_e4m3fn
             and scale.dtype == torch.float32
@@ -732,12 +747,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             attn_q_gather_handle.wait()
         k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
         if fuse_cache:
+            int8_cache = self.c8_k_cache_dtype == torch.int8
+            slots = slot_mapping.view(-1)
             self._fused_k_cache(
                 self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
                 self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
                 k_li,
-                slot_mapping.view(-1).to(torch.int32),
-                quant_mode="fp8",
+                slots if int8_cache else slots.to(torch.int32),
+                quant_mode="int8" if int8_cache else "fp8",
                 round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
             )
         else:
