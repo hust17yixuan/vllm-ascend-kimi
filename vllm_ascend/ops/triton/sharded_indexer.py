@@ -187,9 +187,12 @@ def _merge_candidates(
         best_scores = tl.full((BLOCK,), -float("inf"), tl.float32)
         for rank in range(first_rank, end_rank):
             for start in range(0, LOCAL_K, BLOCK):
-                source = (rank * ROWS + row) * (2 * LOCAL_K) + (start + col) * 2
-                ids = tl.load(packed + source, start + col < LOCAL_K, -1).to(tl.float32)
-                bits = tl.load(packed + source + 1, start + col < LOCAL_K, 0)
+                lanes = tl.arange(0, 2 * BLOCK)
+                pair = tl.load(
+                    packed + (rank * ROWS + row) * (2 * LOCAL_K) + start * 2 + lanes, lanes < (LOCAL_K - start) * 2, 0
+                )
+                raw_ids, bits = tl.split(tl.reshape(pair, (BLOCK, 2)))
+                ids = tl.where(start + col < LOCAL_K, raw_ids, -1).to(tl.float32)
                 scores = bits.to(tl.float32, bitcast=True)
                 valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
                 ids = tl.where(valid, ids, float("inf"))

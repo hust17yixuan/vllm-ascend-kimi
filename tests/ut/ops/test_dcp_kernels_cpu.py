@@ -62,6 +62,7 @@ class ArrayLanguage(SimpleNamespace):
             trans=lambda value: value.T,
             join=lambda a, b: array(np.stack((a, b), axis=-1)),
             reshape=lambda value, shape: value.reshape(shape),
+            split=lambda value: (value[..., 0], value[..., 1]),
         )
         self.pid = (0,)
         self.grid = (1,)
