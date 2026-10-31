@@ -162,6 +162,7 @@ def _merge_candidates(
     INTERLEAVE: tl.constexpr,
     LOG_BLOCK: tl.constexpr,
     PRESORTED: tl.constexpr = False,
+    candidate_metadata=None,
 ):
     # A program owns each complete row. TopK state stays in UB; no program
     # reads another program's intermediate values or needs a global barrier.
@@ -198,6 +199,13 @@ def _merge_candidates(
                     best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
         result = _finalize_candidates(best_ids, best_scores, col, K, BLOCK, WORLD, RANK, INTERLEAVE)
         tl.store(output + row * K + col, result, col < K)
+        if candidate_metadata is not None:
+            # Only the final owner-compacted result has this contract. Keeping
+            # the maximum ID lets QSFA reject metadata outside its causal KV
+            # bound without scanning every candidate on AIC and both AIVs.
+            valid = (col < K) & (result >= 0)
+            tl.store(candidate_metadata + row * 2, tl.sum(valid.to(tl.int32), 0))
+            tl.store(candidate_metadata + row * 2 + 1, tl.max(tl.where(valid, result, -1), 0))
 
 
 def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, out=None):
@@ -274,8 +282,19 @@ def merge_packed_candidates(
     interleave: int = 1,
     out=None,
     presorted=False,
+    candidate_metadata=None,
 ):
     """Fuse exact Top-K and owner compaction; presorted refers to each rank's row."""
+    if candidate_metadata is not None:
+        if local_rank is None or topk != MAX_FUSED_TOPK:
+            raise ValueError("Candidate metadata requires owner-compacted K=2048 output")
+        if (
+            candidate_metadata.shape != (rows, 2)
+            or candidate_metadata.dtype != torch.int32
+            or candidate_metadata.device != packed.device
+            or not candidate_metadata.is_contiguous()
+        ):
+            raise ValueError("Candidate metadata must be contiguous INT32 [rows, 2] on the candidate device")
     local_k = packed.shape[1]
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
@@ -298,6 +317,7 @@ def merge_packed_candidates(
             block.bit_length() - 1,
             presorted,
             multibuffer=False,
+            **({"candidate_metadata": candidate_metadata} if candidate_metadata is not None else {}),
         )
         return output
     count = world_size * local_k

@@ -701,7 +701,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         indexer_metadata: AscendSFAIndexerMetadata,
         compute_topk: bool = True,
         attn_q_gather_handle: torch.distributed.Work | None = None,
-    ) -> torch.Tensor | None:
+        return_candidate_metadata: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """Full indexer pipeline: k path -> cache write -> top-k selection.
 
         The k path output is persisted first because the selection kernel
@@ -818,14 +819,21 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
                 )
-            return distributed_topk(
+            candidate_metadata = (
+                torch.empty((indices.shape[0], 2), dtype=torch.int32, device=indices.device)
+                if return_candidate_metadata
+                else None
+            )
+            result = distributed_topk(
                 indices,
                 scores,
                 get_dcp_group(),
                 self.topk_tokens,
                 self._dcp_interleave,
                 return_local=self._local_topk,
+                **({"candidate_metadata": candidate_metadata} if candidate_metadata is not None else {}),
             )
+            return (result, candidate_metadata) if return_candidate_metadata else result
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
