@@ -472,11 +472,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         """
         weights = weight if isinstance(weight, (list, tuple)) else [weight]
         scales = weight_scale if isinstance(weight_scale, (list, tuple)) else [weight_scale]
-        assists = (
-            weight_assist_matrix
-            if isinstance(weight_assist_matrix, (list, tuple))
-            else [weight_assist_matrix]
-        )
+        assists = weight_assist_matrix if isinstance(weight_assist_matrix, (list, tuple)) else [weight_assist_matrix]
         nz = weights[0].dim() in (4, 5)
         op = (
             torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz

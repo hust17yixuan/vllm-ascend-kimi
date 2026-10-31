@@ -7,7 +7,7 @@ namespace ops {
  *   - Ascend950（arch35）：MX A8W4，x=MXFP8、weight=MXFP4（NZ）、scale=E8M0，
  *     kernel 入口 opFile=grouped_matmul_situ_quant（现有 A5 实现，本文件只补槽位不动其语义）；
  *   - Atlas A2/A3（arch32）：A8W4 MSD，x=INT8、weight=INT4、weight_scale=UINT64、y=INT8，
- *     kernel 入口 opFile=grouped_matmul_situ_quant_a8w4。
+ *     kernel 入口 opFile=grouped_matmul_situ_quant_apt。
  *
  * 输入槽位顺序：A5 原有的 5 个槽位（x/x_scale/weight/weight_scale/group_list）位置保持不变，
  * A2A3 需要的 weight_assist_matrix / bias / smooth_scale 追加在尾部。
@@ -157,7 +157,7 @@ public:
             .DynamicShapeSupportFlag(true)
             .NeedCheckSupportFlag(false)
             .PrecisionReduceFlag(true)
-            .ExtendCfgInfo("opFile.value", "grouped_matmul_situ_quant_a8w4");
+            .ExtendCfgInfo("opFile.value", "grouped_matmul_situ_quant_apt");
         this->AICore().AddConfig("ascend910b", a8w4MsdCfg);
         this->AICore().AddConfig("ascend910_93", a8w4MsdCfg);
 

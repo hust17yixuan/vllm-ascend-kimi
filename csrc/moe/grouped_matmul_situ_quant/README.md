@@ -20,12 +20,16 @@ Two data paths share one prototype, selected by the dtype of `x`:
   `situ_epilogue.h`, `grouped_matmul_situ_quant_tiling.h`, and the vendored
   official weight-quant VCV data path in `vendor/{wqbmm,gmsq2}`
   (self-contained, no external deps)
-- `op_kernel/grouped_matmul_situ_quant_a8w4.cpp` + `op_kernel/arch32/` — A2/A3
+- `op_kernel/grouped_matmul_situ_quant_apt.cpp` + `op_kernel/arch32/` — A2/A3
   A8W4 MSD kernel (arch32), registered through its own `opFile.value`
+  (the `_apt` suffix follows the repo's second-entry convention, e.g.
+  `grouped_matmul_swiglu_quant_v2_apt.cpp`, and is auto-resolved by
+  `add_bin_compile_target`)
 - `op_host/grouped_matmul_situ_quant_tiling.cpp` — host tiling; the four
   V2-aligned entries (aclnnGroupedMatmulSwigluQuantV2 API habits; our op
   itself carries no version suffix)
-- `op_host/op_tiling/` — A2/A3 A8W4 MSD tiling implementation
+- `op_host/grouped_matmul_situ_quant_a8w4_*.{h,cpp}` — A2/A3 A8W4 MSD tiling
+  implementation, collected by the standard `op_host/*_tiling*.cpp` glob
 - `op_host/op_api/` — `aclnnGroupedMatmulSituQuantV2`: A2/A3 int32 packed int4
   weight entry, delegating to the auto-generated `aclnnGroupedMatmulSituQuant`
 - `grouped_matmul_situ_quant_torch_adpt.h` / `csrc/torch_binding.cpp` — `_C_ascend` dispatcher registration;

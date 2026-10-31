@@ -8,8 +8,8 @@
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "../op_kernel/arch35/grouped_matmul_situ_quant_tiling.h"
-#include "op_tiling/grouped_matmul_situ_quant_a8w4_tiling.h"
-#include "op_tiling/grouped_matmul_situ_quant_a8w4_base_tiling.h"
+#include "grouped_matmul_situ_quant_a8w4_tiling.h"
+#include "grouped_matmul_situ_quant_a8w4_base_tiling.h"
 
 namespace optiling {
 namespace {

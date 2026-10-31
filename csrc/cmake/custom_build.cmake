@@ -804,13 +804,6 @@ if (ENABLE_OPS_KERNEL)
     add_custom_target(ops_transformer_config ALL)
     add_dependencies(ops_transformer_kernel ops_transformer_config)
 
-    # add_bin_compile_target() 用 <opFile>_dir 判断某个 kernel 入口有没有源码目录
-    # （func.cmake 里 `if (NOT DEFINED ${op_file}_dir) continue()`），不定义就直接跳过该
-    # 入口的 src 拷贝、impl py 拷贝和 opc 编译目标：构建 rc=0，但 bin 下没有 .o、ccec 不启动。
-    # GroupedMatmulSituQuant 的第二个入口 opFile=grouped_matmul_situ_quant_a8w4 与源码目录
-    # moe/grouped_matmul_situ_quant 不同名，这里显式补上映射。
-    set(grouped_matmul_situ_quant_a8w4_dir ${CMAKE_CURRENT_SOURCE_DIR}/moe/grouped_matmul_situ_quant)
-
     foreach (compute_unit ${ASCEND_COMPUTE_UNIT})
         add_bin_compile_target(
                 COMPUTE_UNIT
