@@ -143,7 +143,7 @@ def test_supported_topk_uses_fused_merge_without_chip_probe():
     packed = SimpleNamespace(shape=(1024, 2048, 2), device="npu")
     output = object()
 
-    assert scope["merge_packed_candidates"](packed, 128, 8, 2048, out=output, presorted=True) is output
+    assert scope["merge_packed_candidates"](packed, 128, 8, 2048, out=output, presorted=True, algorithm="baseline") is output
     kernel.__getitem__.assert_called_once_with((64,))
     kernel.__getitem__.return_value.assert_called_once()
     probe.assert_not_called()
