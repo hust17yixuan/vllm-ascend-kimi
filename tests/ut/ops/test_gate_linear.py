@@ -15,7 +15,9 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
@@ -105,6 +107,45 @@ class TestAscendGateLinear(TestBase):
         self.assertIs(args[0], hidden_states)
         self.assertEqual(args[1].data_ptr(), gate.weight.data_ptr())
         self.assertEqual(kwargs["out_dtype"], torch.float32)
+
+    def test_small_m_opt_in_keeps_interface(self):
+        gate = AscendGateLinear(input_size=16, output_size=4, params_dtype=torch.bfloat16)
+        hidden_states = torch.randn(3, 16, dtype=torch.bfloat16)
+        candidate = mock.Mock(return_value=torch.randn(3, 4, dtype=torch.float32))
+        module = SimpleNamespace(small_m_router_projection=candidate)
+        with (
+            patch.object(gate, "_can_use_small_m_router", return_value=True),
+            patch.dict(sys.modules, {"vllm_ascend.ops.triton.router_projection": module}),
+            patch("vllm_ascend.ops.fused_moe.gate_linear.torch.mm") as mm,
+        ):
+            output, bias = gate(hidden_states)
+        candidate.assert_called_once_with(hidden_states, gate.weight)
+        mm.assert_not_called()
+        self.assertIs(output, candidate.return_value)
+        self.assertIsNone(bias)
+
+    def test_small_m_requires_opt_in_and_hardware_capability(self):
+        for enabled, capable, expected in [(False, True, False), (True, False, False), (True, True, True)]:
+            with (
+                self.subTest(enabled=enabled, capable=capable),
+                patch("vllm_ascend.ops.fused_moe.gate_linear.envs.VLLM_ASCEND_ENABLE_SMALL_M_ROUTER", enabled),
+                patch("vllm_ascend.ops.fused_moe.gate_linear.get_current_hardware_profile") as profile,
+            ):
+                profile.return_value.supports.return_value = capable
+                gate = AscendGateLinear(input_size=16, output_size=4, params_dtype=torch.bfloat16)
+                self.assertEqual(gate._small_m_router_enabled, expected)
+                self.assertEqual(getattr(gate, "skip_weight_nz_conversion", False), expected)
+
+    def test_forced_fp32_and_bias_do_not_enable_small_m(self):
+        with (
+            patch("vllm_ascend.ops.fused_moe.gate_linear.envs.VLLM_ASCEND_ENABLE_SMALL_M_ROUTER", True),
+            patch("vllm_ascend.ops.fused_moe.gate_linear.get_current_hardware_profile") as profile,
+        ):
+            profile.return_value.supports.return_value = True
+            forced = AscendGateLinear(input_size=16, output_size=4, force_fp32_compute=True)
+            biased = AscendGateLinear(input_size=16, output_size=4, params_dtype=torch.bfloat16, bias=True)
+            self.assertFalse(forced._small_m_router_enabled)
+            self.assertFalse(biased._small_m_router_enabled)
 
     def test_none_out_dtype_defaults_to_fp32(self):
         """out_dtype=None (upstream dsv2/glm5next wiring) defaults to fp32:

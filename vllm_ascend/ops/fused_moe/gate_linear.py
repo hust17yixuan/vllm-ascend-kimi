@@ -18,10 +18,16 @@
 from __future__ import annotations
 
 import torch
+import torch_npu
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from vllm_ascend import envs
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.linear import AscendReplicatedLinear
+
+SMALL_M_ROUTER_MAX_TOKENS = 16
+PLAIN_STORAGE_FORMATS = (0, 2)  # NCHW/ND; never interpret FRACTAL_NZ as a strided ND tensor.
 
 
 class AscendGateLinear(GateLinear):
@@ -82,6 +88,37 @@ class AscendGateLinear(GateLinear):
         # NPU default: fp32 logits when out_dtype is None (see class
         # docstring); out_dtype is immutable afterwards.
         self.out_dtype = out_dtype if out_dtype is not None else torch.float32
+        self._small_m_router_enabled = (
+            envs.VLLM_ASCEND_ENABLE_SMALL_M_ROUTER
+            and get_current_hardware_profile().supports(HardwareCapability.SMALL_M_ROUTER_PROJECTION)
+            and self.weight.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+            and self.bias is None
+        )
+        if self._small_m_router_enabled:
+            # Apply before post-load processing; Triton reads ordinary row strides.
+            # Large-M calls still use torch.mm, with this same ND weight.
+            self.skip_weight_nz_conversion = True
+
+    def _can_use_small_m_router(self, x: torch.Tensor) -> bool:
+        if not self._small_m_router_enabled:
+            return False
+        return (
+            x.device.type == "npu"
+            and x.device == self.weight.device
+            and x.ndim == 2
+            and self.weight.ndim == 2
+            and 0 <= x.shape[0] <= SMALL_M_ROUTER_MAX_TOKENS
+            and x.shape[1] == self.weight.shape[1]
+            and x.shape[1] > 0
+            and self.weight.shape[0] > 0
+            and x.stride(1) == self.weight.stride(1) == 1
+            and x.stride(0) >= x.shape[1]
+            and self.weight.stride(0) >= self.weight.shape[1]
+            and not (torch.is_grad_enabled() and (x.requires_grad or self.weight.requires_grad))
+            and torch_npu.get_npu_format(x) in PLAIN_STORAGE_FORMATS
+            and torch_npu.get_npu_format(self.weight) in PLAIN_STORAGE_FORMATS
+        )
 
     def forward(self, x: torch.Tensor):
         # Tier 4: bf16 x bf16 -> fp32 accumulation. Eligibility mirrors
@@ -93,6 +130,11 @@ class AscendGateLinear(GateLinear):
             and self.out_dtype == torch.float32
             and self.bias is None
         ):
+            if self._can_use_small_m_router(x):
+                # Do not import/compile the experimental Triton dependency on the default path.
+                from vllm_ascend.ops.triton.router_projection import small_m_router_projection
+
+                return small_m_router_projection(x, self.weight), None
             return torch.mm(x, self.weight.t(), out_dtype=torch.float32), None
         # Tier 5: cast x to the weight dtype, compute, cast the output to
         # out_dtype (upstream fallback semantics; out_dtype is always set

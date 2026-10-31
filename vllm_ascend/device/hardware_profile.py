@@ -136,6 +136,8 @@ class HardwareCapability(Enum):
     # Route DeepSeek-V4 vision and hash rows through the fused
     # ``moe_gating_top_k_hash`` ABI with ``bias_vl`` and image sentinels.
     MOE_GATING_TOP_K_HASH_VISION = auto()
+    # Permit the opt-in BF16/FP32 small-M router prototype; not a performance guarantee.
+    SMALL_M_ROUTER_PROJECTION = auto()
     # Allow the extended NPU graph backend; static-kernel mode depends on this contract.
     MM_REDUCE_SCATTER_AI_CPU_INFERENCE = auto()
     NPUGRAPH_EX = auto()
@@ -280,6 +282,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.SMALL_M_ROUTER_PROJECTION,
     HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.DEQUANT_SITU_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,

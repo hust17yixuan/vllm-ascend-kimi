@@ -36,6 +36,10 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Experimental A3 BF16 small-M router projection. 0 (default): torch.mm;
+    # 1: use the Triton candidate for eligible gates and M<=16. Non-sensitive.
+    # Requires NPU numerical, routing and performance validation before rollout.
+    "VLLM_ASCEND_ENABLE_SMALL_M_ROUTER": lambda: _strict_binary_env("VLLM_ASCEND_ENABLE_SMALL_M_ROUTER"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
