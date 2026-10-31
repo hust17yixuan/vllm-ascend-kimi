@@ -15,6 +15,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -27,11 +28,13 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend import envs
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.device_config import supports_kda_int8_quant_overlap
+from vllm_ascend.device.device_config import get_device_config, supports_kda_int8_quant_overlap
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
 )
@@ -57,6 +60,7 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_BFG_OUTPUT_ALIGNMENT = 16
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -116,6 +120,40 @@ class _KDAFusedBFGLinear(MergedColumnParallelLinear):
         self.f_b_weight.weight_loader = self._load_f_b_weight
         self._f_a_loaded = False
         self._f_b_loaded = False
+        self._configure_output_padding(head_parallel)
+
+    def _configure_output_padding(self, head_parallel: bool) -> None:
+        # Keep A5, PCP and quantized projections on their original path.
+        if not (
+            envs.VLLM_ASCEND_ENABLE_KDA_BFG_PADDING
+            and get_device_config()._device_type is AscendDeviceType.A3
+            and not head_parallel
+            and self.weight.dtype == torch.bfloat16
+            and isinstance(self.quant_method, UnquantizedLinearMethod)
+        ):
+            return
+        original_process_weights = self.quant_method.process_weights_after_loading
+
+        @wraps(original_process_weights)
+        def process_weights_and_pad(layer):
+            # Checkpoint loading and F composition have finished. Pad while
+            # the weight is still ND, before the existing NZ conversion.
+            self._pad_bfg_weight()
+            return original_process_weights(layer)
+
+        self.quant_method.process_weights_after_loading = process_weights_and_pad
+
+    @torch.no_grad()
+    def _pad_bfg_weight(self) -> None:
+        logical_width = sum(self.output_sizes) // self.tp_size
+        physical_width = (logical_width + _BFG_OUTPUT_ALIGNMENT - 1) // _BFG_OUTPUT_ALIGNMENT * _BFG_OUTPUT_ALIGNMENT
+        if self.weight.shape[0] == physical_width:
+            return
+        if self.weight.shape[0] != logical_width:
+            raise ValueError("Unexpected KDA BFG weight width before output padding")
+        # Preserve Parameter loader attributes and the logical TP shard sizes.
+        # Replace storage rather than retaining a second full copy of weights.
+        self.weight.data = torch.nn.functional.pad(self.weight.data, (0, 0, 0, physical_width - logical_width))
 
     def _load_f_a_weight(
         self,
@@ -435,6 +473,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         fused_bfg: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logical_width = sum(self._fused_bfg_output_sizes)
+        if fused_bfg.shape[-1] != logical_width:
+            # A view: do not materialize the entire unpadded output. The raw
+            # gate below retains its existing contiguous packing operation.
+            fused_bfg = fused_bfg[..., :logical_width]
         beta, raw_gate, output_gate = fused_bfg.split(
             self._fused_bfg_output_sizes,
             dim=-1,

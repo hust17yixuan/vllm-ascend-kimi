@@ -36,6 +36,10 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Experimental A3 BF16 KDA BFG output padding to a multiple of 16.
+    # Non-sensitive. Valid values: 0 (default, original path), 1 (enable).
+    # Set before model loading; restart the worker when changing this value.
+    "VLLM_ASCEND_ENABLE_KDA_BFG_PADDING": lambda: _strict_binary_env("VLLM_ASCEND_ENABLE_KDA_BFG_PADDING"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
