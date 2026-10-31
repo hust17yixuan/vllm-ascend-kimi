@@ -8,9 +8,9 @@ from vllm.distributed.parallel_state import GroupCoordinator, _groups
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
     MAX_UNROLLED_COMBINE_ELEMENTS,
+    _encode_lse_fields,
     _fused_dcp_lse_combine_batched_kernel,
     _pack_dcp_output_lse_batched_kernel,
 )
@@ -78,28 +78,7 @@ def _pack_dcp_output_lse_kernel(
                 lse.to(send_ptr.dtype.element_ty),
             )
         else:
-            # Store a finite FP32 LSE as a signed exponent code plus three
-            # base-256 significand digits. Every stored value is an integer in
-            # [-255, 255], so FP16 and BF16 preserve it exactly.
-            finite_lse = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            abs_lse = tl.abs(lse)
-            nonzero_lse = abs_lse != 0.0
-            safe_abs_lse = tl.where(finite_lse & nonzero_lse, abs_lse, 1.0)
-            lse_exponent = tl.floor(tl.log2(safe_abs_lse))
-            lse_exponent = tl.maximum(-126.0, tl.minimum(lse_exponent, 127.0))
-            lse_exponent = tl.where(nonzero_lse, lse_exponent, 0.0)
-            significand = tl.where(
-                finite_lse & nonzero_lse,
-                abs_lse * tl.exp2(23.0 - lse_exponent),
-                0.0,
-            )
-            significand_hi = tl.floor(significand / 65536.0)
-            significand_remainder = significand - significand_hi * 65536.0
-            significand_mid = tl.floor(significand_remainder / 256.0)
-            significand_lo = significand_remainder - significand_mid * 256.0
-            exponent_code = lse_exponent + 128.0
-            exponent_code = tl.where(lse < 0.0, -exponent_code, exponent_code)
-            exponent_code = tl.where(finite_lse, exponent_code, 0.0)
+            exponent_code, significand_hi, significand_mid, significand_lo = _encode_lse_fields(lse)
             tl.store(
                 send_ptr + send_base + head_dim * send_stride_d,
                 exponent_code.to(send_ptr.dtype.element_ty),
@@ -332,11 +311,10 @@ def pack_dcp_output_lse(
     init_device_properties_triton()
     vector_cores = get_vectorcore_num()
     grid_size = total_rows if total_rows < vector_cores else vector_cores
-    # Keep enough row tiles to occupy the A5 vector cores. Feature-strided
+    # Keep enough row tiles to occupy the vector cores. Feature-strided
     # loads can regress with batching, especially for wide heads.
     batched = (
-        is_950()
-        and partial_output.dtype == torch.bfloat16
+        partial_output.dtype == torch.bfloat16
         and scatter_dim == 1
         and head_dim <= 2048
         and total_rows >= 8 * vector_cores
@@ -362,8 +340,8 @@ def pack_dcp_output_lse(
             LSE_PACK_DIM=lse_pack_dim,
             FROM_STATS=softmax_sum is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
-            BLOCK_ROWS=32 if head_dim == 512 else 8,
-            OUTPUT_HEAD_MAJOR=head_dim == 512 and num_tokens >= 128,
+            BLOCK_ROWS=32 if head_dim == 512 and num_tokens >= 128 and partial_output.stride(-1) == 1 else 8,
+            OUTPUT_HEAD_MAJOR=head_dim == 512,
         )
         return send
     _pack_dcp_output_lse_kernel[(grid_size,)](

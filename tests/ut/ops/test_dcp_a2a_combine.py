@@ -41,7 +41,9 @@ def test_deferred_exchange_skips_combine(monkeypatch, scatter_size):
 def combine_launch_spies(monkeypatch):
     monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), raising=False)
     monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
-    monkeypatch.setattr(dcp_a2a, "is_950", Mock(side_effect=AssertionError("combine must not query chip model")))
+    monkeypatch.setattr(
+        dcp_a2a, "is_950", Mock(side_effect=AssertionError("combine must not query chip model")), raising=False
+    )
     monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
     launches = {}
@@ -52,6 +54,33 @@ def combine_launch_spies(monkeypatch):
         monkeypatch.setattr(dcp_a2a, f"_fused_dcp_lse_combine{suffix}_kernel", kernel)
         launches[suffix] = launch
     return launches
+
+
+@pytest.mark.parametrize("tokens,dim,stride", [(48, 512, 1), (128, 512, 1), (128, 512, 2), (17, 1024, 1), (1, 512, 1)])
+def test_pack_shape_dispatch_without_chip_probe(monkeypatch, tokens, dim, stride):
+    monkeypatch.setattr(
+        dcp_a2a, "is_950", Mock(side_effect=AssertionError("pack must not query chip model")), raising=False
+    )
+    monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 40)
+    launches = {}
+    for suffix in ("", "_batched"):
+        kernel = Mock()
+        launch = Mock()
+        kernel.__getitem__ = Mock(return_value=launch)
+        monkeypatch.setattr(dcp_a2a, f"_pack_dcp_output_lse{suffix}_kernel", kernel)
+        launches[suffix] = launch
+    with FakeTensorMode():
+        output = torch.empty((tokens, 96, dim * stride), device="npu:0", dtype=torch.bfloat16)[..., ::stride]
+        lse = torch.empty((tokens, 96, 1), device="npu:0", dtype=torch.float32)
+        dcp_a2a.pack_dcp_output_lse(output, lse, 16, 1)
+    expected = tokens * 96 >= 8 * 40
+    assert launches["_batched"].call_count == int(expected)
+    assert sum(launch.call_count for launch in launches.values()) == 1
+    if expected:
+        assert launches["_batched"].call_args.kwargs["BLOCK_ROWS"] == (
+            32 if dim == 512 and tokens >= 128 and stride == 1 else 8
+        )
 
 
 @pytest.mark.parametrize(

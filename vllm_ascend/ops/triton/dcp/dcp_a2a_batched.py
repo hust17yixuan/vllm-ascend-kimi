@@ -11,6 +11,29 @@ MAX_UNROLLED_COMBINE_ELEMENTS = 36 * 1024
 
 
 @triton.jit
+def _encode_lse_fields(lse):
+    """Encode the existing four-field wire format without transcendental ops."""
+    bits = lse.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 255
+    fraction = bits & 0x7FFFFF
+    finite = exponent.to(tl.float32) < 255.0
+    # Wire exponent bias is 128. Subnormals share code 2 with the smallest
+    # normal, but omit its implicit significand bit. Zero keeps code 128.
+    significand = fraction | tl.where(exponent == 0, 0, 0x800000)
+    significand = tl.where(finite, significand, 0)
+    code = tl.maximum(exponent.to(tl.float32), 1.0) + 1.0
+    code = tl.where((bits >> 31) == 0, code, -code)
+    code = tl.where((bits & 0x7FFFFFFF) == 0, 128.0, code)
+    code = tl.where(finite, code, 0.0)
+    return (
+        code,
+        ((significand >> 16) & 255).to(tl.float32),
+        ((significand >> 8) & 255).to(tl.float32),
+        (significand & 255).to(tl.float32),
+    )
+
+
+@triton.jit
 def _encode_dcp_lse_kernel(
     maxima,
     sums,
@@ -35,19 +58,7 @@ def _encode_dcp_lse_kernel(
         if FROM_STATS:
             total = tl.load(sums + token * SUM_T + head * SUM_H, row < ROWS, 1).to(tl.float32)
             lse += tl.log(total)
-        finite = tl.abs(lse) < float("inf")
-        nonzero = lse != 0.0
-        magnitude = tl.abs(lse)
-        safe = tl.where(finite & nonzero, magnitude, 1.0)
-        exponent = tl.minimum(tl.maximum(tl.floor(tl.log2(safe)), -126.0), 127.0)
-        exponent = tl.where(nonzero, exponent, 0.0)
-        significand = tl.where(finite & nonzero, magnitude * tl.exp2(23.0 - exponent), 0.0)
-        hi = tl.floor(significand / 65536.0)
-        remainder = significand - hi * 65536.0
-        mid = tl.floor(remainder / 256.0)
-        lo = remainder - mid * 256.0
-        code = tl.where(lse < 0.0, -(exponent + 128.0), exponent + 128.0)
-        code = tl.where(finite, code, 0.0)
+        code, hi, mid, lo = _encode_lse_fields(lse)
         values = tl.reshape(tl.join(tl.join(code, mid), tl.join(hi, lo)), (4 * BLOCK,))
         offsets = tile * (4 * BLOCK) + tl.arange(0, 4 * BLOCK)
         tl.store(encoded + offsets, values, offsets < 4 * ROWS)
@@ -136,28 +147,7 @@ def _pack_dcp_output_lse_batched_kernel(
         if LSE_PACK_DIM == 1:
             tl.store(send_ptr + send_base + head_dim * send_stride_d, lse.to(send_ptr.dtype.element_ty), mask=row_mask)
         else:
-            # Store a finite FP32 LSE as a signed exponent code plus three
-            # base-256 significand digits. Every stored value is an integer in
-            # [-255, 255], so FP16 and BF16 preserve it exactly.
-            finite_lse = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            abs_lse = tl.abs(lse)
-            nonzero_lse = abs_lse != 0.0
-            safe_abs_lse = tl.where(finite_lse & nonzero_lse, abs_lse, 1.0)
-            lse_exponent = tl.floor(tl.log2(safe_abs_lse))
-            lse_exponent = tl.maximum(-126.0, tl.minimum(lse_exponent, 127.0))
-            lse_exponent = tl.where(nonzero_lse, lse_exponent, 0.0)
-            significand = tl.where(
-                finite_lse & nonzero_lse,
-                abs_lse * tl.exp2(23.0 - lse_exponent),
-                0.0,
-            )
-            significand_hi = tl.floor(significand / 65536.0)
-            significand_remainder = significand - significand_hi * 65536.0
-            significand_mid = tl.floor(significand_remainder / 256.0)
-            significand_lo = significand_remainder - significand_mid * 256.0
-            exponent_code = lse_exponent + 128.0
-            exponent_code = tl.where(lse < 0.0, -exponent_code, exponent_code)
-            exponent_code = tl.where(finite_lse, exponent_code, 0.0)
+            exponent_code, significand_hi, significand_mid, significand_lo = _encode_lse_fields(lse)
             tl.store(
                 send_ptr + send_base + head_dim * send_stride_d,
                 exponent_code.to(send_ptr.dtype.element_ty),
