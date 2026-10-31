@@ -31,11 +31,17 @@ def _pack_candidates(
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     SORT_LOG2: tl.constexpr = 0,
+    query_start_loc=None,
+    REQUESTS: tl.constexpr = 0,
+    ROW_OFFSET: tl.constexpr = 0,
+    MASK_PADDED: tl.constexpr = False,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
     row = tl.program_id(0) * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)[:, None]
     mask = (col < K) & (row < ROWS)
+    if MASK_PADDED:
+        mask = mask & (row + ROW_OFFSET < tl.load(query_start_loc + REQUESTS))
     local = tl.load(indices + row * index_row_stride + col * index_col_stride, mask, -1)
     # A5 exposes its native BF16 comparator; A3 already produces FP32.
     score = tl.load(scores + row * score_row_stride + col * score_col_stride, mask, -float("inf")).to(tl.float32)
@@ -221,27 +227,70 @@ def select_local_candidates(indices, scores, world_size: int, rank: int, interle
     return output
 
 
-def _sort_local_candidates(indices, scores):
+@triton.jit
+def _prepare_dcp_sort_inputs(
+    indices,
+    scores,
+    query_start_loc,
+    keys,
+    values,
+    REQUESTS: tl.constexpr,
+    ROW_OFFSET: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    active = (row + ROW_OFFSET < tl.load(query_start_loc + REQUESTS)) & (col < K)
+    idx = tl.load(indices + row * K + col, active, -1)
+    score = tl.load(scores + row * K + col, active, -float("inf")).to(tl.float32)
+    valid = active & (idx >= 0) & (tl.abs(score) < float("inf"))
+    tl.store(keys + row * K + col, tl.where(valid, idx.to(tl.float32), float("inf")), col < K)
+    tl.store(values + row * K + col, tl.where(valid, score, -float("inf")), col < K)
+
+
+def _sort_local_candidates(indices, scores, query_start_loc=None, row_offset=0):
     """Return exact FP32 ID keys and scores in score-desc/ID-asc order."""
-    valid = (indices >= 0) & torch.isfinite(scores)
+    if query_start_loc is None:
+        valid = (indices >= 0) & torch.isfinite(scores)
+        keys = torch.where(valid, indices.to(torch.float32), float("inf"))
+        values = torch.where(valid, scores, -torch.inf).float()
+    else:
+        keys = torch.empty(indices.shape, dtype=torch.float32, device=indices.device)
+        values = torch.empty_like(keys)
+        rows, _, k = indices.shape
+        _prepare_dcp_sort_inputs[(rows, triton.cdiv(k, 256))](
+            indices, scores, query_start_loc, keys, values, query_start_loc.numel() - 1, row_offset, k, 256
+        )
     # For one owner the local-to-global mapping is strictly increasing.
     # The backend's 2**24 length bound makes these FP32 ID keys exact.
-    keys = torch.where(valid, indices.to(torch.float32), float("inf"))
     sorted_keys, id_order = torch.sort(keys, dim=-1, stable=True)
-    values = torch.gather(torch.where(valid, scores, -torch.inf).float(), -1, id_order)
+    values = torch.gather(values, -1, id_order)
     ordered_scores, score_order = torch.sort(values, dim=-1, descending=True, stable=True)
     # Reuse sort values instead of gathering INT64 permutations. Pack restores
     # INT32 IDs and masks the +inf keys belonging to invalid scores.
     return torch.gather(sorted_keys, -1, score_order), ordered_scores
 
 
-def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False):
+def pack_local_candidates(
+    indices,
+    scores,
+    world_size: int,
+    rank: int,
+    interleave: int,
+    *,
+    sort_candidates=False,
+    query_start_loc=None,
+    row_offset=0,
+):
     """Transport exact ID/score bits, optionally establishing local sort order."""
+    if query_start_loc is not None and scores.dtype != torch.float32:
+        raise TypeError("A3 DCP QLI requires native FP32 scores; rebuild the extension and PR48 OPP together")
     rows, _, topk = indices.shape
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
         if sort_candidates:
-            indices, scores = _sort_local_candidates(indices, scores)
+            indices, scores = _sort_local_candidates(indices, scores, query_start_loc, row_offset)
         block = PACK_COL_BLOCK
         rows_per_program = PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
@@ -260,6 +309,10 @@ def pack_local_candidates(indices, scores, world_size: int, rank: int, interleav
             block,
             rows_per_program,
             0,
+            query_start_loc if query_start_loc is not None else indices,
+            query_start_loc.numel() - 1 if query_start_loc is not None else 0,
+            row_offset,
+            query_start_loc is not None and not sort_candidates,
         )
     return packed
 
@@ -474,34 +527,3 @@ def build_local_key_lengths(seq_lens, key_lengths, world_size: int, rank: int, i
         _local_key_lengths[(triton.cdiv(requests, 128),)](
             seq_lens, key_lengths, requests, world_size, rank, interleave, 128
         )
-
-
-@triton.jit
-def _normalize_dcp_candidates(
-    indices, scores, query_start_loc, REQUESTS: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr
-):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    active_rows = tl.load(query_start_loc + REQUESTS)
-    active = (row < active_rows) & (col < K)
-    idx = tl.load(indices + row * K + col, active, -1)
-    score = tl.load(scores + row * K + col, active, -float("inf")).to(tl.float32)
-    valid = active & (idx >= 0) & (tl.abs(score) < float("inf"))
-    tl.store(indices + row * K + col, tl.where(valid, idx, -1), col < K)
-    tl.store(scores + row * K + col, tl.where(valid, score, -float("inf")), col < K)
-
-
-def normalize_dcp_candidates(indices, scores, query_start_loc):
-    """Clear invalid candidates and graph padding in native FP32 outputs in place.
-
-    QLI does not initialize rows beyond the cumulative query endpoint. Each
-    kernel lane owns its index/score slot, so no extra transport buffer is needed.
-    """
-    if scores.dtype != torch.float32:
-        raise TypeError("A3 DCP QLI requires native FP32 scores; rebuild the extension and PR48 OPP together")
-    rows, _, topk = indices.shape
-    if rows:
-        _normalize_dcp_candidates[(rows, triton.cdiv(topk, 256))](
-            indices, scores, query_start_loc, query_start_loc.numel() - 1, topk, 256
-        )
-    return indices, scores

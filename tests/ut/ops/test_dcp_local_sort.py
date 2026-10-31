@@ -112,3 +112,38 @@ def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, stride
         assert torch.equal(captured.cpu(), expected)
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("k,sort_candidates", [(7, False), (7, True), (2048, True)])
+def test_a3_pack_masks_padded_rows_after_query_tiling(npu_pack, k, sort_candidates):
+    # The QLI output is allowed to contain arbitrary values after the actual
+    # cumulative query endpoint. The second transport tile begins at row 1.
+    ids = torch.arange(k, dtype=torch.int32).expand(4, 1, k).clone()
+    scores = torch.arange(k, dtype=torch.float32).expand(4, 1, k).clone()
+    ids[1, 0, 0] = -1
+    scores[1, 0, 1] = torch.nan
+    starts = torch.tensor([0, 2], dtype=torch.int32).npu()
+    device_ids, device_scores = ids.npu()[1:], scores.npu()[1:]
+    kwargs = dict(sort_candidates=sort_candidates, query_start_loc=starts, row_offset=1)
+    packed = npu_pack(device_ids, device_scores, 2, 1, 768, **kwargs).cpu()
+
+    valid = (ids[1, 0] >= 0) & torch.isfinite(scores[1, 0])
+    global_ids = torch.where(valid, ids[1, 0] + (ids[1, 0] // 768 + 1) * 768, -1)
+    values = torch.where(valid, scores[1, 0], -torch.inf)
+    if sort_candidates:
+        order = sorted(range(k), key=lambda col: (-float(values[col]), int(global_ids[col])))
+        global_ids, values = global_ids[order], values[order]
+    assert torch.equal(packed[0, :, 0], global_ids)
+    assert torch.equal(packed[0, :, 1].view(torch.float32), values)
+    assert torch.all(packed[1:, :, 0] == -1)
+    assert torch.all(packed[1:, :, 1].view(torch.float32) == -torch.inf)
+
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            captured = npu_pack(device_ids, device_scores, 2, 1, 768, **kwargs)
+        graph.replay()
+        torch.npu.synchronize()
+        assert torch.equal(captured.cpu(), packed)
+    finally:
+        graph.reset()

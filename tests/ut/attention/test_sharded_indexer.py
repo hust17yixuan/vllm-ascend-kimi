@@ -133,7 +133,7 @@ def test_local_merge_propagates_triton_failure(local_selector):
 
 @pytest.fixture
 def packed_candidate_ops(local_selector):
-    def pack(indices, scores, world, rank, interleave, *, sort_candidates=False):
+    def pack(indices, scores, world, rank, interleave, *, sort_candidates=False, query_start_loc=None, row_offset=0):
         ids = local_to_global(indices, world, rank, interleave)
         valid = (ids >= 0) & torch.isfinite(scores)
         return torch.stack(

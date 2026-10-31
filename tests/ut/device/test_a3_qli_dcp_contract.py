@@ -46,7 +46,7 @@ class TestDcpContract(unittest.TestCase):
         starts = Tensor((3,), "int32", data=[0, 2, 5])
         local = Tensor((2,), "int32", data=[0, 768])
         global_lengths = Tensor((2,), "int32", data=[1, 20000])
-        normalize = SimpleNamespace(normalize_dcp_candidates=lambda i, s, loc: (i, s))
+        normalize = SimpleNamespace(normalize_dcp_candidates=lambda *args: self.fail("unexpected normalization"))
         with patch.dict(sys.modules, {"vllm_ascend.ops.triton.sharded_indexer": normalize}):
             result = call(
                 q,
@@ -79,33 +79,6 @@ class TestDcpContract(unittest.TestCase):
             candidate_mode=3,
         ).items():
             self.assertEqual(kw[key], value)
-
-    def test_normalization_reuses_fp32_storage_and_rejects_old_bridge(self):
-        launches = []
-
-        class Kernel:
-            def __getitem__(self, grid):
-                return lambda *args: launches.append((grid, args))
-
-        namespace = dict(
-            torch=SimpleNamespace(float32="float32"),
-            triton=SimpleNamespace(cdiv=lambda n, d: (n + d - 1) // d),
-            _normalize_dcp_candidates=Kernel(),
-        )
-        normalize = load_function("vllm_ascend/ops/triton/sharded_indexer.py", "normalize_dcp_candidates", namespace)
-        indices = Tensor((5, 1, 2048), "int32")
-        scores = Tensor((5, 1, 2048), "float32")
-        starts = SimpleNamespace(numel=lambda: 3)
-        result = normalize(indices, scores, starts)
-        self.assertIs(result[0], indices)
-        self.assertIs(result[1], scores)
-        self.assertEqual(launches[0][0], (5, 8))
-        self.assertIs(launches[0][1][1], scores)
-        with self.assertRaisesRegex(TypeError, "native FP32"):
-            normalize(indices, Tensor((5, 1, 2048), "bfloat16"), starts)
-        normalize(Tensor((0, 1, 2048), "int32"), Tensor((0, 1, 2048), "float32"), starts)
-        self.assertEqual(len(launches), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

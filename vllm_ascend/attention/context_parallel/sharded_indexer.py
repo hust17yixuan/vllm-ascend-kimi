@@ -73,7 +73,9 @@ def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int
     return max(MIN_SINGLE_TILE_ROWS, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
 
 
-def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
+def distributed_topk(
+    indices, scores, group, topk: int, interleave: int, *, return_local: bool = False, query_start_loc=None
+):
     from vllm_ascend.ops.triton.sharded_indexer import MAX_FUSED_TOPK, merge_packed_candidates, pack_local_candidates
 
     # Exchange candidates only. Never gather an indexer's token-history cache.
@@ -94,6 +96,8 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
             group.rank_in_group,
             interleave,
             sort_candidates=presorted,
+            query_start_loc=query_start_loc,
+            row_offset=start,
         )
         gathered = group.all_gather(packed, dim=0)
         merge_packed_candidates(

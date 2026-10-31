@@ -772,6 +772,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
+            raw_query_start_loc = None
             if indexer_metadata.qli_dcp_args is not None:
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
@@ -787,6 +788,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     **indexer_metadata.qli_dcp_args,
                 )
             elif uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+                raw_query_start_loc = cu_seqlens_q
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
                     weights,
@@ -825,6 +827,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.topk_tokens,
                 self._dcp_interleave,
                 return_local=self._local_topk,
+                query_start_loc=raw_query_start_loc,
             )
         return DeviceOperator.indexer_select_post_process(
             q_li,

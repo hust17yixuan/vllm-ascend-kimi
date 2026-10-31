@@ -147,9 +147,9 @@ class BaseDeviceAdaptor:
             causal_seqlens_kv_global=global_seq_lens,
             return_value=1,
         )
-        from vllm_ascend.ops.triton.sharded_indexer import normalize_dcp_candidates
-
-        return normalize_dcp_candidates(indices, scores, query_start_loc)
+        # The candidate transport masks graph padding and invalid entries while
+        # preparing its sort inputs. Keep the native outputs untouched here.
+        return indices, scores
 
     @staticmethod
     def indexer_select_local_candidates(
