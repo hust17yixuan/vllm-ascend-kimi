@@ -23,6 +23,9 @@ def main():
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=15)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument(
+        "--fixed-merge", action="store_true", help="Use the candidate merge for every preparation variant"
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference-root", type=Path, default=Path("src/baseline"))
     args = parser.parse_args()
@@ -65,17 +68,22 @@ def main():
     packed_expected = gathered[owner * args.rows : (owner + 1) * args.rows].cpu()
     expected = local_reference(winners, owner, args.world)
     modules = [("baseline", baseline), ("candidate", candidate)]
+    if args.fixed_merge:
+        modules.insert(0, ("native", baseline))
     if args.reverse:
         modules.reverse()
     records = []
     for name, module in modules:
+        merge_module = candidate if args.fixed_merge else module
         extra = (
             {"owner_sharded": True}
-            if "owner_sharded" in inspect.signature(module.merge_packed_candidates).parameters
+            if "owner_sharded" in inspect.signature(merge_module.merge_packed_candidates).parameters
             else {}
         )
         pack_extra = (
-            {"fuse_sort": True} if "fuse_sort" in inspect.signature(module.pack_local_candidates).parameters else {}
+            {"fuse_sort": name != "native"}
+            if "fuse_sort" in inspect.signature(module.pack_local_candidates).parameters
+            else {}
         )
 
         def pack(module=module, pack_extra=pack_extra):
@@ -83,8 +91,8 @@ def main():
                 local_ids, local_scores, args.world, owner, 768, sort_candidates=True, **pack_extra
             )
 
-        def merge(module=module, extra=extra):
-            return module.merge_packed_candidates(
+        def merge(merge_module=merge_module, extra=extra):
+            return merge_module.merge_packed_candidates(
                 gathered, args.rows, args.world, 2048, local_rank=owner, interleave=768, presorted=True, **extra
             )
 
@@ -117,6 +125,7 @@ def main():
                 world=args.world,
                 dtype=args.dtype,
                 pattern=args.pattern,
+                fixed_merge=args.fixed_merge,
                 correctness="exact",
                 iterations=args.iterations,
                 repeats=args.repeats,

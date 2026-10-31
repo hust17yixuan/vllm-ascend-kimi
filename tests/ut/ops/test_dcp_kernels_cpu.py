@@ -50,6 +50,7 @@ class ArrayLanguage(SimpleNamespace):
             range=lambda *args, **kwargs: range(*args),
             where=lambda *args: array(np.where(*args)),
             abs=np.abs,
+            floor=np.floor,
             minimum=np.minimum,
             maximum=np.maximum,
             full=lambda shape, value, dtype: array(np.full(shape, value, dtype=dtype)),

@@ -151,10 +151,12 @@ def test_generic_merge_does_not_assume_owner_sharding(presorted, owner_sharded, 
         (64, 128, 7, True),
     ],
 )
-def test_fused_pack_uses_workload_occupancy(cores, rows, world, fused):
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+def test_fused_pack_uses_workload_occupancy(cores, rows, world, fused, dtype):
     _, scope = load_kernels("vllm_ascend/ops/triton/sharded_indexer.py", ("pack_local_candidates",))
     sorted_pack, native_pack = MagicMock(), MagicMock()
     ids, scores = MagicMock(), MagicMock()
+    scores.dtype = dtype
     ids.reshape.return_value = ids
     scores.reshape.return_value = scores
     ids.shape = (rows, 1, 2048)
@@ -163,7 +165,7 @@ def test_fused_pack_uses_workload_occupancy(cores, rows, world, fused):
     scores.stride.side_effect = ids.stride.side_effect
     output = object()
     scope.update(
-        torch=SimpleNamespace(empty=Mock(return_value=output), int32=np.int32),
+        torch=SimpleNamespace(empty=Mock(return_value=output), int32=np.int32, bfloat16="bf16"),
         triton=SimpleNamespace(cdiv=lambda n, d: (n + d - 1) // d),
         init_device_properties_triton=Mock(),
         get_vectorcore_num=lambda: cores,
@@ -177,3 +179,5 @@ def test_fused_pack_uses_workload_occupancy(cores, rows, world, fused):
     )
     assert sorted_pack.__getitem__.called is fused
     assert native_pack.__getitem__.called is not fused
+    if fused:
+        assert sorted_pack.__getitem__.return_value.call_args.kwargs["RADIX"] is (dtype == "bf16")
