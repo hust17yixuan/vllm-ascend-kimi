@@ -34,24 +34,36 @@ def test_dcp128_uses_one_candidate_exchange(monkeypatch, return_local):
 
         def all_gather(self, tensor, dim):
             calls.append("all_gather")
-            return torch.cat([tensor] * self.world_size, dim=dim)
+            peers = []
+            for rank in range(self.world_size):
+                peer = tensor.clone()
+                peer[..., 0] += (rank - self.rank_in_group) * interleave
+                peers.append(peer)
+            return torch.cat(peers, dim=dim)
 
     rows, topk, interleave = 128, 2048, 768
     ids = torch.arange(topk, dtype=torch.int32).repeat(rows, 1, 1)
     scores = torch.ones(ids.shape, dtype=torch.bfloat16)
-    global_ids = local_to_global(ids, 8, 7, interleave)
-    expected = merge_topk_candidates(torch.cat([global_ids] * 8, -1), torch.cat([scores.float()] * 8, -1), topk)
+    global_ids = torch.cat([local_to_global(ids, 8, rank, interleave) for rank in range(8)], -1)
+    expected = merge_topk_candidates(global_ids, torch.cat([scores.float()] * 8, -1), topk)
     if return_local:
-        expected = expected // (8 * interleave) * interleave + expected % interleave
+        selected = expected[0, 0]
+        selected = selected[(selected // interleave) % 8 == 7]
+        selected = selected // (8 * interleave) * interleave + selected % interleave
+        expected.fill_(-1)
+        expected[:, 0, : selected.numel()] = selected
     ids, scores = ids.npu(), scores.npu()
     monkeypatch.setattr(kernels, "_pack_candidates", LaunchRecorder(kernels._pack_candidates, "pack"))
+    monkeypatch.setattr(kernels, "_pack_sorted_candidates", LaunchRecorder(kernels._pack_sorted_candidates, "pack"))
     monkeypatch.setattr(kernels, "_merge_candidates", LaunchRecorder(kernels._merge_candidates, "merge"))
+    monkeypatch.setattr(kernels, "_merge_owner_prefix", LaunchRecorder(kernels._merge_owner_prefix, "merge"))
 
     actual = distributed_topk(ids, scores, RepeatedCandidates(), topk, interleave, return_local=return_local)
-    # Local ordering may use native sorting and merge may use several stages;
-    # candidate transport must still use one collective at this shared shape.
+    # The owner path has one fused pack, one collective and one fused merge.
     assert calls[:2] == ["pack", "all_gather"]
     assert calls[2:] and all(name == "merge" for name in calls[2:])
+    if return_local:
+        assert calls == ["pack", "all_gather", "merge"]
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 

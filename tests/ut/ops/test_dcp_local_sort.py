@@ -2,6 +2,7 @@
 """Check exact local ordering and NPU packed transport, including graph replay."""
 
 import ast
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -76,16 +77,17 @@ def npu_pack():
 
     expected = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/sharded_indexer.py"
     assert Path(sharded_indexer.__file__).resolve() == expected
-    return sharded_indexer.pack_local_candidates
+    return partial(sharded_indexer.pack_local_candidates, fuse_sort=True)
 
 
 @pytest.mark.parametrize("world", [4, 16])
 @pytest.mark.parametrize("k", [7, 2048])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("strided", [False, True])
-def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, strided):
+@pytest.mark.parametrize("rows", [3, 48])
+def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, strided, rows):
     generator = torch.Generator().manual_seed(41)
-    ids = torch.randint(0, (1 << 24) // world, (3, 1, k * 2), generator=generator, dtype=torch.int32)
+    ids = torch.randint(0, (1 << 24) // world, (rows, 1, k * 2), generator=generator, dtype=torch.int32)
     scores = torch.randint(-2, 3, ids.shape, generator=generator).to(dtype)
     ids[0] = -1
     scores[..., :6:2] = torch.tensor([torch.nan, torch.inf, -torch.inf]).to(dtype)
@@ -98,8 +100,8 @@ def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, stride
     if not strided:
         device_ids, device_scores = device_ids.contiguous(), device_scores.contiguous()
     ids, scores = ids[..., ::2], scores[..., ::2].float()
-    expected = torch.empty((3, k, 2), dtype=torch.int32)
-    for row in range(3):
+    expected = torch.empty((rows, k, 2), dtype=torch.int32)
+    for row in range(rows):
         local, values = ids[row, 0], scores[row, 0]
         valid = (local >= 0) & torch.isfinite(values)
         global_ids = local // 768 * (world * 768) + (world - 1) * 768 + local % 768
@@ -125,7 +127,7 @@ def test_npu_sorted_pack_preserves_exact_pairs(npu_pack, world, k, dtype, stride
         ids[1] = -1
         device_ids.copy_(ids)
         device_scores.copy_(scores.to(dtype))
-        for row in range(3):
+        for row in range(rows):
             local, values = ids[row, 0], scores[row, 0]
             valid = (local >= 0) & torch.isfinite(values)
             global_ids = local // 768 * (world * 768) + (world - 1) * 768 + local % 768

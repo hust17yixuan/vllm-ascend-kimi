@@ -14,6 +14,7 @@ PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
+MIN_FUSED_SORT_ROW_PERCENT = 75
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -150,6 +151,143 @@ def _sort_candidate_pairs(scores, ids, LOG_BLOCK: tl.constexpr, FIRST_STAGE: tl.
             scores = tl.where(swap, other_scores, scores)
             ids = tl.where(swap, other_ids, ids)
     return scores, ids
+
+
+@triton.jit(do_not_specialize=["ROWS"])
+def _pack_sorted_candidates(
+    indices,
+    scores,
+    packed,
+    ROWS,
+    INDEX_ROW: tl.constexpr,
+    INDEX_COL: tl.constexpr,
+    SCORE_ROW: tl.constexpr,
+    SCORE_COL: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    LOG_BLOCK: tl.constexpr,
+):
+    BLOCK: tl.constexpr = 1 << LOG_BLOCK
+    col = tl.arange(0, BLOCK)
+    lanes = tl.arange(0, 2 * BLOCK)
+    # Flat, loop-carried rows avoid the larger live set of a row/column tile.
+    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        local = tl.load(indices + row * INDEX_ROW + col * INDEX_COL)
+        score = tl.load(scores + row * SCORE_ROW + col * SCORE_COL).to(tl.float32)
+        valid = (local.to(tl.float32) >= 0) & (tl.abs(score) < float("inf"))
+        # This rank's local-to-global map is strictly increasing. Sorting
+        # local keys preserves global-ID ties without rounding mapped IDs.
+        keys = tl.where(valid, local.to(tl.float32), float("inf"))
+        score = tl.where(valid, score, -float("inf"))
+        score, keys = _sort_candidate_pairs(score, keys, LOG_BLOCK)
+        ordered = tl.where(tl.abs(score) < float("inf"), keys, 0).to(tl.int32)
+        mapped = ordered + (ordered // INTERLEAVE * (WORLD - 1) + RANK) * INTERLEAVE
+        ids = tl.where(tl.abs(score) < float("inf"), mapped, -1)
+        pair = tl.reshape(tl.join(ids, score.to(tl.int32, bitcast=True)), (2 * BLOCK,))
+        tl.store(packed + row * BLOCK * 2 + lanes, pair)
+
+
+@triton.jit(do_not_specialize=["ROWS"])
+def _merge_owner_prefix(
+    packed,
+    output,
+    ROWS,
+    WORLD: tl.constexpr,
+    OWNER: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    LOG_BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+    BLOCK_RANKS: tl.constexpr,
+):
+    """Select an owner's exact sorted prefix without sorting other owners."""
+    K: tl.constexpr = 1 << LOG_BLOCK
+    col = tl.arange(0, K)
+    lanes = tl.arange(0, 2 * TILE)
+    ranks = tl.arange(0, BLOCK_RANKS)
+    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        own = packed + (OWNER * ROWS + row) * K * 2
+        own_pair = tl.load(own + tl.arange(0, 2 * K))
+        own_ids, own_bits = tl.split(tl.reshape(own_pair, (K, 2)))
+        own_scores = own_bits.to(tl.float32, bitcast=True)
+        own_valid = (own_ids.to(tl.float32) >= 0) & (tl.abs(own_scores) < float("inf"))
+        upper = tl.sum(own_valid.to(tl.float32), 0).to(tl.int32)
+        tail_id = tl.load(own + (upper - 1) * 2, upper > 0, -1).to(tl.float32)
+        tail_score = tl.load(own + (upper - 1) * 2 + 1, upper > 0, 0).to(tl.float32, bitcast=True)
+        head_score = tl.load(own + 1, upper > 0, 0).to(tl.float32, bitcast=True)
+        equal_scores = (upper > 0) & (head_score == tail_score)
+        head_mask = (ranks.to(tl.float32) < WORLD) & (ranks != OWNER) & (upper > 0)
+        peer_id = tl.load(packed + (ranks * ROWS + row) * K * 2, head_mask, -1).to(tl.float32)
+        peer_score = tl.load(packed + (ranks * ROWS + row) * K * 2 + 1, head_mask, 0).to(tl.float32, bitcast=True)
+        peer_valid = (peer_id >= 0) & (tl.abs(peer_score) < float("inf"))
+        before_tail = peer_valid & ((peer_score > tail_score) | ((peer_score == tail_score) & (peer_id < tail_id)))
+        # If even the worst own candidate precedes every peer head, all own
+        # valid entries are winners. Other rows search their exact cutoff.
+        lower = tl.where(tl.sum(before_tail.to(tl.float32), 0) == 0.0, upper, 0)
+        peer_peak = tl.max(tl.where(peer_valid, peer_score, -float("inf")), 0)
+        # A peer head beyond the owner's observed score span hints at skew.
+        # This chooses a probe only; exact counts still establish all bounds.
+        skewed = (peer_peak - head_score) > (head_score - tail_score)
+        pivot = tl.where(skewed, 0, tl.minimum(tl.full((), K // WORLD, tl.int32), upper - 1))
+        # Three interpolation probes are followed by enough bisections for
+        # every possible boundary. Estimates affect work only, never selection.
+        iteration = tl.full((), 0, tl.int32)
+        while (lower < upper) & (iteration < LOG_BLOCK + 4):
+            pivot_id = tl.load(own + pivot * 2).to(tl.float32)
+            pivot_score = tl.load(own + pivot * 2 + 1).to(tl.float32, bitcast=True)
+            pivot_valid = (pivot_id >= 0) & (tl.abs(pivot_score) < float("inf"))
+            count = pivot.to(tl.float32)
+            for rank in range(WORLD):
+                if rank != OWNER:
+                    start = tl.full((), 0, tl.int32)
+                    amount = tl.full((), TILE, tl.float32)
+                    # Sorted peers cannot have a better candidate after
+                    # the first tile containing any non-better candidate.
+                    while (start < K) & (amount == TILE):
+                        pair = tl.load(packed + (rank * ROWS + row) * K * 2 + start * 2 + lanes)
+                        raw_ids, bits = tl.split(tl.reshape(pair, (TILE, 2)))
+                        ids = raw_ids.to(tl.float32)
+                        scores = bits.to(tl.float32, bitcast=True)
+                        valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                        better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
+                        amount = tl.sum(better.to(tl.float32), 0)
+                        count += amount
+                        start += TILE
+            selected = pivot_valid & (count < K)
+            # Let S be the number of better peer entries. Monotonicity
+            # makes K-S an upper bound after a selected pivot, or a lower
+            # bound after a rejected valid pivot. Invalid pivots only
+            # reduce the upper bound.
+            jump = (K - count + pivot.to(tl.float32)).to(tl.int32)
+            lower = tl.where(selected, pivot + 1, tl.where(pivot_valid, tl.maximum(lower, jump), lower))
+            upper = tl.where(selected, tl.minimum(upper, jump), pivot)
+            if equal_scores & pivot_valid & (lower < upper):
+                block_begin = pivot_id.to(tl.int32) // INTERLEAVE * INTERLEAVE
+                block_last = block_begin + INTERLEAVE - 1
+                block_start = tl.sum(
+                    (own_valid & (own_ids.to(tl.float32) < block_begin.to(tl.float32))).to(tl.float32), 0
+                ).to(tl.int32)
+                block_end = tl.sum(
+                    (own_valid & (own_ids.to(tl.float32) <= block_last.to(tl.float32))).to(tl.float32), 0
+                ).to(tl.int32)
+                # No peer can insert an equal-score ID inside this owner's
+                # interleave block. K-S either solves the boundary in this
+                # block or proves that the entire block can be skipped.
+                if (jump >= block_start) & (jump <= block_end):
+                    lower, upper = jump, jump
+                else:
+                    lower = tl.where(jump > block_end, tl.maximum(lower, block_end), lower)
+                    upper = tl.where(jump < block_start, tl.minimum(upper, block_start), upper)
+            if iteration < 2:
+                estimate = (pivot.to(tl.float32) + (K - count) / WORLD).to(tl.int32)
+                pivot = tl.minimum(tl.maximum(estimate, lower), upper - 1)
+            else:
+                pivot = (lower + upper) // 2
+            iteration += 1
+        block = own_ids // INTERLEAVE
+        local = block // WORLD * INTERLEAVE + own_ids - block * INTERLEAVE
+        result = tl.where(col.to(tl.float32) < lower.to(tl.float32), local, -1)
+        tl.store(output + row * K + col, result)
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -306,11 +444,40 @@ def _sort_local_candidates(indices, scores):
     return torch.gather(sorted_keys, -1, score_order), ordered_scores
 
 
-def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False):
-    """Transport exact ID/score bits, optionally establishing local sort order."""
+def pack_local_candidates(
+    indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False, fuse_sort=False
+):
+    """Transport exact pairs; fuse_sort permits fusion when its work amortizes."""
     rows, _, topk = indices.shape
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
+        if sort_candidates and fuse_sort and topk == MAX_FUSED_TOPK:
+            init_device_properties_triton()
+            cores = get_vectorcore_num()
+            log_block = MAX_FUSED_TOPK.bit_length() - 1
+            local_sort_levels = log_block * (log_block + 1) // 2
+            serial_merge_levels = (world_size - 1) * log_block
+            # The A3/A5 sweep finds that a full paired sorting network needs
+            # both row occupancy and enough downstream merge work to pay off.
+            # Small workloads retain native preparation but still use the
+            # exact owner-prefix merge. No device-model whitelist is needed.
+            if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
+                _pack_sorted_candidates[(min(rows, cores),)](
+                    indices,
+                    scores,
+                    packed,
+                    rows,
+                    indices.stride(0),
+                    indices.stride(-1),
+                    scores.stride(0),
+                    scores.stride(-1),
+                    world_size,
+                    rank,
+                    interleave,
+                    log_block,
+                    multibuffer=False,
+                )
+                return packed
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores)
         block = PACK_COL_BLOCK
@@ -345,8 +512,13 @@ def merge_packed_candidates(
     interleave: int = 1,
     out=None,
     presorted=False,
+    owner_sharded=False,
 ):
-    """Fuse exact Top-K and owner compaction; presorted refers to each rank's row."""
+    """Fuse exact Top-K and owner compaction.
+
+    ``owner_sharded`` additionally promises that rank r contains only owner r
+    IDs, as guaranteed by pack_local_candidates. Presorted alone is weaker.
+    """
     local_k = packed.shape[1]
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
@@ -358,6 +530,21 @@ def merge_packed_candidates(
         cores = get_vectorcore_num()
         programs = min(rows, cores)
         block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
+        if presorted and owner_sharded and local_rank is not None and 0 <= local_rank < world_size and local_k == topk:
+            tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
+            _merge_owner_prefix[(programs,)](
+                packed,
+                output,
+                rows,
+                world_size,
+                local_rank,
+                interleave,
+                block.bit_length() - 1,
+                tile,
+                triton.next_power_of_2(world_size),
+                multibuffer=False,
+            )
+            return output
         owners = world_size
         # These are host integers. Triton's constexpr wrappers add measurable
         # Python dispatch overhead to small eager batches.

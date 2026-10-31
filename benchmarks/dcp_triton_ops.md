@@ -423,3 +423,66 @@ These data support reducing scattered memory movement and scalar address work. T
 | `sparse_index_remap.py` | `1490ed4e74cb3c71b0c3ea7d2d54accb61492e106da6aeca3001d8e8b773f4ca` |
 | `dcp/dcp_a2a.py` | `85d92b5128c8a6a8172724e2a7f7bf716594d8fc7f662104ebdff344a74ca5ed` |
 | `dcp/dcp_a2a_batched.py` | `bcd1d80d5e5b84fc54749052eba6a74192bcc527b37c1ea227c125c054460fc3` |
+
+## Owner-prefix follow-up (2026-10-31)
+
+This follow-up uses release v0.30.0 plus PR53 `9acd68dd4` and PR55
+`1be0186dc` as its frozen baseline. The tables above describe earlier code.
+The new candidate path keeps FP32 comparator scores, descending score order,
+ascending global-ID ties, INT32 ID transport and one AllGather per row tile.
+
+For owner-local output, each rank needs only its own winners. Its candidate
+at sorted position `m` has global rank `m + S(m)`, where `S(m)` counts all
+strictly better peer entries. `S(m)` is monotone, so winners form an exact
+prefix. The kernel locates that boundary with bounded search and contiguous
+peer-tile counts. A tile containing any non-better entry terminates that
+peer's scan. Interpolation changes probe positions only; comparison results
+and monotone bounds establish correctness. All-own-winner and empty-owner
+guards avoid unnecessary search. Equal-score owner interleave blocks permit
+exact whole-block skipping because peer IDs cannot lie inside those blocks.
+
+The owner contract is explicit (`owner_sharded=True` plus `presorted=True`);
+generic callers retain the existing merge. The new merge writes every output
+slot, including the invalid `-1` suffix. It uses neither approximate TopK nor
+score quantization, host synchronization or cross-program scratch state.
+
+At K2048, fusion also requires at least 75% as many rows as vector cores and
+enough estimated serial merge levels to amortize a local sorting network.
+This workload policy has no device-model whitelist. It selects one fused
+Triton sort/pack, one AllGather and one fused owner merge for A3 T48/DCP16
+and A5 T128/DCP8. Small or low-DCP workloads retain native sort preparation
+and still use the new owner merge. Fused pack alone is not claimed to beat
+native sorting; acceptance concerns the complete candidate chain.
+
+Use separate source roots for the baseline and candidate. Run from an
+experiment directory under the executor's user-specific data path, with
+`src/baseline` containing the frozen baseline:
+
+```bash
+PYTHONPATH=src/candidate python src/candidate/benchmarks/dcp_candidate_pipeline_ab.py \
+  --reference-root src/baseline --world 16 --rows 48 --dtype fp32 --output compute.json
+PYTHONPATH=src/candidate python src/candidate/benchmarks/dcp_candidate_pipeline_ab.py \
+  --reference-root src/baseline --world 8 --rows 128 --dtype bf16 --reverse --output reverse.json
+```
+
+The driver checks exact packed pairs and owner IDs in eager execution and
+the measured graph. Its dependent `compute` section copies this rank's actual
+pack output into fixed peer buffers before merge. **It excludes real HCCL**;
+do not describe it as communication or full-model latency. Use `--pattern`
+with `ties`, `owner_wins` and `peer_wins` to expose skew regressions.
+
+For an allocated 16-rank group, the separate production-chain driver uses
+real HCCL, validates every rank against an independent CPU full sort and can
+export complete `ascend_pt` profiling:
+
+```bash
+PYTHONPATH=src/candidate torchrun --standalone --nproc-per-node 16 \
+  src/candidate/benchmarks/dcp_candidate_hccl_ab.py --world 16 --rows 48 --dtype fp32 \
+  --source-root src/candidate --output hccl-B --profile profiles/B
+```
+
+Run the same command against `src/baseline` before and after B. Both drivers
+default to 15 graph samples of 100 calls, excluding compilation, capture and
+profiling. Inspect raw samples and device/process occupancy before accepting
+a comparison. A5 profiling configuration uses T128/DCP8/BF16, TopK2048 and
+interleave768; these operator tests do not reproduce the full model workload.
