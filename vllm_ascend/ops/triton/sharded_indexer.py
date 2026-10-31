@@ -40,10 +40,7 @@ def _pack_candidates(
     # A5 exposes its native BF16 comparator; A3 already produces FP32.
     score = tl.load(scores + row * score_row_stride + col * score_col_stride, mask, -float("inf")).to(tl.float32)
     valid = (local >= 0) & (tl.abs(score) < float("inf"))
-    local = tl.where(valid, local, 0).to(tl.int32)
-    # Recover the remainder algebraically so mapping needs only one division.
-    local_block = local // INTERLEAVE
-    global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    global_id = local // INTERLEAVE * (WORLD * INTERLEAVE) + RANK * INTERLEAVE + local % INTERLEAVE
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     if SORT_LOG2:
@@ -181,21 +178,15 @@ def _merge_candidates(
                 scores = tl.where(valid, scores, -float("inf"))
                 if not PRESORTED:
                     scores, ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK)
-                if rank == 0 and start == 0:
-                    # The first sorted tile already is the exact current Top-K.
-                    best_scores, best_ids = scores, ids
-                else:
-                    # The first bitonic compare discards the losing half. Its
-                    # K winners remain bitonic; sorting the discarded K is wasted.
-                    reverse = BLOCK - 1 - col
-                    incoming_scores = tl.gather(scores, reverse, 0)
-                    incoming_ids = tl.gather(ids, reverse, 0)
-                    take = (incoming_scores > best_scores) | (
-                        (incoming_scores == best_scores) & (incoming_ids < best_ids)
-                    )
-                    scores = tl.where(take, incoming_scores, best_scores)
-                    ids = tl.where(take, incoming_ids, best_ids)
-                    best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
+                # The first bitonic compare discards the losing half. Its
+                # K winners remain bitonic; sorting the discarded K is wasted.
+                reverse = BLOCK - 1 - col
+                incoming_scores = tl.gather(scores, reverse, 0)
+                incoming_ids = tl.gather(ids, reverse, 0)
+                take = (incoming_scores > best_scores) | ((incoming_scores == best_scores) & (incoming_ids < best_ids))
+                scores = tl.where(take, incoming_scores, best_scores)
+                ids = tl.where(take, incoming_ids, best_ids)
+                best_scores, best_ids = _sort_candidate_pairs(scores, ids, LOG_BLOCK, LOG_BLOCK)
         result = _finalize_candidates(best_ids, best_scores, col, K, BLOCK, WORLD, RANK, INTERLEAVE)
         tl.store(output + row * K + col, result, col < K)
 
@@ -221,29 +212,13 @@ def select_local_candidates(indices, scores, world_size: int, rank: int, interle
     return output
 
 
-def _sort_local_candidates(indices, scores):
-    """Return exact FP32 ID keys and scores in score-desc/ID-asc order."""
-    valid = (indices >= 0) & torch.isfinite(scores)
-    # For one owner the local-to-global mapping is strictly increasing.
-    # The backend's 2**24 length bound makes these FP32 ID keys exact.
-    keys = torch.where(valid, indices.to(torch.float32), float("inf"))
-    sorted_keys, id_order = torch.sort(keys, dim=-1, stable=True)
-    values = torch.gather(torch.where(valid, scores, -torch.inf).float(), -1, id_order)
-    ordered_scores, score_order = torch.sort(values, dim=-1, descending=True, stable=True)
-    # Reuse sort values instead of gathering INT64 permutations. Pack restores
-    # INT32 IDs and masks the +inf keys belonging to invalid scores.
-    return torch.gather(sorted_keys, -1, score_order), ordered_scores
-
-
 def pack_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, sort_candidates=False):
     """Transport exact ID/score bits, optionally establishing local sort order."""
     rows, _, topk = indices.shape
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
-        if sort_candidates:
-            indices, scores = _sort_local_candidates(indices, scores)
-        block = PACK_COL_BLOCK
-        rows_per_program = PACK_ROWS_PER_PROGRAM
+        block = triton.next_power_of_2(topk) if sort_candidates else PACK_COL_BLOCK
+        rows_per_program = 1 if sort_candidates else PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
@@ -259,7 +234,7 @@ def pack_local_candidates(indices, scores, world_size: int, rank: int, interleav
             interleave,
             block,
             rows_per_program,
-            0,
+            block.bit_length() - 1 if sort_candidates else 0,
         )
     return packed
 
