@@ -17,7 +17,7 @@
  * launch, so an in-place updated router output is honored by each graph
  * replay (no frozen host copy).
  */
-#include "arch35/gmsq_vcv_controller.h"
+#include "gmsq_vcv_controller.h"
 
 // Namespace-free alias so the REGISTER_TILING_DEFAULT metadata section name
 // stays simple, matching the mla_prolog_v3 / situ_mx_quant pattern.

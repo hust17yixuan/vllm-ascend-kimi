@@ -16,10 +16,10 @@ Two data paths share one prototype, selected by the dtype of `x`:
 
 - `op_kernel/grouped_matmul_situ_quant.cpp` — A5 device kernel entry (device
   group_list, graph-capturable static grid, in-kernel pruning)
-- `op_kernel/arch35/` — A5 (arch35) kernel body: `gmsq_vcv_controller.h`,
-  `situ_epilogue.h`, `grouped_matmul_situ_quant_tiling.h`, and the vendored
-  official weight-quant VCV data path in `vendor/{wqbmm,gmsq2}`
-  (self-contained, no external deps)
+- `op_kernel/{gmsq_vcv_controller.h,situ_epilogue.h,grouped_matmul_situ_quant_tiling.h}`
+  and `op_kernel/vendor/{wqbmm,gmsq2}` — A5 (arch35) kernel body and the
+  vendored official weight-quant VCV data path (self-contained, no external
+  deps); kept at the original paths so the A5 tree stays byte-identical
 - `op_kernel/grouped_matmul_situ_quant_apt.cpp` + `op_kernel/arch32/` — A2/A3
   A8W4 MSD kernel (arch32), registered through its own `opFile.value`
   (the `_apt` suffix follows the repo's second-entry convention, e.g.
