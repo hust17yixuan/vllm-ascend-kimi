@@ -31,6 +31,12 @@ using std::pair;
 using namespace ge;
 using namespace AscendC;
 namespace optiling {
+// The A3-only entry appends metadata but uses the original nine inputs,
+// attributes and byte-identical tiling payload. Compile the implementation once.
+#ifdef QSFA_BUILD_CANDIDATE_METADATA
+REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionA3Metadata, KvQuantSparseFlashAttentionVllmTilingDataMla)
+#endif
+
 
 inline std::string QSFAShapeToString(const gert::Shape &shape)
 {

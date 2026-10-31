@@ -144,13 +144,16 @@ def packed_candidate_ops(local_selector):
             -1,
         )
 
-    def merge(packed, rows, world, topk, *, local_rank, interleave, out, presorted=False):
+    def merge(packed, rows, world, topk, *, local_rank, interleave, out, presorted=False, candidate_metadata=None):
         candidates = packed.view(world, rows, -1, 2).permute(1, 0, 2, 3).reshape(rows, 1, -1, 2)
         ids = candidates[..., 0]
         scores = candidates[..., 1].contiguous().view(torch.float32)
         out.copy_(
             merge_topk_candidates(ids, scores, topk, local_rank=local_rank, world_size=world, interleave=interleave)
         )
+        if candidate_metadata is not None:
+            candidate_metadata[:, 0] = (out >= 0).sum((1, 2)).int()
+            candidate_metadata[:, 1] = out.amax((1, 2))
         return out
 
     module = sys.modules["vllm_ascend.ops.triton.sharded_indexer"]
@@ -188,6 +191,8 @@ def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_lo
 
         group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=all_gather)
         actual = distributed_topk(indices, scores, group, topk, interleave, return_local=return_local)
+        if rows:
+            assert "candidate_metadata" not in packed_candidate_ops.merge_packed_candidates.call_args.kwargs
         expected = (
             (indices if rank == 0 else torch.full_like(indices, -1))
             if return_local
@@ -202,6 +207,45 @@ def test_distributed_output_uses_packed_exchange_and_query_tiles(rows, return_lo
             packed_candidate_ops.pack_local_candidates.call_args.kwargs["sort_candidates"]
             == packed_candidate_ops.merge_packed_candidates.call_args.kwargs["presorted"]
         )
+
+
+@pytest.mark.parametrize("rows", [0, 3])
+def test_distributed_metadata_preserves_query_tile_offsets(rows, packed_candidate_ops, monkeypatch):
+    import vllm_ascend.attention.context_parallel.sharded_indexer as sharded
+
+    world, topk = 2, 2048
+    ids = torch.arange(topk, dtype=torch.int32).repeat(rows, 1, 1)
+    scores = torch.ones_like(ids, dtype=torch.float32)
+    offset = 0
+
+    def all_gather(tensor, dim):
+        nonlocal offset
+        start, offset = offset, offset + tensor.shape[0]
+        return torch.cat(
+            [
+                packed_candidate_ops.pack_local_candidates.side_effect(
+                    ids[start:offset], scores[start:offset], world, r, 1
+                )
+                for r in range(world)
+            ],
+            dim=dim,
+        )
+
+    monkeypatch.setattr(sharded, "gathered_candidate_row_tile", lambda *args: 2)
+    metadata = torch.empty((rows, 2), dtype=torch.int32)
+    result = distributed_topk(
+        ids,
+        scores,
+        SimpleNamespace(world_size=world, rank_in_group=0, all_gather=all_gather),
+        topk,
+        1,
+        return_local=True,
+        candidate_metadata=metadata,
+    )
+    torch.testing.assert_close(metadata[:, 0], (result >= 0).sum((1, 2)).int())
+    if rows:
+        torch.testing.assert_close(metadata[:, 1], result.amax((1, 2)))
+    assert packed_candidate_ops.merge_packed_candidates.call_count == (2 if rows else 0)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 128, 256, 2048, 2049])

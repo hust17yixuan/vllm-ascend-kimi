@@ -16,6 +16,61 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_hardware_profile
 
 
+@pytest.mark.parametrize("device", list(AscendDeviceType))
+def test_sparse_candidate_metadata_is_a3_only(device):
+    profile = get_hardware_profile(device)
+    with (
+        mock.patch("vllm_ascend.device.device_op.get_current_hardware_profile", return_value=profile),
+        mock.patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_a3_metadata", create=True),
+    ):
+        assert BaseDeviceAdaptor.supports_sparse_candidate_metadata() == (device == AscendDeviceType.A3)
+
+
+def test_sparse_candidate_metadata_requires_installed_entry():
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        mock.patch("vllm_ascend.device.device_op.torch.ops", SimpleNamespace(_C_ascend=SimpleNamespace())),
+    ):
+        assert not BaseDeviceAdaptor.supports_sparse_candidate_metadata()
+
+
+def test_sparse_candidate_metadata_stays_on_device_and_selects_new_entry():
+    metadata = torch.tensor([[2, 7]], dtype=torch.int32)
+    packed = torch.randn(1, 128, 576)
+    expected = (torch.empty(1, 128, 512), torch.empty(1, 1, 128), torch.empty(1, 1, 128))
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        mock.patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True) as old,
+        mock.patch.object(
+            torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_a3_metadata", return_value=expected, create=True
+        ) as new,
+    ):
+        result = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(scale=0.5, qk_rope_head_dim=64),
+            None,
+            None,
+            (torch.empty(1, 128, 1, 656, dtype=torch.int8),),
+            torch.empty(1, 1, 2048, dtype=torch.int32),
+            SimpleNamespace(block_table=None),
+            None,
+            None,
+            sparse_mode=0,
+            return_lse=True,
+            packed_query=packed,
+            candidate_metadata=metadata,
+        )
+        assert result is expected
+        old.assert_not_called()
+        assert new.call_args.kwargs["candidate_metadata"] is metadata
+        assert new.call_args.kwargs["query"] is packed
+
+
 @pytest.mark.parametrize(
     "device,adaptor",
     [

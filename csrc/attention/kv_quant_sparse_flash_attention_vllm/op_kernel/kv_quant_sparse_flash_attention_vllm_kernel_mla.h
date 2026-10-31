@@ -17,6 +17,7 @@
 #define KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_KERNEL_MLA_H
 
 #include "kernel_operator.h"
+#include "qsfa_candidate_metadata.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
@@ -39,6 +40,7 @@ struct TempLoopInfo {
     uint64_t s2BasicSizeTail = 0U; // S2方向循环的尾基本块大小
     uint64_t curActualSeqLen = 0ULL;
     uint64_t curActualSeqLenOri = 0ULL;
+    uint64_t emptySparseLength = 0ULL;
     uint64_t actS1Size = 1ULL; // TND场景下当前Batch循环处理的S1轴的大小，非TND场景下不要用这个字段
     uint64_t mBasicSizeTail = 0U; // gS1方向循环的尾基本块大小
 
@@ -72,6 +74,10 @@ public:
                                 const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
 				                __gm__ uint8_t *gmTiling, TPipe *tPipe);
 
+    __aicore__ inline void SetCandidateMetadata(__gm__ uint8_t *metadata)
+    {
+        candidateMetadataGm.SetGlobalBuffer((__gm__ int32_t *)metadata);
+    }
     __aicore__ inline void Process();
 
 private:
@@ -144,6 +150,7 @@ private:
     GlobalTensor<T> softmaxSumGm;
     GlobalTensor<int32_t> blockTableGm;
     GlobalTensor<int32_t> topKGm;
+    GlobalTensor<int32_t> candidateMetadataGm;
 
     GlobalTensor<int32_t> actualSeqLengthsQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
@@ -267,6 +274,8 @@ template <typename QSFAT>
 __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::InitAllZeroOutput(uint32_t bIdx, uint32_t s1Idx,
                                                                                   uint32_t n2Idx)
 {
+    const T emptySum = static_cast<T>(static_cast<int32_t>(tempLoopInfo.emptySparseLength));
+    const T emptyMax = tempLoopInfo.emptySparseLength == 0 ? static_cast<T>(0) : static_cast<T>(-2.0e38);
     if (constInfo.outputLayout == QSFA_LAYOUT::TND) {
         uint32_t tBase = bIdx == 0 ? 0 : actualSeqLengthsQGm.GetValue(bIdx - 1);
         uint32_t s1Count = tempLoopInfo.actS1Size;
@@ -274,25 +283,31 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::InitAllZeroOut
         uint64_t attenOutOffset = (tBase + s1Idx) * kvHeadNum * constInfo.gSize * headDim +   // T轴、s1轴偏移
                                     n2Idx * constInfo.gSize * headDim;                        // N2轴偏移
         matmul::InitOutput<OUT_T>(attentionOutGm[attenOutOffset], constInfo.gSize * headDim, 0);
+        if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
         if (constInfo.returnSoftmaxLse) { //N2T1G
             uint64_t softmaxSumOffset = n2Idx * actualSeqLengthsQGm.GetValue(constInfo.batchSize - 1) * constInfo.gSize +
                                         (tBase + s1Idx) * constInfo.gSize;
             uint64_t softmaxMaxOffset = softmaxSumOffset;
-            matmul::InitOutput<T>(softmaxSumGm[softmaxSumOffset], constInfo.gSize, 0);
-            matmul::InitOutput<T>(softmaxMaxGm[softmaxMaxOffset], constInfo.gSize, 0);
+            matmul::InitOutput<T>(softmaxSumGm[softmaxSumOffset], constInfo.gSize, emptySum);
+            if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
+            matmul::InitOutput<T>(softmaxMaxGm[softmaxMaxOffset], constInfo.gSize, emptyMax);
+            if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
         }
     } else if (constInfo.outputLayout == QSFA_LAYOUT::BSND) {
         uint64_t attenOutOffset = bIdx * constInfo.qSeqSize * kvHeadNum * constInfo.gSize * headDim +
                                     s1Idx * kvHeadNum * constInfo.gSize * headDim + // B轴、S1轴偏移
                                     n2Idx * constInfo.gSize * headDim;              // N2轴偏移
         matmul::InitOutput<OUT_T>(attentionOutGm[attenOutOffset], constInfo.gSize * headDim, 0);
+        if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
         if (constInfo.returnSoftmaxLse) { //B, N2, S1, G
             uint64_t softmaxSumOffset = bIdx * kvHeadNum * constInfo.qSeqSize * constInfo.gSize +
                                         n2Idx * constInfo.qSeqSize * constInfo.gSize +
                                         s1Idx * constInfo.gSize;
             uint64_t softmaxMaxOffset = softmaxSumOffset;
-            matmul::InitOutput<T>(softmaxSumGm[softmaxSumOffset], constInfo.gSize, 0);
-            matmul::InitOutput<T>(softmaxMaxGm[softmaxMaxOffset], constInfo.gSize, 0);
+            matmul::InitOutput<T>(softmaxSumGm[softmaxSumOffset], constInfo.gSize, emptySum);
+            if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
+            matmul::InitOutput<T>(softmaxMaxGm[softmaxMaxOffset], constInfo.gSize, emptyMax);
+            if constexpr (QSFAT::hasCandidateMetadata) { PipeBarrier<PIPE_ALL>(); }
         }
     }
 }
@@ -337,6 +352,7 @@ template <typename QSFAT>
 __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetSparseActualSeqLen(uint32_t bIdx, uint32_t s1Idx,
                                                                                       uint32_t n2Idx)
 {
+    tempLoopInfo.emptySparseLength = 0;
     if (tempLoopInfo.nextTokensPerBatch < 0 && s1Idx < (-tempLoopInfo.nextTokensPerBatch)) { // 存在行无效
         tempLoopInfo.curActualSeqLen = 0;
         return;
@@ -349,6 +365,34 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetSparseActua
         tempLoopInfo.curActualSeqLen = (constInfo.sparseBlockCount * constInfo.sparseBlockSize > threshold) ?
                                            threshold :
                                            constInfo.sparseBlockCount * constInfo.sparseBlockSize;
+        if constexpr (QSFAT::hasCandidateMetadata) {
+            // One complete query row per core; split/grouped rows retain the
+            // legacy bounds and work distribution. No tensor value reaches host.
+            if (constInfo.sparseBlockSize == 1 && constInfo.kvHeadNum == 1 &&
+                constInfo.mBaseSize == constInfo.gSize &&
+                constInfo.s2Start == 0 && constInfo.coreStartKVSplitPos == 0 &&
+                tempLoopInfo.curActualSeqLen > 0 && tempLoopInfo.curActualSeqLen <= INT32_MAX) {
+                uint64_t row = s1Idx;
+                if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+                    row += bIdx == 0 ? 0 : actualSeqLengthsQGm.GetValue(bIdx - 1);
+                } else {
+                    row += bIdx * constInfo.qSeqSize;
+                }
+                int32_t count = candidateMetadataGm.GetValue(row * 2);
+                if (!QsfaCandidateMetadataRemovesTail(count, tempLoopInfo.curActualSeqLen)) {
+                    return;
+                }
+                int32_t maxId = candidateMetadataGm.GetValue(row * 2 + 1);
+                int64_t validLimit = threshold < static_cast<int64_t>(tempLoopInfo.curActualSeqLenOri) ?
+                    threshold : static_cast<int64_t>(tempLoopInfo.curActualSeqLenOri);
+                if (QsfaCanUseCandidateMetadata(count, maxId, tempLoopInfo.curActualSeqLen, validLimit)) {
+                    if (count == 0) {
+                        tempLoopInfo.emptySparseLength = tempLoopInfo.curActualSeqLen;
+                    }
+                    tempLoopInfo.curActualSeqLen = count;
+                }
+            }
+        }
     } else {
         uint64_t topKBaseOffset = 0;
         if constexpr (LAYOUT_T == QSFA_LAYOUT::BSND) { // B,S1,N2 K
