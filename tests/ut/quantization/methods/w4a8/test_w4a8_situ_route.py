@@ -47,9 +47,7 @@ def entry():
         return plain
 
     nd, nz = make(ND_ENTRY), make(NZ_ENTRY)
-    fake_torch = SimpleNamespace(
-        ops=SimpleNamespace(_C_ascend=SimpleNamespace(**{ND_ENTRY: nd, NZ_ENTRY: nz}))
-    )
+    fake_torch = SimpleNamespace(ops=SimpleNamespace(_C_ascend=SimpleNamespace(**{ND_ENTRY: nd, NZ_ENTRY: nz})))
     method = _load_method(fake_torch)
     return SimpleNamespace(call=method, nd=nd, nz=nz)
 
