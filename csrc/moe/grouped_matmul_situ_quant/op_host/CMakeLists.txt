@@ -11,7 +11,7 @@ if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
         OP_NAME GroupedMatmulSituQuant
         OPTIONS --cce-auto-sync=on
                 -Wno-deprecated-declarations
-                -Werror
+                # -Werror（仓库已按 #13091 统一移除）
                 -DENABLE_CV_COMM_VIA_SSBUF=1
     )
 else()
@@ -20,7 +20,7 @@ else()
         OP_NAME GroupedMatmulSituQuant
         OPTIONS --cce-auto-sync=off
                 -Wno-deprecated-declarations
-                -Werror
+                # -Werror（仓库已按 #13091 统一移除）
     )
 endif()
 

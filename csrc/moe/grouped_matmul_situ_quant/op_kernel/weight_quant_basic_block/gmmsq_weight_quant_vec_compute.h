@@ -514,7 +514,7 @@ __aicore__ inline void GMMSQ_WQ_VEC_COMPUTE_CLASS::ZeroTailOutput(__gm__ yType* 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID_QUANT_MTE3_TO_V);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID_QUANT_MTE3_TO_V);
     for (uint64_t i = 0; i < ZERO_SRC_BYTES; i += DUP_CHUNK) {
-        Duplicate(zeroSrc[i], static_cast<int8_t>(0), static_cast<int32_t>(DUP_CHUNK));
+        Duplicate<int8_t>(zeroSrc[i], static_cast<int8_t>(0), static_cast<int32_t>(DUP_CHUNK));
     }
     SetFlag<HardEvent::V_MTE3>(EVENT_ID_V_TO_MTE3);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID_V_TO_MTE3);
