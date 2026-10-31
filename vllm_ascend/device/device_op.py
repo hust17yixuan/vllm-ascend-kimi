@@ -49,7 +49,16 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+@lru_cache(maxsize=1)
+def _load_a3_dcp_qli() -> None:
+    """Load the optional isolated bridge when the full extension lacks it."""
+    if not hasattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_dcp"):
+        torch.ops.load_library(os.path.join(os.path.dirname(os.path.dirname(__file__)), "_qli_a3_dcp.so"))
+
+
 class BaseDeviceAdaptor:
+    native_dcp_indexer = False
+
     @staticmethod
     def build_indexer_local_metadata(
         query_start_loc: torch.Tensor,
@@ -58,10 +67,15 @@ class BaseDeviceAdaptor:
         num_heads_q: int,
         head_dim: int,
         topk: int,
+        causal_seqlens_kv_global: torch.Tensor,
+        cp_world: int,
+        cp_rank: int,
+        cp_kv_cache_interleave_size: int,
     ) -> torch.Tensor:
         if not uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
             raise NotImplementedError("Owner-local INT8 QLI metadata requires the A3 native QLI kernel")
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+        _load_a3_dcp_qli()
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_dcp_metadata(
             num_heads_q,
             1,
             head_dim,
@@ -74,9 +88,68 @@ class BaseDeviceAdaptor:
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=0,
+            mask_mode=3,
             cmp_ratio=1,
+            enable_dcp=1,
+            causal_seqlens_kv_global=causal_seqlens_kv_global.to(torch.int32),
+            cp_world=cp_world,
+            cp_rank=cp_rank,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
         )
+
+    @staticmethod
+    def indexer_select_dcp_candidates(
+        q_li: torch.Tensor,
+        weights: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_scale_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        local_seq_lens: torch.Tensor,
+        global_seq_lens: torch.Tensor,
+        quant_scale_query: torch.Tensor,
+        *,
+        cp_world: int,
+        cp_rank: int,
+        cp_interleave: int,
+        qli_metadata: torch.Tensor,
+        topk: int = 2048,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select owner-local causal candidates with the A3 QLI DCP kernel."""
+        if (
+            not uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+            or q_li.dtype != torch.int8
+            or kv_cache.dtype != torch.int8
+        ):
+            raise NotImplementedError("DCP QLI requires A3 INT8 query and key caches")
+        indices, scores, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_dcp(
+            q_li.contiguous(),
+            kv_cache,
+            weights.to(torch.float16).contiguous(),
+            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float16).contiguous(),
+            kv_scale_cache.squeeze(2),
+            topk,
+            2,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=local_seq_lens,
+            block_table=block_table,
+            metadata=qli_metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            candidate_mode=3,
+            output_idx_offset=None,
+            enable_dcp=True,
+            cp_world=cp_world,
+            cp_rank=cp_rank,
+            cp_kv_cache_interleave_size=cp_interleave,
+            causal_seqlens_kv_global=global_seq_lens,
+            return_value=1,
+        )
+        from vllm_ascend.ops.triton.sharded_indexer import normalize_dcp_candidates
+
+        return normalize_dcp_candidates(indices, scores, query_start_loc)
 
     @staticmethod
     def indexer_select_local_candidates(
@@ -595,6 +668,7 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
@@ -609,21 +683,9 @@ class BaseDeviceAdaptor:
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         )
+        if packed_query is not None and not use_kv_quant_sparse_attention:
+            raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:
-            num_kv_heads = kv.shape[2]
-            query_group_size = ql_nope.shape[1] // num_kv_heads
-            padded_group_size = query_group_size
-            if kv.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                # Ascend950 FP8 SFA supports these groups, whereas Kimi uses
-                # 12 locally and 96 after DCP gathering. Pad each KV group
-                # independently and trim before the existing DCP LSE merge.
-                supported_groups = (1, 2, 4, 8, 16, 32, 48, 64, 128)
-                padded_group_size = next((g for g in supported_groups if g >= query_group_size), query_group_size)
-                if padded_group_size != query_group_size:
-                    padding = (0, 0, 0, padded_group_size - query_group_size)
-                    ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-                    if q_pe is not None:
-                        q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -635,22 +697,8 @@ class BaseDeviceAdaptor:
                 actual_seq_lengths_key,
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
+                packed_query=packed_query,
             )
-            if padded_group_size != query_group_size:
-                output = result[0] if isinstance(result, tuple) else result
-                output = (
-                    output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size]
-                    .flatten(1, 2)
-                    .contiguous()
-                )
-                if isinstance(result, tuple):
-                    _, softmax_max, softmax_sum = result
-                    if return_lse:
-                        softmax_max = softmax_max[..., :query_group_size].contiguous()
-                        softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-                    result = (output, softmax_max, softmax_sum)
-                else:
-                    result = output
         else:
             key_rope = kv_cache[1]
             num_kv_heads = kv.shape[2]
@@ -716,82 +764,39 @@ class BaseDeviceAdaptor:
         *,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        packed_query: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # torch.cat allocates a fresh contiguous output, so no extra
-        # .contiguous() pass is needed here.
-        query = torch.cat([ql_nope, q_pe], dim=-1)
-        pad_query_groups = False
-        if kv.dtype == torch.int8 and uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
-            num_kv_heads = kv.shape[2]
-            query_group_size = query.shape[1] // num_kv_heads
-            supported_groups = (1, 2, 4, 8, 16, 32, 64, 128)
-            padded_group_size = next((size for size in supported_groups if size >= query_group_size), query_group_size)
-            pad_query_groups = padded_group_size != query_group_size
-            if pad_query_groups:
-                # Pad the packed query so NoPE never pads a zero-width RoPE
-                # tensor. A5 also calls this method for LSE/NoPE: only A3
-                # INT8 may enter this branch; its existing FP8 rules stay above.
-                query = F.pad(
-                    query.unflatten(1, (num_kv_heads, query_group_size)),
-                    (0, 0, 0, padded_group_size - query_group_size),
-                ).flatten(1, 2)
-        qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
-        if return_lse or qk_rope_head_dim == 0:
-            result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                query=query,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-                key_quant_mode=2,
-                value_quant_mode=2,
-                rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
-                return_softmax_lse=return_lse,
-            )
-        else:
-            result = torch_npu.npu_kv_quant_sparse_flash_attention(
-                query=query,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                layout_query="TND",
-                layout_kv="PA_BSND",
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                quant_scale_repo_mode=1,
-                tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-                key_quant_mode=2,
-                value_quant_mode=2,
-                rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
-            )
-        if not pad_query_groups:
-            return result
-        output = result[0] if isinstance(result, tuple) else result
-        output = (
-            output.unflatten(1, (num_kv_heads, padded_group_size))[:, :, :query_group_size].flatten(1, 2).contiguous()
+        # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
+        # Reuse the packed gather without splitting and concatenating it again.
+        query = packed_query if packed_query is not None else torch.cat([ql_nope, q_pe], dim=-1)
+        rope_head_dim = (
+            sfa_impl.qk_rope_head_dim
+            if packed_query is not None
+            else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         )
-        if isinstance(result, tuple):
-            _, softmax_max, softmax_sum = result
-            if return_lse:
-                softmax_max = softmax_max[..., :query_group_size].contiguous()
-                softmax_sum = softmax_sum[..., :query_group_size].contiguous()
-            return output, softmax_max, softmax_sum
-        return output
+        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            query=query.contiguous(),
+            key=kv,
+            value=kv,
+            sparse_indices=topk_indices,
+            scale_value=sfa_impl.scale,
+            sparse_block_size=1,
+            block_table=block_table,
+            actual_seq_lengths_query=actual_seq_lengths_query,
+            actual_seq_lengths_kv=actual_seq_lengths_key,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=sparse_mode,
+            attention_mode=2,
+            quant_scale_repo_mode=1,
+            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
+            key_quant_mode=2,
+            value_quant_mode=2,
+            rope_head_dim=rope_head_dim,
+            # The A5 kernel trims trailing -1 indices only in its LSE path.
+            # The caller discards statistics when return_lse is false.
+            return_softmax_lse=True,
+        )
 
     # ===== SWA / Compressor KV Scatter =====
 
@@ -1164,6 +1169,8 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
+    native_dcp_indexer = True
+
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
         operation = getattr(torch_npu, "npu_scatter_pa_cache", None)
@@ -1254,69 +1261,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             scale=scale,
             **kwargs,
         )
-
-    @staticmethod
-    def _execute_kv_quant_sparse_flash_attention_vllm(
-        sfa_impl,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        kv: torch.Tensor,
-        block_table: torch.Tensor,
-        topk_indices: torch.Tensor,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
-        *,
-        sparse_mode: int = 3,
-        return_lse: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if return_lse or getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]) == 0:
-            # RoPE0 packed C8 is implemented by the vllm-ascend custom operator
-            # (csrc/attention/kv_quant_sparse_flash_attention_vllm). The torch_npu
-            # built-in aclnn op has no RoPE0 contract: it sizes its outputs from
-            # rope_head_dim=64 and faults while registering them. Route RoPE0 to
-            # the custom operator. LSE requests also require the custom operator;
-            # keep RoPE64 without LSE on the built-in one.
-            return BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
-                sfa_impl,
-                ql_nope,
-                q_pe,
-                kv,
-                block_table,
-                topk_indices,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                sparse_mode=sparse_mode,
-                return_lse=return_lse,
-            )
-        # torch.cat allocates a fresh contiguous output, so no extra
-        # .contiguous() pass is needed here.
-        query = torch.cat([ql_nope, q_pe], dim=-1)
-        result = torch_npu.npu_kv_quant_sparse_flash_attention(
-            query=query,
-            key=kv,
-            value=kv,
-            sparse_indices=topk_indices,
-            scale_value=sfa_impl.scale,
-            sparse_block_size=1,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_key,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=sparse_mode,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-            key_quant_mode=2,
-            value_quant_mode=2,
-            rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
-        )
-        if return_lse:
-            raise RuntimeError(
-                "C8 sparse flash attention via torch_npu only returns attention_out; "
-                "cannot return softmax max/sum for DCP LSE merge."
-            )
-        return result
 
     @staticmethod
     def npu_moe_init_routing(
@@ -1835,7 +1779,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         num_heads_q: int,
         head_dim: int,
         topk: int,
+        global_seq_lens: torch.Tensor | None = None,
+        cp_world: int = 1,
+        cp_rank: int = 0,
+        cp_interleave: int = 1,
     ) -> torch.Tensor:
+        dcp_args = {}
+        if global_seq_lens is not None:
+            dcp_args = dict(
+                enable_dcp=True,
+                cp_world=cp_world,
+                cp_rank=cp_rank,
+                cp_kv_cache_interleave_size=cp_interleave,
+                causal_seqlens_kv_global=global_seq_lens,
+            )
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
             num_heads_q,
             1,
@@ -1849,8 +1806,53 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=0,
+            mask_mode=3 if dcp_args else 0,
             cmp_ratio=1,
+            **dcp_args,
+        )
+
+    @staticmethod
+    def indexer_select_dcp_candidates(
+        q_li: torch.Tensor,
+        weights: torch.Tensor,
+        kv_cache: torch.Tensor,
+        kv_scale_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        quant_scale_query: torch.Tensor,
+        *,
+        global_seq_lens: torch.Tensor,
+        cp_world: int,
+        cp_rank: int,
+        cp_interleave: int,
+        qli_metadata: torch.Tensor,
+        topk: int = 2048,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+            q_li.contiguous(),
+            kv_cache,
+            weights.to(torch.float32).contiguous(),
+            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
+            kv_scale_cache.squeeze(2),
+            topk,
+            1,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=seq_lens,
+            block_table=block_table,
+            metadata=qli_metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=1,
+            output_idx_offset=None,
+            enable_dcp=True,
+            cp_world=cp_world,
+            cp_rank=cp_rank,
+            cp_kv_cache_interleave_size=cp_interleave,
+            causal_seqlens_kv_global=global_seq_lens,
         )
 
     @staticmethod

@@ -686,13 +686,33 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         request: "Request",
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Expose completed producer blocks for a remote READ transfer."""
+        """Release unstarted consumer transfers or expose completed producer blocks."""
         params = request.kv_transfer_params
         logger.debug(
             "MooncakeConnector request_finished: request_status=%s, kv_transfer_params=%s",
             request.status,
             params,
         )
+
+        if params is not None and params.get("do_remote_prefill"):
+            # Allocation clears this flag before starting a READ. A rejected
+            # or cancelled request that still has it never started receiving,
+            # so notify P directly instead of leaving its blocks pinned.
+            if params.get("remote_block_ids"):
+                required_remote_fields = ("remote_host", "remote_port", "remote_request_id")
+                if all(field in params for field in required_remote_fields):
+                    if self._recving_thread is None:
+                        raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
+                    self._recving_thread.add_request(
+                        params["remote_host"], params["remote_port"], params["remote_request_id"]
+                    )
+                else:
+                    logger.warning("Got invalid KVTransferParams. params=%s.", params)
+            # Make repeated finish callbacks harmless, including zero-block
+            # requests. Transfers already handed to workers use their normal
+            # aggregated receive-completion notification instead.
+            params["do_remote_prefill"] = False
+            return False, None
 
         if (
             params is None
