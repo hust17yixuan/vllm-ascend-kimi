@@ -131,11 +131,10 @@ def test_merge_preserves_fp32_scores_and_full_id_bits(near_ties, presorted, loca
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("algorithm", ["grouped", "merge_path"])
 @pytest.mark.parametrize("world,rows", [(3, 1), (8, 48), (16, 48)])
 @pytest.mark.parametrize("local_rank", [None, 0])
 @torch.inference_mode()
-def test_experimental_merge_matches_exact_topk(algorithm, world, rows, local_rank):
+def test_grouped_merge_matches_exact_topk(world, rows, local_rank):
     """Exercise the 2048-token path, partial groups, ties and invalid tails."""
     topk, interleave = 2048, 768
     rank = torch.arange(world, dtype=torch.int32)[:, None, None]
@@ -160,21 +159,20 @@ def test_experimental_merge_matches_exact_topk(algorithm, world, rows, local_ran
             target[: keep.numel()] = keep // (world * interleave) * interleave + keep % interleave
     actual = merge_packed_candidates(
         packed, rows, world, topk, local_rank=local_rank, interleave=interleave,
-        presorted=True, algorithm=algorithm,
+        presorted=True, algorithm="grouped",
     )
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("algorithm", ["grouped", "merge_path"])
 @torch.inference_mode()
-def test_experimental_merge_graph_replay(algorithm):
+def test_grouped_merge_graph_replay():
     rows, world, topk = 48, 16, 2048
     ids = torch.arange(world * topk, dtype=torch.int32).reshape(world, 1, topk).expand(world, rows, topk)
     scores = torch.arange(topk, 0, -1, dtype=torch.float32).reshape(1, 1, topk).expand(world, rows, topk)
     packed = torch.stack((ids, scores.view(torch.int32)), -1).reshape(world * rows, topk, 2).npu()
 
     def run():
-        return merge_packed_candidates(packed, rows, world, topk, presorted=True, algorithm=algorithm)
+        return merge_packed_candidates(packed, rows, world, topk, presorted=True, algorithm="grouped")
 
     stream = torch.npu.Stream()
     with torch.npu.stream(stream):

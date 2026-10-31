@@ -88,7 +88,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
     # Experimental DCP Top-K merge implementation. Valid values: baseline,
-    # grouped, merge_path. Default: baseline. Not sensitive. Select before
+    # grouped. Default: baseline. Not sensitive. Select before
     # service startup so graph capture and replay use the same implementation.
     "VLLM_ASCEND_DCP_MERGE_ALGORITHM": lambda: os.getenv("VLLM_ASCEND_DCP_MERGE_ALGORITHM", "baseline"),
 }

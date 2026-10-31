@@ -70,7 +70,7 @@ def main():
     results = {}
     reference = None
     with torch.inference_mode():
-        for algorithm in ("baseline", "grouped", "merge_path"):
+        for algorithm in ("baseline", "grouped"):
             output, timing = measure(
                 packed, args.rows, args.world, args.topk, algorithm, args.iterations, args.repeats
             )

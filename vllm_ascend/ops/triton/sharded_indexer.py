@@ -260,79 +260,6 @@ def _merge_candidate_groups(
         tl.store(grouped + destination + 1, best_scores.to(tl.int32, bitcast=True))
 
 
-@triton.jit
-def _load_packed_candidate(packed, address, mask):
-    idx = tl.load(packed + address, mask, -1).to(tl.float32)
-    bits = tl.load(packed + address + 1, mask, 0)
-    score = bits.to(tl.float32, bitcast=True)
-    valid = (idx >= 0) & (tl.abs(score) < float("inf"))
-    return tl.where(valid, idx, float("inf")), tl.where(valid, score, -float("inf"))
-
-
-@triton.jit(do_not_specialize=["ROWS"])
-def _merge_sorted_pairs(
-    packed,
-    result,
-    ROWS,
-    K: tl.constexpr,
-    WORLD: tl.constexpr,
-    OWNER_WORLD: tl.constexpr,
-    RANK: tl.constexpr,
-    INTERLEAVE: tl.constexpr,
-    LOG_BLOCK: tl.constexpr,
-    FINAL: tl.constexpr,
-):
-    """Find each output position in two presorted lists by parallel partition."""
-    block: tl.constexpr = 1 << LOG_BLOCK
-    col = tl.arange(0, block)
-    pair = tl.program_id(1)
-    for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
-        left = (2 * pair * ROWS + row) * (2 * K)
-        right = ((2 * pair + 1) * ROWS + row) * (2 * K)
-        right_exists = 2 * pair + 1 < WORLD
-        needed = col + 1
-        low = tl.maximum(needed - K, 0)
-        high = tl.minimum(needed, K)
-        # Largest number of left-list entries that can occupy the prefix.
-        # Ties use global ID, matching _sort_candidate_pairs exactly.
-        for _ in range(LOG_BLOCK + 1):
-            middle = (low + high + 1) // 2
-            from_right = needed - middle
-            left_id, left_score = _load_packed_candidate(packed, left + (middle - 1) * 2, middle > 0)
-            right_id, right_score = _load_packed_candidate(
-                packed, right + from_right * 2, right_exists & (from_right < K)
-            )
-            left_before_right = (left_score > right_score) | (
-                (left_score == right_score) & (left_id <= right_id)
-            )
-            accepted = (middle == 0) | (from_right == K) | left_before_right
-            searching = low < high
-            low = tl.where(searching & accepted, middle, low)
-            high = tl.where(searching & ~accepted, middle - 1, high)
-        from_left = low
-        from_right = needed - from_left
-        left_id, left_score = _load_packed_candidate(packed, left + (from_left - 1) * 2, from_left > 0)
-        right_id, right_score = _load_packed_candidate(
-            packed, right + (from_right - 1) * 2, right_exists & (from_right > 0)
-        )
-        left_before_right = (left_score > right_score) | (
-            (left_score == right_score) & (left_id <= right_id)
-        )
-        choose_left = (from_right == 0) | ((from_left > 0) & ~left_before_right)
-        selected_id = tl.where(choose_left, left_id, right_id)
-        selected_score = tl.where(choose_left, left_score, right_score)
-        if FINAL:
-            selected = _finalize_candidates(
-                selected_id, selected_score, col, K, block, OWNER_WORLD, RANK, INTERLEAVE
-            )
-            tl.store(result + row * K + col, selected, col < K)
-        else:
-            destination = (pair * ROWS + row) * (2 * K) + col * 2
-            valid = tl.abs(selected_score) < float("inf")
-            tl.store(result + destination, tl.where(valid, selected_id, -1).to(tl.int32), col < K)
-            tl.store(result + destination + 1, selected_score.to(tl.int32, bitcast=True), col < K)
-
-
 def select_local_candidates(indices, scores, world_size: int, rank: int, interleave: int, *, out=None):
     """Fuse final score masking, local remap and stable compaction on A5."""
     output = torch.empty_like(indices, dtype=torch.int32) if out is None else out
@@ -461,7 +388,7 @@ def merge_packed_candidates(
         from vllm_ascend import envs
 
         algorithm = envs.VLLM_ASCEND_DCP_MERGE_ALGORITHM
-    if algorithm not in {"baseline", "grouped", "merge_path"}:
+    if algorithm not in {"baseline", "grouped"}:
         raise ValueError(f"Unknown DCP merge algorithm: {algorithm}")
     local_k = packed.shape[1]
     owner_world = world_size
@@ -474,30 +401,6 @@ def merge_packed_candidates(
         init_device_properties_triton()
         programs = min(rows, get_vectorcore_num())
         block = triton.next_power_of_2(topk)
-        if algorithm == "merge_path" and presorted and local_k == topk and world_size > 1:
-            remaining = world_size
-            while remaining > 1:
-                pairs = triton.cdiv(remaining, 2)
-                final = pairs == 1
-                merged = (
-                    output
-                    if final
-                    else torch.empty((pairs * rows, topk, 2), dtype=torch.int32, device=packed.device)
-                )
-                _merge_sorted_pairs[(programs, pairs)](
-                    packed,
-                    merged,
-                    rows,
-                    topk,
-                    remaining,
-                    owner_world,
-                    -1 if local_rank is None else local_rank,
-                    interleave,
-                    block.bit_length() - 1,
-                    final,
-                )
-                packed, remaining = merged, pairs
-            return output
         if algorithm == "grouped" and world_size > MERGE_GROUP_RANKS:
             groups = triton.cdiv(world_size, MERGE_GROUP_RANKS)
             grouped = torch.empty((groups * rows, topk, 2), dtype=torch.int32, device=packed.device)

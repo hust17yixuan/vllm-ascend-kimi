@@ -9,7 +9,7 @@ from test_dcp_kernels_cpu import Pointer, load_kernels
 
 @pytest.mark.parametrize("world", [1, 2, 3, 4, 8, 16])
 @pytest.mark.parametrize("rows,k", [(1, 8), (3, 16), (1, 2048)])
-def test_grouped_and_merge_path_match_exact_topk(world, rows, k):
+def test_grouped_matches_exact_topk(world, rows, k):
     tl, kernels = load_kernels(
         "vllm_ascend/ops/triton/sharded_indexer.py",
         (
@@ -17,8 +17,6 @@ def test_grouped_and_merge_path_match_exact_topk(world, rows, k):
             "_finalize_candidates",
             "_merge_candidates",
             "_merge_candidate_groups",
-            "_load_packed_candidate",
-            "_merge_sorted_pairs",
         ),
     )
     rng = np.random.default_rng(20261031)
@@ -59,20 +57,3 @@ def test_grouped_and_merge_path_match_exact_topk(world, rows, k):
             Pointer(grouped), Pointer(grouped_output), rows, k, k, groups, -1, 1, log_k, True, world
         )
     np.testing.assert_array_equal(grouped_output, expected)
-
-    current = packed
-    remaining = world
-    while remaining > 1:
-        pairs = (remaining + 1) // 2
-        final = pairs == 1
-        result = np.empty((rows, k), dtype=np.int32) if final else np.empty((pairs * rows, k, 2), dtype=np.int32)
-        tl.grid = (rows, pairs)
-        for pair in range(pairs):
-            for row in range(rows):
-                tl.pid = (row, pair)
-                kernels["_merge_sorted_pairs"](
-                    Pointer(current), Pointer(result), rows, k, remaining, world, -1, 1, log_k, final
-                )
-        current, remaining = result, pairs
-    if world > 1:
-        np.testing.assert_array_equal(current, expected)
