@@ -145,6 +145,17 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # Planner ownership only; physical page geometry is unchanged.
     is_dspark_draft: bool = False
 
+    # AttentionGroup replaces block_size with the kernel size for builders.
+    # Keep the manager page size for DCP table expansion and address mapping.
+    block_table_block_size: int | None = None
+
+    def copy_with_new_block_size(self, block_size: int) -> Self:
+        return replace(
+            self,
+            block_size=block_size,
+            block_table_block_size=self.block_table_block_size or self.block_size,
+        )
+
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether the SFA main cache is stored in one packed tensor."""
@@ -241,6 +252,15 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_sparse_li_c4: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
+
+    block_table_block_size: int | None = None
+
+    def copy_with_new_block_size(self, block_size: int) -> Self:
+        return replace(
+            self,
+            block_size=block_size,
+            block_table_block_size=self.block_table_block_size or self.block_size,
+        )
 
     @property
     def state_content_size_bytes(self) -> int:
