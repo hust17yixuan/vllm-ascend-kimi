@@ -84,6 +84,27 @@ def test_prefill_metadata_is_explicit(metadata, expected):
     assert adapter.is_pure_prefill(metadata) is expected
 
 
+@pytest.mark.parametrize(
+    "cache,expected",
+    [
+        (SimpleNamespace(num_actual_tokens=16, num_decode_tokens=0), True),
+        (SimpleNamespace(num_actual_tokens=16, num_decode_tokens=1), False),
+        (SimpleNamespace(num_actual_tokens=0, num_decode_tokens=0), False),
+        (SimpleNamespace(num_actual_tokens=True, num_decode_tokens=0), False),
+        (SimpleNamespace(num_actual_tokens=16), False),
+        (SimpleNamespace(num_actual_tokens=torch.tensor(16), num_decode_tokens=0), False),
+        (SimpleNamespace(num_actual_tokens=16, num_decode_tokens=0, num_prefills=1), False),
+        (SimpleNamespace(num_actual_tokens=16, num_decode_tokens=0, spec_sequence_masks=object()), False),
+    ],
+)
+def test_hybrid_cache_metadata_requires_primary_prefill(cache, expected):
+    primary = SimpleNamespace(num_prefills=2, num_decodes=0)
+    assert adapter.is_pure_prefill({"attention": primary, "indexer_cache": cache}) is expected
+    assert not adapter.is_pure_prefill({"indexer_cache": cache})
+    primary.num_decodes = 1
+    assert not adapter.is_pure_prefill({"attention": primary, "indexer_cache": cache})
+
+
 def test_optional_dependency_errors_are_actionable(monkeypatch):
     monkeypatch.setattr(adapter, "import_module", Mock(side_effect=ImportError("missing")))
     with pytest.raises(RuntimeError, match="requires DeepGEMM-Ascend"):

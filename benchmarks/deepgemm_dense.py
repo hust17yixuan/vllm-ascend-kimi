@@ -9,6 +9,7 @@ operator benchmark; serving TTFT and model accuracy require separate runs.
 import argparse
 import json
 import statistics
+from importlib import import_module
 from time import perf_counter
 
 import torch
@@ -63,8 +64,8 @@ def run_case(m: int, n: int, k: int, scale_alg: int, warmup: int, repeats: int) 
             group_sizes=[1, 1, 32],
         )
 
-    def native_gmm():
-        qx, sx = quantize()
+    def native_gmm(inputs=None):
+        qx, sx = quantize() if inputs is None else inputs
         return torch_npu.npu_grouped_matmul(
             x=[qx],
             weight=[weight_gmm],
@@ -78,18 +79,23 @@ def run_case(m: int, n: int, k: int, scale_alg: int, warmup: int, repeats: int) 
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         )[0]
 
-    def candidate():
-        qx, sx = quantize()
+    def candidate(inputs=None):
+        qx, sx = quantize() if inputs is None else inputs
         result = backend.try_apply(qx, sx, weight_nd, scale_nd, torch.bfloat16)
         if result is None:
             raise RuntimeError("Benchmark shape unexpectedly fell back")
         return result
 
+    # Fused RMSNorm/quantization and PreparedLinearInput callers already own
+    # the quantized activation. Time that contract separately.
+    prepared = quantize()
     paths = {
         "native_nz_qmm": lambda: native(weight_nz),
         "native_nz_gmm": native_gmm,
         "native_nd_qmm": lambda: native(weight_nd),
         "deepgemm_adapter": candidate,
+        "native_nz_gmm_prepared": lambda: native_gmm(prepared),
+        "deepgemm_prepared": lambda: candidate(prepared),
     }
     reference = paths["native_nz_qmm"]().float()
     results = {}
@@ -109,11 +115,32 @@ def main():
     parser.add_argument("--scale-alg", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=20)
+    parser.add_argument("--num-cores", type=int, help="DeepGEMM AIC count; defaults to the device's Cube core count")
     args = parser.parse_args()
     if min(args.tokens) <= 0 or args.warmup < 1 or args.repeats < 1:
         parser.error("tokens, warmup and repeats must be positive")
     if not is_950():
         raise RuntimeError("This benchmark requires Ascend 950")
+    # DeepJIT queries the current ACL device. Initialize it before querying
+    # the limit; torch's generic multiprocessor count can refer to AIV cores.
+    torch.npu.set_device(0)
+    deep_gemm = import_module("deep_gemm")
+    default_cores = deep_gemm.get_num_sms()
+    if args.num_cores is not None:
+        if not 1 <= args.num_cores <= default_cores:
+            parser.error(f"num-cores must be between 1 and {default_cores}")
+        deep_gemm.set_num_sms(args.num_cores)
+    print(
+        json.dumps(
+            {
+                "kind": "device",
+                "properties": str(torch.npu.get_device_properties(0)),
+                "default_cube_cores": default_cores,
+                "deepgemm_cores": deep_gemm.get_num_sms(),
+            }
+        ),
+        flush=True,
+    )
     torch.manual_seed(0)
     for n, k in ((4608, 7168), (2112, 7168), (3584, 7168), (7168, 3584)):
         for m in args.tokens:

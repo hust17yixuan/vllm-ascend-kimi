@@ -29,17 +29,30 @@ def pack_mx_scale(scale: torch.Tensor) -> torch.Tensor:
 
 
 def is_pure_prefill(metadata: object) -> bool:
-    """Require explicit host metadata; dummy, mixed and decode batches fall back."""
+    """Require primary attention evidence and reject decode in every entry.
+
+    Hybrid Kimi batches also contain cache-only indexer metadata. Those
+    entries report token counts, not prefill/decode request counts, and cannot
+    establish prefill by themselves. Read host scalars only; no tensor sync.
+    """
     if not isinstance(metadata, dict) or not metadata:
         return False
+    has_primary_prefill = False
     for item in metadata.values():
-        prefills = getattr(item, "num_prefills", None)
-        decodes = getattr(item, "num_decodes", None)
-        if type(prefills) is not int or type(decodes) is not int or prefills <= 0 or decodes != 0:
-            return False
         if getattr(item, "spec_sequence_masks", None) is not None:
             return False
-    return True
+        prefills = getattr(item, "num_prefills", None)
+        decodes = getattr(item, "num_decodes", None)
+        if prefills is None and decodes is None:
+            tokens = getattr(item, "num_actual_tokens", None)
+            decode_tokens = getattr(item, "num_decode_tokens", None)
+            if type(tokens) is not int or type(decode_tokens) is not int or tokens <= 0 or decode_tokens != 0:
+                return False
+        else:
+            if type(prefills) is not int or type(decodes) is not int or prefills <= 0 or decodes != 0:
+                return False
+            has_primary_prefill = True
+    return has_primary_prefill
 
 
 class DeepGemmMXFP8:

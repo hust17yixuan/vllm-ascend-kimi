@@ -9,6 +9,7 @@ import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.deepgemm import DeepGemmMXFP8
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as qmm
@@ -25,9 +26,22 @@ def test_dense_projection_reload_and_graph_fallback(monkeypatch, m, n, k):
     scheme.group_size = 32
     scheme.dynamic_mx_quant_scale_alg = 0
     monkeypatch.setattr(qmm, "get_ascend_config", lambda: SimpleNamespace(kimi_prefill_gemm_backend="deepgemm"))
+    # Real hybrid metadata includes an indexer cache without request counts.
+    empty_ids = torch.empty(0, dtype=torch.int64)
+    empty_rope = torch.empty(0)
+    indexer_metadata = AscendSFAIndexerMetadata(
+        num_actual_tokens=m,
+        slot_mapping=empty_ids,
+        seq_lens=empty_ids,
+        cum_query_lens=empty_ids,
+        block_table=empty_ids,
+        sin=empty_rope,
+        cos=empty_rope,
+        num_decode_tokens=0,
+    )
     context = SimpleNamespace(
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
-        attn_metadata={"layer": SimpleNamespace(num_prefills=1, num_decodes=0)},
+        attn_metadata={"layer": SimpleNamespace(num_prefills=1, num_decodes=0), "indexer_cache": indexer_metadata},
     )
     monkeypatch.setattr(qmm, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(qmm, "get_forward_context", lambda: context)

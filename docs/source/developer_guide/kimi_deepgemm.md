@@ -65,8 +65,10 @@ nor scale views can become stale in an adapter cache.
 At runtime, the backend requires all of the following:
 
 - A nonempty 2-D FP8 activation, matching MX32 scales, BF16 output, and no bias.
-- Explicit attention metadata showing prefill requests and zero decode
-  requests in every metadata entry, with no speculative sequence masks.
+- Explicit primary attention metadata showing prefill requests and zero
+  decode requests. Cache-only indexer entries instead require positive token
+  counts and zero decode tokens; they cannot establish prefill alone. Every
+  entry must satisfy one of these contracts, with no speculative sequence masks.
 - No Dynamo compilation, no graph runtime mode, and no active NPU stream
   capture. The compilation guard precedes the NPU capture query, including
   MRV2 capture whose runtime mode can be `NONE`.
@@ -127,14 +129,25 @@ On an otherwise idle Ascend 950 with the pinned dependency:
 
 ```bash
 pytest -q tests/e2e/pull_request/one_card/test_deepgemm_dense.py
-python benchmarks/deepgemm_dense.py --scale-alg 0 > deepgemm_dense.jsonl
+python benchmarks/deepgemm_dense.py --scale-alg 0 --num-cores 32 > deepgemm_dense.jsonl
 ```
 
 Repeat with the deployment's actual scale algorithm. The benchmark includes
 quantization and scale-layout overhead, checks normalized RMSE against native
 NZ QMM, warms JIT before timing, and emits median device and synchronized wall
 time for production NZ QMM, single-group NZ GMM, native ND QMM, and DeepGEMM.
+The additional `*_prepared` paths reuse the quantized activation to model
+fused RMSNorm/quantization and `PreparedLinearInput` callers; compare these
+against one another, separately from the paths that include quantization.
 Absolute kernel timing alone cannot establish a serving benefit.
+
+`--num-cores` controls only this standalone benchmark. Omit it to use the
+Cube core count reported by DeepGEMM, and compare 8/16/24/32 on a 32-AIC
+device. The generic PyTorch multiprocessor property may describe AIV cores;
+it is not the GEMM AIC limit. Initialize the current NPU before querying the
+DeepJIT device. The serving adapter does not change global core limits.
+Benchmark NZ GMM includes the per-call group-list allocation used by the
+production path; preallocating that tensor changes the host-cost comparison.
 
 Before promoting the backend, run paired native/candidate K3.1 model accuracy
 and TTFT comparisons with identical weights, TP/PCP, input lengths, batch and
