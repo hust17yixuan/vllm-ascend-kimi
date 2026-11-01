@@ -80,7 +80,8 @@ def _make_builder(
     vllm_config.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(index_topk=2048),
         hf_config=SimpleNamespace(),
-        max_model_len=1024,
+        # DCP fixtures below provide two 128-token columns per rank.
+        max_model_len=512,
     )
     vllm_config.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
