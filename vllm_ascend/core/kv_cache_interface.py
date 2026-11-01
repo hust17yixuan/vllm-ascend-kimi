@@ -142,6 +142,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # stride. vLLM main removed this field from AttentionSpec, but it remains
     # part of the Ascend runner/backend contract.
     indexes_kv_by_block_stride: bool = False
+    # Planner ownership only; physical page geometry is unchanged.
+    is_dspark_draft: bool = False
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
@@ -188,6 +190,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.alignment,
                 get_kv_cache_compression_ratio(spec),
                 spec.indexes_kv_by_block_stride,
+                spec.is_dspark_draft,
             )
             for spec in specs
         }
@@ -210,6 +213,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             cache_sparse_sfa_turboquant=first_spec.cache_sparse_sfa_turboquant,
             store_on_host=first_spec.store_on_host,
             indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
+            is_dspark_draft=first_spec.is_dspark_draft,
         )
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
@@ -239,17 +243,22 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     sfa_dcp_replicated_indexer_size: int = 1
 
     @property
+    def state_content_size_bytes(self) -> int:
+        # The V2 layout planner derives strides from stored row bytes. Include
+        # replicated K/scale regions so its descriptors cover the full page;
+        # the indexer reshape still exposes component-major K/scale views.
+        return self.sfa_dcp_replicated_indexer_size * (
+            self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
+        )
+
+    @property
     def page_size_bytes(self) -> int:
         return self.real_page_size_bytes
 
     @property
     def real_page_size_bytes(self) -> int:
         num_heads_per_page = self.block_size * self.num_kv_heads
-        return (
-            self.sfa_dcp_replicated_indexer_size
-            * num_heads_per_page
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+        return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:

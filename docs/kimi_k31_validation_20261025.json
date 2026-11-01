@@ -1,0 +1,701 @@
+{
+  "date": "2026-10-25",
+  "timezone": "Asia/Shanghai",
+  "status": "passed_for_declared_scope",
+  "base_pr_head": "1a83cc1732b73f90795015b4b27ddcab31ab7f31",
+  "upstream_vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+  "weight_metadata_sha256": "e83d2814040825a184ef2cbcde63624ca51de44b60ce518f3d54c6231c059a62",
+  "unit_tests": {
+    "passed": 227
+  },
+  "native_qli": {
+    "numerical_cases": 7,
+    "meta": "passed",
+    "graph_replay": "passed"
+  },
+  "merge": {
+    "eager_graph_rows": 16,
+    "ownership_cases": 104,
+    "changed_score_graph_replay": "passed"
+  },
+  "pd_long_matrix": {
+    "correct": 48,
+    "total": 48
+  },
+  "p_prefix": {
+    "phase": "passed",
+    "run": "/home/wyx/k31_pd_1025/eval/results/local-kv-P-prefix-granularity-c16-20261025T193749",
+    "match_unit_tokens": 1536,
+    "pd_engine_prompt_crop": 1,
+    "identical_replay_formula": {
+      "P-only": "1536 * floor((API_prompt_tokens - 1) / 1536)",
+      "PD": "1536 * floor((API_prompt_tokens - 2) / 1536)"
+    },
+    "measurement": "Prometheus prefix_cache_hits_total deltas; API usage prompt_tokens includes the token cropped before the P scheduler. Rates use P engine prompt tokens.",
+    "boundary_requests": 58,
+    "boundary_passed": 58,
+    "concurrent_requests": 64,
+    "concurrent_correct": 64,
+    "peak_logical_clients": 16,
+    "elapsed_seconds": 196.467,
+    "hot_boundary_rows": [
+      {
+        "protocol": "PD",
+        "prompt_tokens": 767,
+        "engine_prompt_tokens": 766,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 768,
+        "engine_prompt_tokens": 767,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 769,
+        "engine_prompt_tokens": 768,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 1535,
+        "engine_prompt_tokens": 1534,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 1536,
+        "engine_prompt_tokens": 1535,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 1537,
+        "engine_prompt_tokens": 1536,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 2303,
+        "engine_prompt_tokens": 2302,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 2304,
+        "engine_prompt_tokens": 2303,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 2305,
+        "engine_prompt_tokens": 2304,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 3071,
+        "engine_prompt_tokens": 3070,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 3072,
+        "engine_prompt_tokens": 3071,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 3073,
+        "engine_prompt_tokens": 3072,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 4048,
+        "engine_prompt_tokens": 4047,
+        "hit_tokens": 3072.0,
+        "expected_hit_tokens": 3072,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 6143,
+        "engine_prompt_tokens": 6142,
+        "hit_tokens": 4608.0,
+        "expected_hit_tokens": 4608,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 6144,
+        "engine_prompt_tokens": 6143,
+        "hit_tokens": 4608.0,
+        "expected_hit_tokens": 4608,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 6145,
+        "engine_prompt_tokens": 6144,
+        "hit_tokens": 4608.0,
+        "expected_hit_tokens": 4608,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 12287,
+        "engine_prompt_tokens": 12286,
+        "hit_tokens": 10752.0,
+        "expected_hit_tokens": 10752,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 12288,
+        "engine_prompt_tokens": 12287,
+        "hit_tokens": 10752.0,
+        "expected_hit_tokens": 10752,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 12289,
+        "engine_prompt_tokens": 12288,
+        "hit_tokens": 10752.0,
+        "expected_hit_tokens": 10752,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "PD",
+        "prompt_tokens": 16067,
+        "engine_prompt_tokens": 16066,
+        "hit_tokens": 15360.0,
+        "expected_hit_tokens": 15360,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 1535,
+        "engine_prompt_tokens": 1535,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 1536,
+        "engine_prompt_tokens": 1536,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 1537,
+        "engine_prompt_tokens": 1537,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 3071,
+        "engine_prompt_tokens": 3071,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 3072,
+        "engine_prompt_tokens": 3072,
+        "hit_tokens": 1536.0,
+        "expected_hit_tokens": 1536,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 3073,
+        "engine_prompt_tokens": 3073,
+        "hit_tokens": 3072.0,
+        "expected_hit_tokens": 3072,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 6143,
+        "engine_prompt_tokens": 6143,
+        "hit_tokens": 4608.0,
+        "expected_hit_tokens": 4608,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 6144,
+        "engine_prompt_tokens": 6144,
+        "hit_tokens": 4608.0,
+        "expected_hit_tokens": 4608,
+        "granularity_correct": true
+      },
+      {
+        "protocol": "P-only",
+        "prompt_tokens": 6145,
+        "engine_prompt_tokens": 6145,
+        "hit_tokens": 6144.0,
+        "expected_hit_tokens": 6144,
+        "granularity_correct": true
+      }
+    ],
+    "concurrent_phases": [
+      {
+        "phase": "cold",
+        "requests": 16,
+        "correct": 16,
+        "prompt_tokens": 65104,
+        "engine_prompt_tokens": 65088,
+        "hit_tokens": 0.0,
+        "expected_hit_tokens": 0,
+        "hit_rate": 0.0,
+        "api_prompt_hit_rate": 0.0,
+        "granularity_correct": true,
+        "common_prefix_lengths": []
+      },
+      {
+        "phase": "hot",
+        "requests": 16,
+        "correct": 16,
+        "prompt_tokens": 65104,
+        "engine_prompt_tokens": 65088,
+        "hit_tokens": 49152.0,
+        "expected_hit_tokens": 49152,
+        "hit_rate": 0.7551622418879056,
+        "api_prompt_hit_rate": 0.7549766527402311,
+        "granularity_correct": true,
+        "common_prefix_lengths": []
+      },
+      {
+        "phase": "repeat",
+        "requests": 16,
+        "correct": 16,
+        "prompt_tokens": 65104,
+        "engine_prompt_tokens": 65088,
+        "hit_tokens": 49152.0,
+        "expected_hit_tokens": 49152,
+        "hit_rate": 0.7551622418879056,
+        "api_prompt_hit_rate": 0.7549766527402311,
+        "granularity_correct": true,
+        "common_prefix_lengths": []
+      },
+      {
+        "phase": "branch",
+        "requests": 16,
+        "correct": 16,
+        "prompt_tokens": 65328,
+        "engine_prompt_tokens": 65312,
+        "hit_tokens": 49152.0,
+        "expected_hit_tokens": 49152,
+        "hit_rate": 0.7525722684958354,
+        "api_prompt_hit_rate": 0.7523879500367376,
+        "granularity_correct": true,
+        "common_prefix_lengths": [
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055,
+          4055
+        ]
+      }
+    ],
+    "producer_fix": {
+      "installed_at": 1792927653.4018884,
+      "relative": "vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py",
+      "source_sha256": "2e9ba53c1114af3488849a85a5fa49c0950c38da280f46e17e5201bddac93ddf",
+      "previous_sha256": "b152fab592743ca26cb45d01f6ad58299ff189c160d93d1335f2052b08622620",
+      "rollback": "/home/wyx/k31_pd_1025/p-prefix-fix/rollback/vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py",
+      "tests": "227 passed (includes 22 split regression tests)",
+      "scope": "P producer aligned prompt resend checkpoint; no operator or weight changes"
+    },
+    "prior_oracle_correction": "The first diagnostic used API token length directly. 1537 API tokens in PD leave 1536 scheduler tokens and legitimately have zero reuse. First hot replays at API lengths 3073/6145/12289 were real misses, fixed by materializing the preceding state checkpoint.",
+    "D_short_local_hits": "Not an acceptance gate per user; PD output correctness remains checked.",
+    "validation_passed": true,
+    "change_commit": "31c2c48c3eb5fe9eef1aa25f423d2a3b47a3ecc1",
+    "source_overlay_package": "/mnt/share/z00951268/k31_local_kv_candidate_20261025/p-prefix-fix-31c2c48c3/manifest.json"
+  },
+  "gpqa": {
+    "expected_questions": 198,
+    "evaluated": 198,
+    "raw_responses": 198,
+    "correct": 186,
+    "accuracy_percent_over_all_198": 93.93939393939394,
+    "aisbench_accuracy_percent": 93.93939393939394,
+    "invalid_answer_count": 0,
+    "truncated_count": 0,
+    "finish_reason_counts": {
+      "stop": 198
+    },
+    "with_reasoning_count": 198,
+    "completion_tokens": {
+      "total": 1318542,
+      "mean": 6659.30303030303,
+      "max": 73761
+    },
+    "dp_success_counts": {
+      "D0": 50,
+      "D1": 52,
+      "D2": 49,
+      "D3": 47
+    },
+    "peak_client_concurrency": 16,
+    "maximum_prompt_tokens": 2851,
+    "all_questions_complete": true,
+    "validation_passed": true,
+    "incorrect_items": [
+      {
+        "index_0based": 17,
+        "prediction": "D",
+        "reference": "C",
+        "completion_tokens": 904,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 32,
+        "prediction": "C",
+        "reference": "D",
+        "completion_tokens": 51684,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 42,
+        "prediction": "C",
+        "reference": "B",
+        "completion_tokens": 1078,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 69,
+        "prediction": "A",
+        "reference": "C",
+        "completion_tokens": 13256,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 76,
+        "prediction": "A",
+        "reference": "D",
+        "completion_tokens": 31308,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 89,
+        "prediction": "A",
+        "reference": "C",
+        "completion_tokens": 20178,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 106,
+        "prediction": "D",
+        "reference": "B",
+        "completion_tokens": 380,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 145,
+        "prediction": "B",
+        "reference": "C",
+        "completion_tokens": 55323,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 147,
+        "prediction": "B",
+        "reference": "A",
+        "completion_tokens": 30048,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 157,
+        "prediction": "B",
+        "reference": "C",
+        "completion_tokens": 4488,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 160,
+        "prediction": "A",
+        "reference": "D",
+        "completion_tokens": 4828,
+        "finish_reason": "stop"
+      },
+      {
+        "index_0based": 167,
+        "prediction": "D",
+        "reference": "A",
+        "completion_tokens": 1146,
+        "finish_reason": "stop"
+      }
+    ],
+    "parameters": {
+      "reasoning_effort": "max",
+      "thinking": true,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "seed": 0,
+      "max_tokens": 131072,
+      "batch_size": 16,
+      "retry_total_attempts": 1
+    },
+    "dataset_sha256": "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305",
+    "aisbench_revision": "9c2e0dc8ec9be88e38ce11ab7dc48f82a3874362",
+    "maintenance_pause_seconds": 744.4068732261658
+  },
+  "limitations": [
+    "D short local prefix hits excluded from acceptance by explicit user steering; transfer correctness remains covered.",
+    "This is not a performance comparison: GPQA traffic overlapped diagnostics and producer maintenance.",
+    "No full baseline GPQA result is available for an accuracy regression claim.",
+    "A3, other deployment topologies, multimodal and speculative feature combinations are outside this inherited local-KV/QLI validation run."
+  ],
+  "published_source_files": [
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.cpp",
+      "published_lf_sha256": "721315f0b39cb5f2d74459507c4d803181efebfef0953b34b96c758eabbcdd04",
+      "tested_lf_sha256": "721315f0b39cb5f2d74459507c4d803181efebfef0953b34b96c758eabbcdd04"
+    },
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.h",
+      "published_lf_sha256": "e07f85120a193a13b361425a7016e196d862d7d124b16de95a0e05fb618acdc6",
+      "tested_lf_sha256": "e07f85120a193a13b361425a7016e196d862d7d124b16de95a0e05fb618acdc6"
+    },
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch35/quant_lightning_indexer_v2_common_arch35.h",
+      "published_lf_sha256": "3547e5305f580c82db10ef705c61148cffa5a3f42ee53d8f582c40e9c5eb1e62",
+      "tested_lf_sha256": "3547e5305f580c82db10ef705c61148cffa5a3f42ee53d8f582c40e9c5eb1e62"
+    },
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch35/quant_lightning_indexer_v2_kernel_arch35.h",
+      "published_lf_sha256": "3c40b99383f9cb19043f2cbf358f834392d200ae3da13b1326480d5eefae2b9b",
+      "tested_lf_sha256": "3c40b99383f9cb19043f2cbf358f834392d200ae3da13b1326480d5eefae2b9b"
+    },
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/op_kernel/arch35/quant_lightning_indexer_v2_service_vector_arch35.h",
+      "published_lf_sha256": "31ebdf886f44b16d2cd7613341073514bcd6c8359df717b2efd22c9669d34e89",
+      "tested_lf_sha256": "31ebdf886f44b16d2cd7613341073514bcd6c8359df717b2efd22c9669d34e89"
+    },
+    {
+      "path": "csrc/attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h",
+      "published_lf_sha256": "bf009b2d67798ed8a820e336bd502f4644f00e2a1688006f2dd0a980c638f045",
+      "tested_lf_sha256": "bf009b2d67798ed8a820e336bd502f4644f00e2a1688006f2dd0a980c638f045"
+    },
+    {
+      "path": "csrc/torch_binding.cpp",
+      "published_lf_sha256": "437c64dfe2e052b4c33328109c04c4b92c03b0c0ca06b28cea2ab651e54bf16e",
+      "tested_lf_sha256": "437c64dfe2e052b4c33328109c04c4b92c03b0c0ca06b28cea2ab651e54bf16e"
+    },
+    {
+      "path": "tests/ut/attention/test_sharded_indexer.py",
+      "published_lf_sha256": "da38c740ee353252ec26512201c4788ab7dfd6603f4923d5c8e45b1f8c3cdffa",
+      "tested_lf_sha256": "48ede136d9e81a2acd3193d51b0a1de469c60ce82476f4d0c501f2aad1edfa31",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "491d1d82ee8fad0416b4d82d6db991b77c56d536658afa4da85d7b384a0f290b"
+    },
+    {
+      "path": "tests/ut/core/test_paired_sfa_cache.py",
+      "published_lf_sha256": "7f4a7b6ef9c3fa3b834db8f6e522e93416d715c042663a4574010a687419bda1",
+      "tested_lf_sha256": "c345d6a2a2439e54a9e884ff3d2759051df5434c1276fdfe4e7de72ca2da1b6a",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "f2ffa20a874e9b74d44d7e084b152d5fb66015cfb6d16034ee9586a6bb4dc10d"
+    },
+    {
+      "path": "tests/ut/kv_offload/mooncake_v2/test_pull_worker.py",
+      "published_lf_sha256": "b00f0b031afadeb30a41fed82ec2259cc39e3177c3390b9f054b4c3177b77850",
+      "tested_lf_sha256": "e393996ad55efaccfb7ae35ea57c7545384a98a8c2dbd48f81fea8d2d2050390",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "3bc6c25e99e1f386a8f35fd7ab2538aceb8b20bc2b6ee63a91b86ee68a915702"
+    },
+    {
+      "path": "tests/ut/ops/test_quant_lightning_indexer_local_candidates.py",
+      "published_lf_sha256": "8f07507a1f45516cec9394d1249884f85f4ebde4f2de015a2d55faed8e4f0a36",
+      "tested_lf_sha256": "1a13b70bcddb49ecd56d0a42f491a91832dc8e12cd026c2df64602b044752c75",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "a5329597f915b97dd82cbe51207258fccc8977cc6701a3bb8cbff8d5a99aa8e5"
+    },
+    {
+      "path": "tests/ut/patch/platform/test_mamba_prefix_admission.py",
+      "published_lf_sha256": "d6c656c397f88de641d8457da30345d7ab70fe033bfea37e35796c8548aaf03b",
+      "tested_lf_sha256": "99db662ef4daee156df76d9055c55a3a5754ae6ca8a6b9c2fc9c1e356cb9decc",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "f1f5cb88ae044533a09ad2cca51b782a905e366d7735177846ee37be15ce0736"
+    },
+    {
+      "path": "tests/ut/patch/platform/test_patch_mamba_block_aligned_split.py",
+      "published_lf_sha256": "35183f0a3a4dc5ca2112698d111c9230574afc6bffc57a235e4791c47e82dee4",
+      "tested_lf_sha256": "35183f0a3a4dc5ca2112698d111c9230574afc6bffc57a235e4791c47e82dee4",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "d672c04f0bbbf65ddf61dd47c670a287cb7a751449f5c59276b3e7bda164869f"
+    },
+    {
+      "path": "tests/ut/worker/test_kv_cache_block_copy.py",
+      "published_lf_sha256": "5d2d1c18cdc8e3b6b5eaa7a0b627e1257a069b2b0069d4932c74bf7b6ca73bef",
+      "tested_lf_sha256": "5d2d1c18cdc8e3b6b5eaa7a0b627e1257a069b2b0069d4932c74bf7b6ca73bef",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "65b64fa9633e9eecce0b511385a2814319e278642abd6e84a0cc24857e38b64f"
+    },
+    {
+      "path": "vllm_ascend/attention/context_parallel/sfa_cp.py",
+      "published_lf_sha256": "e454d9cdabf8eb227abe5990c96068d6a92042f99065284eeccdcb383e1c0aa7",
+      "tested_lf_sha256": "64c0d31be9f52ffde6352e48553c10f14b4afcd95b4c12f90a5b2cddf11fc589",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "0158d1a25b2477debc7258f7fe0f1ddea64a8500295478c9e6458fb64001521e"
+    },
+    {
+      "path": "vllm_ascend/attention/context_parallel/sharded_indexer.py",
+      "published_lf_sha256": "1e3c8dcc8eaddfe90014f2a58ada9d9343f05f43df9d4c560c0af1d30c3a174e",
+      "tested_lf_sha256": "1e3c8dcc8eaddfe90014f2a58ada9d9343f05f43df9d4c560c0af1d30c3a174e",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "ae14728da1be7e1bf317412bd8adf34d29aa3d141c4ce2913963a49ce08f70d5"
+    },
+    {
+      "path": "vllm_ascend/attention/indexer.py",
+      "published_lf_sha256": "33e2ccd7357f70ae368195f5f1024cf41c2b0bd245950f1eb7a483a817ba19f4",
+      "tested_lf_sha256": "9c64f539bfed4d2b72df2881c6c928f6b99ce0e5d0719561b2994290de3781ac",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "30cc887f308cf9abdd56d7680c691b950877326971095dd2763d591bd0387330"
+    },
+    {
+      "path": "vllm_ascend/core/paired_sfa_cache.py",
+      "published_lf_sha256": "d9bbb13e96fc4529448ac7560443f14137941a485200ae8c46f16c669b10eb72",
+      "tested_lf_sha256": "6ee502e86b872fe0e1eec34fc97ec5d4e9e43ec4f4556282a73f3df19cc5cf8e",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "09a2233523af5d3bb7f5910add49c33bfaf0833898c227a94fc67b4be7addf52"
+    },
+    {
+      "path": "vllm_ascend/device/device_op.py",
+      "published_lf_sha256": "0a4ebea724707b203ddd7dd14dfbf37a31074724f0ebb851a77f3a47123fb568",
+      "tested_lf_sha256": "0a4ebea724707b203ddd7dd14dfbf37a31074724f0ebb851a77f3a47123fb568",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "0426e0d05e4c1c3b16de9899ed0933e778b50b403b0fb0da90d46a57f198a27d"
+    },
+    {
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py",
+      "published_lf_sha256": "a0d3f9e30774c39fe6257c95797a741cda8b207312cceaa140c2915ccee47383",
+      "tested_lf_sha256": "a0d3f9e30774c39fe6257c95797a741cda8b207312cceaa140c2915ccee47383",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "ac2fd41f737b3f0c54523ed2ec73030c532a65744e6ce9f6c45234a0f0e8a1d7"
+    },
+    {
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/metadata.py",
+      "published_lf_sha256": "a8e9f2719efcd161c7f36f56dab8a62990f688251c5144a0467721aa3feb3d24",
+      "tested_lf_sha256": "a8e9f2719efcd161c7f36f56dab8a62990f688251c5144a0467721aa3feb3d24",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "d994cd9414f5ec1a6e6ffc1b2b4e9543d6a3b6ffecbac07607d05bafef5e5a43"
+    },
+    {
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_scheduler.py",
+      "published_lf_sha256": "ac0e936f5fe0e2f8f5c61de25b617f40e96f5c1096afb072138f032e7f72c8b1",
+      "tested_lf_sha256": "2c09419c5633b0608640731b76f530519c12fedaf2ab018a79543318a43a901d",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "e8c1f5bebdace2e81d3379f2650c103caedbd453de35f948f4eed258dc03e62d"
+    },
+    {
+      "path": "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py",
+      "published_lf_sha256": "9446bba3fcae0108b68994a9f45ae6930bd468ae6a0e980f08d9735a2ed2b5a5",
+      "tested_lf_sha256": "7ccc32a4b05548ecd540b46d7108d57bbaba83ae8af11d417dea27d1e653cffe",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "364acd6bb2fcc53ccb2c1bf47bc88024d8ff114e350cad16998ab091cae7a314"
+    },
+    {
+      "path": "vllm_ascend/patch/platform/patch_kv_cache_coordinator.py",
+      "published_lf_sha256": "abee78a03b3a56dc44368b8fc806adaebb5196bc9b0f45d36f6dfc2b35a36691",
+      "tested_lf_sha256": "49580598852a63885990729354477daf624941076a2c9e449e21816eb30a03aa",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "36cc17e7fa2d35a847c6addd29f11a59a599591c5e976d9403ae5d5dbceaf16d"
+    },
+    {
+      "path": "vllm_ascend/patch/platform/patch_kv_cache_utils.py",
+      "published_lf_sha256": "518fa8971c3b28b07fb8742dc9c110aa1815990cdb44517a9f67bcfb1fc46df4",
+      "tested_lf_sha256": "c1937d5322a430dd3d34a19acd05a1790ad0cfbc85ffa9f4e56e88c0853b490f",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "08db19c6337cee8d7dba7a47918a5f6b5d7b3d2eaa0723dae516404260fe7637"
+    },
+    {
+      "path": "vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py",
+      "published_lf_sha256": "eb06cba084e8f7d09f6a020aad19aa3520ac04d78753ac0299a3f92886ade91f",
+      "tested_lf_sha256": "eb06cba084e8f7d09f6a020aad19aa3520ac04d78753ac0299a3f92886ade91f",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "4a68b3f819630b91d74d8fe024be42ed24fcd40faebdbe5dff24fe69bb600f88"
+    },
+    {
+      "path": "vllm_ascend/patch/platform/patch_mamba_manager.py",
+      "published_lf_sha256": "460fa588711aba9c06d845bfc2b08ad5b14862758ea5dc0aaac32c24ed1e460e",
+      "tested_lf_sha256": "460fa588711aba9c06d845bfc2b08ad5b14862758ea5dc0aaac32c24ed1e460e",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "f9818a9c885ceef6ffdf4030e640ff1dfef2cbfbca302ab9db96e8d8e99b8392"
+    },
+    {
+      "path": "vllm_ascend/utils.py",
+      "published_lf_sha256": "e7d9ea6710b452e891d32ed83f46c3dab1829670b4125ebe7d0a328c50a8b6b7",
+      "tested_lf_sha256": "1f00146b0d3cbb7cfff2c82014335c1488a5ff10a9cd126cf2bd212c615d76ec",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "12e81ecd395c4653a4694f47f8077ceb7571db0a1a3dc8bea41a675d57c99198"
+    },
+    {
+      "path": "vllm_ascend/worker/utils.py",
+      "published_lf_sha256": "96ddec1681dec3e40909b08d67f65b0091b990587a069fc6259de14e6133b13e",
+      "tested_lf_sha256": "e3d9e56e9ea976ec4e9392517db332110be51602b68f30087794dc2ccbf30b42",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "5c5335313c879b85cbbb0130c68df3c8c7381f26677792cfe839d2a9fb9e6abe"
+    },
+    {
+      "path": "vllm_ascend/worker/v2/attn_utils.py",
+      "published_lf_sha256": "ba75a8e2670e675fddfaae9e37b2555055eeeaf7c04ae6d7271729eb78d29aa9",
+      "tested_lf_sha256": "ba75a8e2670e675fddfaae9e37b2555055eeeaf7c04ae6d7271729eb78d29aa9",
+      "ast_equivalent_to_tested_source": true,
+      "ast_sha256": "f8a29404b3231ffd3702a0aa8a21d01425e56667b853fb509d8c45e9d5df4934"
+    }
+  ],
+  "publication_checks": {
+    "ruff_version": "0.14.0",
+    "python_files": 23,
+    "ruff_check": "passed",
+    "ruff_format": "passed",
+    "python_ast_equivalent_to_tested_source": true,
+    "full_format_sh_ci": "Not completed; further format.sh ci work explicitly waived by the user."
+  }
+}

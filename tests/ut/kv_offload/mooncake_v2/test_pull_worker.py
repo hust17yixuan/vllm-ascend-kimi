@@ -234,15 +234,43 @@ def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
     assert physical_ranks == [0, 4, 1, 5, 2, 6, 3, 7]
 
 
-def test_mamba_tp_groups_follow_non_replicated_tp_ratio() -> None:
-    local_smaller = make_thread(tp_size=2, tp_rank=1)
-    assert local_smaller._get_mamba_remote_tp_rank_groups(1, 4) == [[2], [3]]
+@pytest.mark.parametrize("local_pcp", [False, True])
+@pytest.mark.parametrize("remote_pcp", [False, True])
+def test_mamba_tp_groups_follow_non_replicated_tp_ratio(local_pcp: bool, remote_pcp: bool) -> None:
+    local_smaller = make_thread(
+        tp_size=1 if local_pcp else 2,
+        tp_rank=0 if local_pcp else 1,
+        pcp_size=2 if local_pcp else 1,
+        pcp_rank=1 if local_pcp else 0,
+    )
+    assert local_smaller._get_mamba_remote_tp_rank_groups(4 if remote_pcp else 1, 1 if remote_pcp else 4) == [[2], [3]]
 
-    local_larger = make_thread(tp_size=4, tp_rank=3)
-    assert local_larger._get_mamba_remote_tp_rank_groups(1, 2) == [[1]]
+    local_larger = make_thread(
+        tp_size=1 if local_pcp else 4,
+        tp_rank=0 if local_pcp else 3,
+        pcp_size=4 if local_pcp else 1,
+        pcp_rank=3 if local_pcp else 0,
+    )
+    assert local_larger._get_mamba_remote_tp_rank_groups(2 if remote_pcp else 1, 1 if remote_pcp else 2) == [[1]]
 
     with pytest.raises(ValueError, match="integer ratio"):
-        local_larger._get_mamba_remote_tp_rank_groups(1, 3)
+        local_larger._get_mamba_remote_tp_rank_groups(3 if remote_pcp else 1, 1 if remote_pcp else 3)
+
+
+@pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 8), (8, 1), (4, 2), (2, 2), (1, 1)])
+@pytest.mark.parametrize(("remote_tp", "remote_pcp"), [(1, 8), (8, 1), (4, 2), (2, 2), (1, 1)])
+def test_mamba_head_groups_follow_worker_rank(local_tp, local_pcp, remote_tp, remote_pcp) -> None:
+    local_size, remote_size = local_tp * local_pcp, remote_tp * remote_pcp
+    for local_rank in range(local_size):
+        tp_rank, pcp_rank = divmod(local_rank, local_pcp)
+        thread = make_thread(tp_size=local_tp, tp_rank=tp_rank, pcp_size=local_pcp, pcp_rank=pcp_rank)
+        # Select every producer whose global head interval overlaps this consumer.
+        expected = [
+            [rank]
+            for rank in range(remote_size)
+            if rank * local_size < (local_rank + 1) * remote_size and local_rank * remote_size < (rank + 1) * local_size
+        ]
+        assert thread._get_mamba_remote_tp_rank_groups(remote_pcp, remote_tp) == expected
 
 
 def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
@@ -442,6 +470,51 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
     )
 
     assert result == [(3, [10], [20])]
+
+
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize("computed", [0, 1536])
+def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, computed):
+    thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank)
+    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
+    result = thread._compute_group_block_ids(
+        request_id="request",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=1536,
+        remote_block_size=1536,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=list(range(20, 28)),
+        local_num_prompt_tokens=12289,
+        remote_num_prompt_tokens=12288,
+        num_computed_tokens=computed,
+        local_block_size_scale=12,
+        remote_block_size_scale=12,
+        spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
+        selection_index=0,
+        remote_indexer_replication_size=1,
+    )
+    tokens = [t for t in range(computed, 12288, 128) if (t // 768) % 8 == rank]
+    expected_local, expected_remote = [], []
+    for token in tokens:
+        local = (token // 6144) * 768 + token % 768
+        expected_local.append(10 * 12 + local // 128)
+        expected_remote.append((20 + token // 1536) * 12 + (token % 1536) // 128)
+    assert result == ([(0, expected_local, expected_remote)] if tokens else [])
+
+
+def test_explicit_sharded_handshake_does_not_confuse_12_kernel_blocks_with_replicas():
+    thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3)
+    remote = replace(make_pp_metadata(block_size_scales=[[12]]), indexer_replication_sizes=[1])
+    get_groups = MagicMock(return_value=[[0]])
+    thread._get_attention_remote_tp_rank_groups = get_groups
+    thread._get_layer_remote_tp_rank_groups(
+        0, 0, make_sfa_indexer_spec(replication_size=1), remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=1
+    )
+    assert get_groups.call_args.kwargs["local_dcp_size"] == 8
+    assert get_groups.call_args.kwargs["remote_dcp_size"] == 1
 
 
 @pytest.mark.parametrize(
@@ -743,6 +816,71 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
     assert result == [(5, [10, 11], [40, 42])]
 
 
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize("computed", [0, 6144, 12345])
+def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, computed):
+    thread = make_thread(dcp_size=8, dcp_rank=rank)
+    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
+    result = thread._compute_group_block_ids(
+        "request",
+        [[3]],
+        1,
+        0,
+        101376,
+        50688,
+        [10],
+        [10],
+        [20, 21],
+        65537,
+        65536,
+        computed,
+        792,
+        396,
+        make_full_spec(),
+        0,
+    )
+    pairs = dict(zip(result[0][1], result[0][2])) if result else {}
+    # Independent per-token owner/address oracle, including the P page boundary.
+    expected = {}
+    for global_token in range((computed // 128) * 128, 65536, 128):
+        stripe, offset = divmod(global_token, 768)
+        if stripe % 8 != rank:
+            continue
+        local_token = (stripe // 8) * 768 + offset
+        source_page = 20 if global_token < 50688 else 21
+        expected[10 * 792 + local_token // 128] = source_page * 396 + (global_token % 50688) // 128
+    assert pairs == expected
+
+
+def test_pp_transfer_uses_producer_layer_group_and_separates_mapping_cache():
+    thread = make_thread(
+        layer_names=["layer.0", "layer.1"],
+        group_indices=[0, 0],
+        spec_indices=[0, 0],
+        layer_block_sizes=[16, 16],
+        block_size_scales=[[1], [1]],
+        block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
+    )
+    thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
+    remote = replace(
+        make_pp_metadata(layer_names=["layer.0", "layer.1"], layer_block_sizes=[16, 16]), group_indices=[1, 2]
+    )
+    request = make_req_meta(remote=([99], [20], [30]))
+    thread._build_transfer_block_buckets(
+        remote,
+        [(0, 0), (1, 1)],
+        {(0, 0): [[0]], (1, 1): [[0]]},
+        1,
+        1,
+        {"request": request},
+        {},
+    )
+    calls = thread._compute_group_block_ids.call_args_list
+    assert len(calls) == 2
+    assert calls[0].args[8] == [20]
+    assert calls[1].args[8] == [30]
+
+
 def test_transfer_bucket_reuses_block_mapping_for_layers_of_same_spec() -> None:
     thread = make_thread(
         layer_names=["layer.0", "layer.1"],
@@ -897,8 +1035,19 @@ def test_attention_address_generation_handles_partial_head_overlap() -> None:
     assert lengths == [64]
 
 
-def test_mamba_equal_tp_address_generation_transfers_each_cache() -> None:
+@pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 4), (4, 1), (2, 2)])
+@pytest.mark.parametrize(("remote_tp", "remote_pcp"), [(1, 4), (4, 1), (2, 2)])
+@pytest.mark.parametrize("worker_rank", [1, 2, 3])
+def test_mamba_equal_tp_address_generation_transfers_each_cache(
+    local_tp, local_pcp, remote_tp, remote_pcp, worker_rank
+) -> None:
+    tp_rank, pcp_rank = divmod(worker_rank, local_pcp)
+    remote_tp_rank, remote_pcp_rank = divmod(worker_rank, remote_pcp)
     thread = make_thread(
+        tp_size=local_tp,
+        tp_rank=tp_rank,
+        pcp_size=local_pcp,
+        pcp_rank=pcp_rank,
         kv_caches_base_addr=[[1000, 2000]],
         block_shapes=[[(3, 16), (2, 4, 4)]],
         block_strides=[[128, 256]],
@@ -908,7 +1057,13 @@ def test_mamba_equal_tp_address_generation_transfers_each_cache() -> None:
         block_shapes=[[(3, 16), (2, 4, 4)]],
         block_strides=[[128, 256]],
         block_lens=[[96, 128]],
-        tp_base_addrs={0: [[5000, 6000]]},
+        pcp_tp_base_addrs={
+            pcp: {
+                tp: [[5000, 6000]] if tp * remote_pcp + pcp == worker_rank else [[7000, 8000]]
+                for tp in range(remote_tp)
+            }
+            for pcp in range(remote_pcp)
+        },
     )
     src: list[int] = []
     dst: list[int] = []
@@ -916,9 +1071,9 @@ def test_mamba_equal_tp_address_generation_transfers_each_cache() -> None:
 
     thread._append_mamba_transfer_addresses(
         make_mamba_spec(),
-        0,
-        0,
-        1,
+        remote_pcp_rank,
+        remote_tp_rank,
+        remote_tp,
         {(0, 0): [("request", [1], [2])]},
         remote,
         src,
@@ -1354,7 +1509,8 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
     assert lengths == [256, 128, 128, 256, 128, 128]
 
 
-def test_mamba_unequal_tp_slices_conv_projections_and_state() -> None:
+@pytest.mark.parametrize("remote_pcp", [False, True])
+def test_mamba_unequal_tp_slices_conv_projections_and_state(remote_pcp: bool) -> None:
     spec = SimpleNamespace(
         dtypes=(torch.float16, torch.float16),
         mamba_type=MambaAttentionBackendEnum.MAMBA2,
@@ -1371,7 +1527,11 @@ def test_mamba_unequal_tp_slices_conv_projections_and_state() -> None:
         block_shapes=[[(3, 8), (1, 4, 4)]],
         block_strides=[[48, 32]],
         block_lens=[[48, 32]],
-        tp_base_addrs={0: [[5000, 6000]], 1: [[7000, 8000]]},
+        pcp_tp_base_addrs=(
+            {0: {0: [[5000, 6000]]}, 1: {0: [[7000, 8000]]}}
+            if remote_pcp
+            else {0: {0: [[5000, 6000]], 1: [[7000, 8000]]}}
+        ),
     )
     src: list[int] = []
     dst: list[int] = []
@@ -1379,9 +1539,9 @@ def test_mamba_unequal_tp_slices_conv_projections_and_state() -> None:
 
     thread._append_mamba_transfer_addresses(
         spec,  # type: ignore[arg-type]
-        remote_pcp_rank=0,
-        remote_tp_rank=1,
-        remote_tp_size=2,
+        remote_pcp_rank=1 if remote_pcp else 0,
+        remote_tp_rank=0 if remote_pcp else 1,
+        remote_tp_size=1 if remote_pcp else 2,
         transfer_entries_by_layer={(0, 0): [("request", [1], [2])]},
         remote_metadata=remote,
         src_list=src,
@@ -1556,14 +1716,17 @@ def test_register_kv_caches_starts_receiving_thread_only_for_consumer(
         assert worker._recving_thread is None
 
 
-def test_mamba_unequal_tp_slices_into_wider_remote_cache() -> None:
+@pytest.mark.parametrize("local_pcp", [False, True])
+def test_mamba_unequal_tp_slices_into_wider_remote_cache(local_pcp: bool) -> None:
     spec = SimpleNamespace(
         dtypes=(torch.float16, torch.float16),
         mamba_type=MambaAttentionBackendEnum.MAMBA2,
     )
     thread = make_thread(
-        tp_size=2,
-        tp_rank=1,
+        tp_size=1 if local_pcp else 2,
+        tp_rank=0 if local_pcp else 1,
+        pcp_size=2 if local_pcp else 1,
+        pcp_rank=1 if local_pcp else 0,
         kv_caches_base_addr=[[1000, 2000]],
         block_shapes=[[(3, 8), (1, 4, 4)]],
         block_strides=[[48, 32]],
