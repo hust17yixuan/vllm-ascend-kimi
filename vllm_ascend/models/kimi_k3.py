@@ -117,6 +117,7 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
+        self._kimi_dense_gemm_candidate = True
 
     @staticmethod
     def apply_projection(
@@ -173,6 +174,7 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
             # Set before weight loading so fused QKV uses the same NZ GMM
             # layout as the routed projections.
             self.in_proj_qkvgfab._single_group_gmm_nz = True
+            self.in_proj_qkvgfab._kimi_dense_gemm_candidate = True
 
     def _matmul_fused_qkv(
         self,
@@ -679,6 +681,8 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
         )
+        if self.q_lora_rank is not None:
+            self.fused_qkv_a_proj._kimi_dense_gemm_candidate = True
         if config.mla_use_output_gate:
             self.g_proj = ColumnParallelLinear(
                 config.hidden_size,

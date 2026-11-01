@@ -20,13 +20,15 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 import torch_npu
-from vllm.config import get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ops.deepgemm import DeepGemmMXFP8, is_pure_prefill
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
@@ -37,6 +39,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     _should_trans_nz,
     dispose_tensor,
+    is_950,
     maybe_trans_nz,
     maybe_trans_nz_with_scale,
 )
@@ -118,6 +121,28 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         quantized_x, pertoken_scale = self._quantize_input(layer, x)
         return PreparedLinearInput(quantized_x, pertoken_scale, x.dtype)
 
+    @staticmethod
+    def _try_deepgemm(
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        backend = getattr(layer, "_deepgemm_backend", None)
+        # Dynamo must short-circuit before querying stream capture. MRV2 FULL
+        # capture can have runtime mode NONE, so both graph guards are needed.
+        if backend is None or bias is not None or torch.compiler.is_compiling():
+            return None
+        if not is_forward_context_available():
+            return None
+        context = get_forward_context()
+        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return None
+        if torch.npu.is_current_stream_capturing() or not is_pure_prefill(context.attn_metadata):
+            return None
+        return backend.try_apply(x, scale, layer.weight, layer.weight_scale, output_dtype)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -143,6 +168,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 x = x.view(-1, x.shape[-1])
             quantized_x, pertoken_scale = self._quantize_input(layer, x)
             output_dtype = x.dtype
+
+        if len(original_shape) == 2:
+            output = self._try_deepgemm(layer, quantized_x, pertoken_scale, output_dtype, bias)
+            if output is not None:
+                return output
 
         if bias is not None and bias.dtype != torch.float32:
             bias = bias.to(torch.float32)
@@ -198,6 +228,10 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 scale_alg=self.dynamic_mx_quant_scale_alg,
             )
             output_dtype = x.dtype
+
+        output = self._try_deepgemm(layer, quantized_x, pertoken_scale, output_dtype)
+        if output is not None:
+            return output
 
         weight = layer.weight
         weight_scale = layer.weight_scale
@@ -257,6 +291,21 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             suffix_padding = -(prefix_padding + layer.input_size_per_partition) % self.group_size
         layer.mxfp8_tp_padding = (prefix_padding, suffix_padding)
 
+        # Model constructors opt in specific dense projections. Expert GMM,
+        # fused preprocess and partial MX groups keep their existing layouts.
+        use_deepgemm = (
+            getattr(layer, "_kimi_dense_gemm_candidate", False)
+            and get_ascend_config().kimi_prefill_gemm_backend == "deepgemm"
+            and not getattr(layer, "_fused_preprocess_managed", False)
+            and not (prefix_padding or suffix_padding)
+            and DeepGemmMXFP8.supports_weight(layer.weight, layer.weight_scale, self.group_size)
+        )
+        if use_deepgemm:
+            if not is_950():
+                raise ValueError("DeepGEMM-Ascend dense GEMM requires Ascend 950")
+            if getattr(layer, "_deepgemm_backend", None) is None:
+                layer._deepgemm_backend = DeepGemmMXFP8.load()
+
         padded_weight = layer.weight.data
         if prefix_padding or suffix_padding:
             padded_weight = F.pad(
@@ -278,6 +327,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
         layer._mxfp8_gmm_nz_layout = (
             getattr(layer, "_single_group_gmm_nz", False)
+            and not use_deepgemm
             and not getattr(layer, "_fused_preprocess_managed", False)
             and _should_trans_nz(transposed_weight)
         )
@@ -290,7 +340,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         if not hasattr(layer, "_mxfp8_weight_buf"):
             # First call: allocate the persistent transformed buffers.
             layer._mxfp8_weight_buf = transposed_weight
-            if not getattr(layer, "_fused_preprocess_managed", False):
+            if not use_deepgemm and not getattr(layer, "_fused_preprocess_managed", False):
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, customize_dtype=torch.float8_e4m3fn)
             layer._mxfp8_scale_buf = target_scale.contiguous()
         else:
