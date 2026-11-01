@@ -31,6 +31,10 @@ from vllm_ascend.core.paired_sfa_cache import (
     paired_sfa_max_memory,
     paired_sfa_pool_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layout import (
+    get_native_pool_extra_config,
+    resolve_native_pool_block_sizes,
+)
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -102,6 +106,9 @@ def _ascend_resolve_kv_cache_block_sizes(
     For multiple KV cache groups with DCP, compute scheduler_block_size as
     lcm(group_block_sizes) * dcp to maintain alignment.
     """
+    if get_native_pool_extra_config(vllm_config) is not None:
+        return resolve_native_pool_block_sizes(vllm_config, kv_cache_config)
+
     cache_config = vllm_config.cache_config
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     groups = kv_cache_config.kv_cache_groups

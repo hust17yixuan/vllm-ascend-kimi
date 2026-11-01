@@ -1125,11 +1125,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
         for group_id in req_meta.kv_cache_group_ids or [0]:
             group_block_size = self._get_block_size(group_id)
+            align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+            exact_state = align_state_group and req_meta.boundary_state_offloads is not None
 
             group_store_mask = (
                 store_masks[group_id] if store_masks is not None and group_id < len(store_masks) else None
             )
-            if group_store_mask is not None and not group_store_mask:
+            if not exact_state and group_store_mask is not None and not group_store_mask:
                 continue
 
             starts: list[int] = []
@@ -1139,7 +1141,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
             key_block_ids: list[int] = []
             block_ids = req_meta.block_ids_by_group[group_id]
             skip_null_blocks = self._skip_null_blocks(req_meta, group_id)
-            align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
 
             def chunk_filter(
                 start: int,
@@ -1155,17 +1156,25 @@ class KVCacheStoreSendingThread(KVTransferThread):
             #  0        1 / 3            1      1, 5, ...
             #  1        0 / 2            2      2, 6, ...
             #  1        1 / 3            3      3, 7, ...
-            iterator = self.token_database.process_token_key_strings_with_block_ids(
-                token_len,
-                req_meta.block_hashes,
-                block_ids,
-                kv_cache_group_id=group_id,
-                skip_null_blocks=skip_null_blocks,
-                chunk_filter=chunk_filter,
-                shard_rank=self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas,
-                shard_size=self.pcp_size * tp_replicas,
-                chunk_mask=group_store_mask,
-            )
+            if exact_state:
+                # Native owns checkpoint retention and supplied these exact
+                # blocks. Positional tables and speculative scratch are unsafe
+                # historical-state sources, even at a complete LCM boundary.
+                iterator = self.token_database.process_boundary_state_offloads(
+                    req_meta.block_hashes, req_meta.boundary_state_offloads, group_id
+                )
+            else:
+                iterator = self.token_database.process_token_key_strings_with_block_ids(
+                    token_len,
+                    req_meta.block_hashes,
+                    block_ids,
+                    kv_cache_group_id=group_id,
+                    skip_null_blocks=skip_null_blocks,
+                    chunk_filter=chunk_filter,
+                    shard_rank=self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas,
+                    shard_size=self.pcp_size * tp_replicas,
+                    chunk_mask=group_store_mask,
+                )
             for start, end, key, block_hash, block_id in iterator:
                 starts.append(start)
                 ends.append(end)

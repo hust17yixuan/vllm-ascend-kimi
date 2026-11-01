@@ -24,12 +24,14 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_compute_start_gate,
@@ -73,6 +75,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
     get_layerwise_kv_cache_specs,
     get_layerwise_physical_layer_index,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layout import resolve_pool_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -130,6 +133,8 @@ SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 
 
 class KVPoolWorker:
+    pool_layout = None
+
     # The main class for the cache engine.
 
     def __init__(
@@ -247,6 +252,11 @@ class KVPoolWorker:
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
+        self.pool_layout = resolve_pool_layout(vllm_config, kv_cache_config)
+        if self.pool_layout is not None:
+            self.use_hybrid = True
+            self.use_mamba = self._uses_mamba_kv_cache(True, kv_cache_config)
+            self.model_name = self.pool_layout.key_namespace
         self._dspark_draft_layer_names = (
             set(getattr(kv_cache_config, "dspark_draft_layer_names", ())) if self.use_layerwise_transfer else set()
         )
@@ -266,6 +276,9 @@ class KVPoolWorker:
         self.hash_block_size = (
             requested_hash_block_size if requested_hash_block_size is not None else min(cacheable_block_sizes)
         ) * self.dcp_size
+        if self.pool_layout is not None:
+            self.grouped_block_size = list(self.pool_layout.grouped_block_sizes)
+            self.hash_block_size = self.pool_layout.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
@@ -288,6 +301,8 @@ class KVPoolWorker:
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
+        if self.pool_layout is not None:
+            self.cache_transfer_granularity = self.pool_layout.scheduler_block_size
         self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
         self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         self.layerwise_max_transfer_bytes = int(extra_config.get("layerwise_max_transfer_bytes", 0))
@@ -425,7 +440,9 @@ class KVPoolWorker:
             group_tp_rank = self.tp_rank if self.group_uses_align_state[group_id] else self.head_or_tp_rank
             self.metadata.append(
                 KeyMetadata(
-                    model_config.model.rstrip("/").split("/")[-1],
+                    self.pool_layout.key_namespace
+                    if self.pool_layout is not None
+                    else model_config.model.rstrip("/").split("/")[-1],
                     group_tp_rank,
                     self.dcp_rank,
                     self.pp_rank,
@@ -920,6 +937,7 @@ class KVPoolWorker:
             group_cache_families=self.kv_cache_group_families,
             use_eagle=use_eagle,
             retention_interval=retention_interval,
+            full_blocks_only=self.pool_layout is not None,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -1001,7 +1019,7 @@ class KVPoolWorker:
         must use this layout and a fresh namespace when upgrading an old pool.
         Layerwise/partial transfers retain component-major segment metadata.
         """
-        if self.use_layerwise or len(caches) != 2:
+        if self.pool_layout is not None or self.use_layerwise or len(caches) != 2:
             return None
         extra_config = getattr(self, "_extra_config", None)
         if not isinstance(extra_config, dict) or extra_config.get("discard_partial_chunks", True) is not True:
@@ -1111,6 +1129,8 @@ class KVPoolWorker:
             for layer_name in sorted(layer_names_by_physical[phys]):
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
+                if self.pool_layout is not None:
+                    self._validate_native_cache_geometry(caches, group_id, layer_name)
                 combined = self._get_combined_cache_transfer_segments(caches, group_id)
                 cache_segments = (
                     [combined]
@@ -1138,6 +1158,72 @@ class KVPoolWorker:
         self.group_layer_cache_entry_offsets[group_id] = layer_cache_entry_offsets
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
+
+    def _validate_native_cache_geometry(self, caches: tuple[torch.Tensor, ...], group_id: int, layer_name: str) -> None:
+        spec = self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.kv_cache_specs[layer_name]
+        is_state = isinstance(spec, MambaSpec)
+        if is_state != (group_id in self.pool_layout.state_group_ids):
+            raise ValueError("native_v1 cache tensor disagrees with its group's state ownership")
+        manager_block = self.original_block_size[group_id]
+        if spec.block_size != manager_block or not caches:
+            raise ValueError("native_v1 requires nonempty caches with the resolved manager block size")
+        if is_state:
+            if len(caches) != len(spec.shapes) or len(caches) != len(spec.dtypes):
+                raise ValueError("native_v1 requires every recurrent-state cache component")
+        elif not isinstance(spec, FullAttentionSpec) or getattr(spec, "tokens_per_state", 1) != 1:
+            raise ValueError("native_v1 requires an uncompressed full-attention cache tensor")
+
+        replication = spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 1
+        if replication not in (1, self.dcp_size):
+            raise ValueError("native_v1 indexer replication must be one or the local DCP size")
+        if isinstance(spec, AscendSFAIndexerCacheSpec) and len(caches) != 1 + bool(spec.scale_dim):
+            raise ValueError("native_v1 requires every indexer K/scale cache component")
+        interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        kernel_blocks = set()
+        for component, cache in enumerate(caches):
+            if cache.ndim < 2 or cache.shape[0] <= 0 or cache.shape[0] % self.num_blocks:
+                raise ValueError("native_v1 cache tensor has incompatible manager/kernel block geometry")
+            if is_state:
+                # A state page has no token/kernel subdivision. Extra physical
+                # pages must never be folded into the bytes for one checkpoint.
+                if (
+                    tuple(cache.shape) != (self.num_blocks, *spec.shapes[component])
+                    or cache.dtype != spec.dtypes[component]
+                ):
+                    raise ValueError("native_v1 requires one complete recurrent-state page per manager block")
+            else:
+                # Replicated indexers store DCP copies behind each manager
+                # block: scale = replication * B/K, not simply B/K.
+                scale = cache.shape[0] // self.num_blocks
+                physical_tokens = manager_block * replication
+                if physical_tokens % scale:
+                    raise ValueError("native_v1 cache tensor has incompatible manager/kernel block geometry")
+                kernel_block = physical_tokens // scale
+                if (
+                    cache.ndim < 4
+                    or cache.shape[1] != kernel_block
+                    or cache.shape[2] != spec.num_kv_heads
+                    or manager_block % kernel_block
+                ):
+                    raise ValueError("native_v1 cache tensor has incompatible manager/kernel block geometry")
+                kernel_blocks.add(kernel_block)
+                if self.dcp_size > 1 and interleave % kernel_block:
+                    raise ValueError(
+                        f"native_v1 interleave={interleave} must be divisible by kernel block_size={kernel_block}"
+                    )
+                if isinstance(spec, AscendSFAIndexerCacheSpec):
+                    width = spec.head_size if component == 0 else spec.scale_dim
+                    dtype = spec.dtype if component == 0 else spec.scale_dtype
+                    if math.prod(cache.shape[3:]) != width or cache.dtype != dtype:
+                        raise ValueError("native_v1 indexer K/scale tensor disagrees with its cache spec")
+            if not cache[0].is_contiguous():
+                raise ValueError("native_v1 requires contiguous entries within each cache page")
+            if cache.stride(0) < cache[0].numel():
+                raise ValueError("native_v1 requires non-overlapping physical cache pages")
+        if len(kernel_blocks) > 1:
+            raise ValueError("native_v1 cache components must use the same kernel block size")
 
     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
         """
@@ -1366,7 +1452,13 @@ class KVPoolWorker:
             self.kv_recv_thread.load_disabled.clear()
         self.process_layer_data(metadata.requests)
 
+    def validate_pool_metadata(self, metadata: AscendConnectorMetadata) -> None:
+        expected = self.pool_layout.layout_id if self.pool_layout is not None else None
+        if getattr(metadata, "pool_layout_id", None) != expected:
+            raise ValueError("AscendStore scheduler and worker have different pool layouts")
+
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        self.validate_pool_metadata(metadata)
         if self.use_layerwise:
             # wait_for_layer_load submits loads from tasks prepared at bind.
             # A deferred call must not reset state between target and MTP.
@@ -1388,7 +1480,11 @@ class KVPoolWorker:
             request.skip_null_blocks_by_group = self.group_uses_align_state
             load_group_ids = request.kv_cache_group_ids or [0]
             token_len = request.token_len_chunk
-            if (load_spec.kvpool_cached_tokens % self.cache_transfer_granularity != 0) and (
+            if self.pool_layout is not None:
+                token_len = load_spec.kvpool_cached_tokens
+                if token_len % self.cache_transfer_granularity:
+                    raise ValueError("native_v1 requires an exact full-block recovery boundary")
+            elif (load_spec.kvpool_cached_tokens % self.cache_transfer_granularity != 0) and (
                 load_spec.kvpool_cached_tokens == token_len - 1
             ):
                 token_len = load_spec.kvpool_cached_tokens + 1
@@ -3247,6 +3343,7 @@ class KVPoolWorker:
         # Layerwise saves are already synchronized at each step's final layer.
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
+        self.validate_pool_metadata(connector_metadata)
         current_event = None
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
@@ -3775,6 +3872,23 @@ class KVPoolWorker:
     def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
         # PCP replicas share keys; expand only the physical KV partitions.
         expanded: list[str] = []
+        if self.pool_layout is not None:
+            # DCP ranks are nested inside TP. The Cartesian product includes
+            # non-existent shards (e.g. 64 pairs for TP8/DCP8 KDA, not 8).
+            state_group = group_id in self.pool_layout.state_group_ids
+            rank_pairs = sorted(
+                {
+                    (tp_rank % self.dcp_size, tp_rank if state_group else tp_rank // self.put_step)
+                    for tp_rank in range(self.tp_size)
+                }
+            )
+            for pp_rank in range(self.pp_size):
+                for dcp_rank, head_or_tp_rank in rank_pairs:
+                    for key in keys:
+                        rank_key = self._replace_key_field(key, "dcp", dcp_rank)
+                        rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
+                        expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
+            return expanded
         num_head_or_tp_ranks = self.get_group_tp_size(group_id)
         # Keep each rank shard's block/layer keys contiguous to match
         # lookup_scheduler()'s [rank_shard][block] result slicing.
@@ -3833,6 +3947,9 @@ class KVPoolWorker:
 
             if keys:
                 res = self.m_store.exists(keys)  # type: ignore[assignment]
+                if self.pool_layout is not None and (res is None or len(res) != len(keys)):
+                    logger.error("native_v1 pool lookup did not return a result for every shard")
+                    return []
                 offset = 0
                 for chunk_hash, count in zip(chunk_hashes, variant_counts, strict=True):
                     values = res[offset : offset + count]  # type: ignore[index]

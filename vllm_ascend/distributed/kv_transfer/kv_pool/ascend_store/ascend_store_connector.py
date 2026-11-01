@@ -222,6 +222,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
+
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
@@ -319,6 +323,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker.handle_released_saves(released_req_ids)
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.validate_pool_metadata(connector_metadata)
         super().bind_connector_metadata(connector_metadata)
         if self.use_layerwise:
             assert self.connector_worker is not None

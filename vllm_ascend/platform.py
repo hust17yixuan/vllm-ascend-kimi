@@ -1407,6 +1407,49 @@ def _setup_worker_and_scheduler(
             )
 
 
+def _connector_supports_cp_interleave(
+    vllm_config: VllmConfig, connector_name: str | None, extra_config: dict[str, Any]
+) -> bool:
+    """Check every transfer path before preserving a sub-page DCP interleave."""
+    if not isinstance(extra_config, dict):
+        return False
+    if connector_name == "MultiConnector":
+        connectors = extra_config.get("connectors", [])
+        return (
+            isinstance(connectors, list)
+            and bool(connectors)
+            and all(
+                isinstance(connector, dict)
+                and _connector_supports_cp_interleave(
+                    vllm_config,
+                    connector.get("kv_connector"),
+                    connector.get("kv_connector_extra_config", {}),
+                )
+                for connector in connectors
+            )
+        )
+    kimi_hybrid_kernel_layout = (
+        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
+        and vllm_config.use_v2_model_runner
+        and vllm_config.cache_config.cache_dtype == "fp8"
+    )
+    if connector_name in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        return kimi_hybrid_kernel_layout
+    if connector_name == "AscendStoreConnector":
+        # native_v1 validates the resolved group geometry and isolates pool
+        # objects by layout. Legacy raw keys cannot safely share this exception.
+        if extra_config.get("pool_layout") != "native_v1":
+            return False
+        # Keep backend setup out of platform bootstrap unless pooling is used.
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layout import (
+            validate_native_pool_config,
+        )
+
+        validate_native_pool_config(vllm_config, extra_config)
+        return kimi_hybrid_kernel_layout
+    return False
+
+
 def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
     cache_config = vllm_config.cache_config
@@ -1415,24 +1458,29 @@ def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
     dcp_enabled = parallel_config.decode_context_parallel_size > 1
     use_sparse = model_uses_sfa_sparse(model_config)
     # Hybrid Kimi enlarges manager blocks to hold KDA state pages. The
-    # Mooncake pull path transfers kernel blocks and retains the DCP token
-    # interleave; changing that interleave after worker initialization would
-    # reinterpret the already allocated block tables.
+    # Mooncake transfers kernel blocks; native pool snapshots retain each
+    # rank's complete manager pages. Both preserve the DCP token interleave.
+    # Changing it after worker initialization would reinterpret the allocated
+    # block tables. Every child of a MultiConnector must support that layout.
     interleave = parallel_config.cp_kv_cache_interleave_size
-    hybrid_kernel_interleave = (
-        getattr(model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and vllm_config.use_v2_model_runner
-        and cache_config.cache_dtype == "fp8"
-        and vllm_config.kv_transfer_config is not None
-        and vllm_config.kv_transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
+    transfer_config = vllm_config.kv_transfer_config
+    supported_transfer_interleave = (
+        dcp_enabled
+        and cache_config.block_size != interleave
+        and transfer_config is not None
         and interleave > 0
         and cache_config.block_size % interleave == 0
+        and _connector_supports_cp_interleave(
+            vllm_config,
+            transfer_config.kv_connector,
+            getattr(transfer_config, "kv_connector_extra_config", {}),
+        )
     )
     if (
         vllm_config.kv_transfer_config is not None
         and cache_config.block_size != parallel_config.cp_kv_cache_interleave_size
         and dcp_enabled
-        and not hybrid_kernel_interleave
+        and not supported_transfer_interleave
     ):
         raise AssertionError(
             f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size}) "
@@ -1444,7 +1492,7 @@ def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
         use_sparse
         and dcp_enabled
         and parallel_config.cp_kv_cache_interleave_size != cache_config.block_size
-        and not hybrid_kernel_interleave
+        and not supported_transfer_interleave
     ):
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "

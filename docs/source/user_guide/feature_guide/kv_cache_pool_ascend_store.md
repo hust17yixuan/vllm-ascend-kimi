@@ -62,6 +62,81 @@ For non-layerwise complete-block transfers, adjacent MLA components sharing one 
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
+### Native Layout for Hybrid Models with DCP
+
+Set `pool_layout: "native_v1"` to opt into group-aware bulk pooling. Omitting this option retains the existing pooling behavior. This mode uses each native cache manager's logical token unit instead of multiplying every group's block size by DCP. It checks the resolved native manager and hash units at startup and rejects incompatible layouts.
+
+The initial profile requires the Memcache backend, bulk transfer (`use_layerwise: false`), PCP size 1, synchronous loading (`load_async: false`), and complete chunks (`discard_partial_chunks: true`). Recurrent groups must use `mamba_cache_mode: "align"` and enable prefix caching with `--enable-prefix-caching`. Native vLLM retains and exports the exact recurrent checkpoint blocks through its prefix-cache lifecycle; disabling prefix caching cannot provide those state objects. Attention-only pooling can still disable local prefix caching. Private cache groups and other cache-manager ownership types are rejected by this initial profile.
+
+For Kimi K3.1 with FP8 KV cache and model runner V2, the runtime can increase the configured block size from 768 to 1536 while keeping a DCP interleave of 768. The interleave may be smaller than the resolved block size when it divides that block size. This exception is currently limited to the `KimiK31ForConditionalGeneration` architecture with FP8 KV cache and model runner V2. Keep the model's other validated launch settings and Memcache environment setup; the relevant options are:
+
+```shell
+export VLLM_USE_V2_MODEL_RUNNER=1
+
+vllm serve /absolute/path/to/Kimi-K3.1 \
+    --tensor-parallel-size 8 \
+    --decode-context-parallel-size 8 \
+    --prefill-context-parallel-size 1 \
+    --block-size 768 \
+    --cp-kv-cache-interleave-size 768 \
+    --kv-cache-dtype fp8 \
+    --enable-prefix-caching \
+    --kv-transfer-config '{
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "pool_layout": "native_v1",
+            "backend": "memcache",
+            "use_layerwise": false,
+            "load_async": false,
+            "discard_partial_chunks": true,
+            "pool_namespace": "kimi-k31-checkpoint-release-1"
+        }
+    }'
+```
+
+In this example, after runtime alignment resolves the manager block size to 1536, an attention page on one rank represents `1536 * 8 = 12288` global tokens. A KDA recurrent checkpoint still uses a 1536-token logical block because its state is replicated across DCP ranks. The common complete pooling boundary is 12288 tokens. Pool restoration requires attention data and an exact KDA checkpoint for the same boundary; it does not infer a historical checkpoint from a current block-table position. Native local prefix-cache reuse can retain its finer granularity. By default, request hashes use 1536 global tokens in this hybrid layout; an explicit `prefix_match_unit` is also a global-token unit and must divide every effective group size.
+
+When combining PD transfer and pooling, put these options in the `AscendStoreConnector` child's `kv_connector_extra_config`. A top-level option on `MultiConnector` does not configure its children. For example, the consumer side can use this connector configuration while retaining its existing PD transport settings:
+
+```json
+{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_consumer",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer"
+            },
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {
+                    "pool_layout": "native_v1",
+                    "backend": "memcache",
+                    "use_layerwise": false,
+                    "load_async": false,
+                    "discard_partial_chunks": true,
+                    "consumer_is_to_load": true,
+                    "pool_namespace": "kimi-k31-checkpoint-release-1"
+                }
+            }
+        ]
+    }
+}
+```
+
+For `kv_consumer`, `consumer_is_to_load` defaults to `false`: the Store child skips pool lookup unless this option is enabled. This setting controls Store loading independently of PD transfers performed by the sibling connector. `consumer_is_to_put` separately controls consumer writes and remains disabled by default. Every child connector must support the interleave layout; adding an incompatible child does not bypass platform validation.
+
+Pool objects are reusable only between instances with matching layouts, including DCP size, interleave, TP/PP topology, cache dtypes, model format, and speculative configuration. This mode does not reshard objects written by DCP1 for DCP8, adapt TP/PP mismatches, or reuse objects after an interleave change. Native layout IDs isolate these combinations and use a separate key namespace from legacy pooling, so existing entries produce cold misses when switching to `native_v1`.
+
+The default model identity includes the full model path and revision, rather than only the directory basename. Set the same explicit `pool_namespace` on compatible instances when identical immutable weights are mounted at different paths. An explicit namespace identifies those weights; it does not override geometry checks or make incompatible layouts interchangeable. If weights are replaced in place, update the model revision or choose a new `pool_namespace` on every participating instance. Restarting workers alone does not invalidate persisted objects.
+
+The investigated runtime image contains `memcache_hybrid 1.3.0` and `memfabric_hybrid 1.3.0`. Importing its pybind bindings confirmed that the bulk APIs `batch_put_from_layers(keys, list[list[ptr]], list[list[size]], direction)`, `batch_get_into_layers` with matching nested pointer/size arguments, and `batch_is_exist` are available with the expected signatures. This verifies interface compatibility; it does not verify end-to-end saving and loading of actual HBM data.
+
+CPU tests cover layout resolution, checkpoint metadata, and transfer planning. NPU validation of this initial hybrid DCP pooling profile, including numerical correctness and end-to-end save/load behavior, is still pending.
+
 ## Scenario 1: Mooncake Backend
 
 ### Configuration Examples

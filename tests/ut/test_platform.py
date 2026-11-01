@@ -34,12 +34,20 @@ from vllm_ascend.utils import (
 
 
 @pytest.mark.parametrize("block_size", [768, 1536])
-def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block_size):
+@pytest.mark.parametrize("connector_name", ["MooncakeConnectorV2", "MooncakePullConnector"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block_size, connector_name, wrapped):
+    transfer_config = SimpleNamespace(kv_connector=connector_name)
+    if wrapped:
+        transfer_config = SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={"connectors": [{"kv_connector": connector_name}]},
+        )
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=block_size, cache_dtype="fp8"),
         parallel_config=SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=768),
-        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        kv_transfer_config=transfer_config,
         use_v2_model_runner=True,
     )
     with (
@@ -48,6 +56,196 @@ def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block
     ):
         _validate_sfa_dcp_kv_sp(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+def _native_pool_connector(**extra_overrides):
+    return {
+        "kv_connector": "AscendStoreConnector",
+        "kv_connector_extra_config": {"backend": "memcache", "pool_layout": "native_v1", **extra_overrides},
+    }
+
+
+def _interleaved_transfer_config(connector):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
+        cache_config=SimpleNamespace(block_size=1536, cache_dtype="fp8"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=768,
+        ),
+        kv_transfer_config=SimpleNamespace(**connector),
+        use_v2_model_runner=True,
+    )
+
+
+def _validate_interleaved_transfer(config):
+    with (
+        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
+        patch("vllm_ascend.platform.enable_sp", return_value=False),
+    ):
+        _validate_sfa_dcp_kv_sp(config)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_native_pool_keeps_interleave_after_manager_block_growth(wrapped):
+    connector = _native_pool_connector()
+    if wrapped:
+        connector = {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [connector]}}
+    config = _interleaved_transfer_config(connector)
+
+    _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_multi_connector_preserves_interleave_when_every_child_supports_it(reverse, nested):
+    pool = _native_pool_connector()
+    if nested:
+        pool = {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [pool]}}
+    children = [{"kv_connector": "MooncakeConnectorV2"}, pool]
+    config = _interleaved_transfer_config(
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {"connectors": children[::-1] if reverse else children},
+        }
+    )
+
+    _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize(
+    "unsupported_child",
+    [
+        {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"backend": "memcache"}},
+        {"kv_connector": "MooncakeConnectorStoreV1"},
+        {
+            "kv_connector": "MooncakeConnectorStoreV1",
+            "kv_connector_extra_config": {"backend": "memcache", "pool_layout": "native_v1"},
+        },
+        {"kv_connector": "MooncakeConnectorV1"},
+        {"kv_connector": "UnrecognizedConnector"},
+        {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": []}},
+        {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": {}}},
+        {"kv_connector": "MooncakeConnectorV2", "kv_connector_extra_config": None},
+        {},
+        None,
+    ],
+)
+def test_multi_connector_does_not_hide_an_unsupported_interleave_path(unsupported_child):
+    config = _interleaved_transfer_config(
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2"}, unsupported_child]},
+        }
+    )
+
+    with pytest.raises(AssertionError, match="needs to be equal"):
+        _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize(
+    "extra_overrides",
+    [
+        {"backend": "mooncake"},
+        {"use_layerwise": True},
+        {"discard_partial_chunks": False},
+        {"load_async": True},
+        {"prefill_dcp_size": 1},
+        {"prefill_pp_layer_partition": [20, 20]},
+    ],
+)
+def test_native_pool_interleave_rejects_unsupported_modes(extra_overrides):
+    config = _interleaved_transfer_config(_native_pool_connector(**extra_overrides))
+
+    with pytest.raises(ValueError):
+        _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+def test_native_pool_interleave_rejects_pcp():
+    config = _interleaved_transfer_config(_native_pool_connector())
+    config.parallel_config.prefill_context_parallel_size = 2
+
+    with pytest.raises(ValueError):
+        _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize("interleave", [0, -768, 1024, 3072])
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_subpage_interleave_requires_positive_divisor_of_manager_block(interleave, use_pool):
+    connector = _native_pool_connector() if use_pool else {"kv_connector": "MooncakeConnectorV2"}
+    config = _interleaved_transfer_config(connector)
+    config.parallel_config.cp_kv_cache_interleave_size = interleave
+
+    with pytest.raises(AssertionError, match="needs to be equal"):
+        _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == interleave
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("model_config", "architecture", "KimiK3ForConditionalGeneration"),
+        ("cache_config", "cache_dtype", "auto"),
+        (None, "use_v2_model_runner", False),
+    ],
+)
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_multi_connector_keeps_existing_hybrid_model_limits(section, field, value, use_pool):
+    child = _native_pool_connector() if use_pool else {"kv_connector": "MooncakeConnectorV2"}
+    config = _interleaved_transfer_config(
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {"connectors": [child]},
+        }
+    )
+    target = getattr(config, section) if section is not None else config
+    setattr(target, field, value)
+
+    with pytest.raises(AssertionError, match="needs to be equal"):
+        _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize("dcp_size,block_size", [(1, 1536), (8, 768)])
+def test_legacy_pool_keeps_existing_equal_block_or_no_dcp_behavior(dcp_size, block_size):
+    config = _interleaved_transfer_config(
+        {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"backend": "memcache"}}
+    )
+    config.model_config.architecture = "KimiK3ForConditionalGeneration"
+    config.cache_config.cache_dtype = "auto"
+    config.cache_config.block_size = block_size
+    config.parallel_config.decode_context_parallel_size = dcp_size
+
+    _validate_interleaved_transfer(config)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 768
+
+
+@pytest.mark.parametrize("dcp_size", [1, 8])
+def test_interleave_capability_is_not_checked_without_dcp_or_block_mismatch(dcp_size):
+    config = _interleaved_transfer_config(_native_pool_connector(backend="unsupported"))
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    if dcp_size == 1:
+        # Non-DCP startup does not require a numeric interleave configuration.
+        config.parallel_config.cp_kv_cache_interleave_size = MagicMock()
+    else:
+        config.parallel_config.cp_kv_cache_interleave_size = config.cache_config.block_size
+    with patch("vllm_ascend.platform._connector_supports_cp_interleave") as capability:
+        _validate_interleaved_transfer(config)
+    capability.assert_not_called()
 
 
 @pytest.mark.parametrize(

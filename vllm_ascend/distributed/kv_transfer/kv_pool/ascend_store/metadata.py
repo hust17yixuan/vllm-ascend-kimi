@@ -694,6 +694,26 @@ class ChunkedTokenDatabase:
             assert block_id is not None
             yield start, end, prefix + block_hash_to_str(hash_val), hash_val, block_id
 
+    def process_boundary_state_offloads(
+        self,
+        block_hashes: BlockHashList | list[str],
+        offloads: Sequence[tuple[int, int, int]],
+        group_id: int,
+    ) -> Iterable[tuple[int, int, str, BlockHash | str, int]]:
+        """Serialize committed states by exact block id, never table position."""
+        block_size = self.get_block_size(group_id)
+        prefix = self._get_key_prefix(group_id)
+        for state_group_id, block_id, boundary in offloads:
+            if state_group_id != group_id:
+                continue
+            if block_id <= 0 or boundary <= 0 or boundary % block_size or boundary % self.hash_block_size:
+                raise ValueError("Invalid native pool boundary-state offload")
+            hash_index = boundary // self.hash_block_size - 1
+            if hash_index >= len(block_hashes):
+                raise ValueError("Native pool state boundary has no committed request hash")
+            block_hash = block_hashes[hash_index]
+            yield boundary - block_size, boundary, prefix + block_hash_to_str(block_hash), block_hash, block_id
+
     def decode_adaptor_prefill_pp(self, key, addr, size, kv_cache_group_id: int = 0, cache_role: str = "kv"):
         if self.partitions is None or len(self.partitions) == 1:
             return key, addr, size
@@ -1026,6 +1046,8 @@ class ReqMeta:
     original_block_size: list[int] | int | None = None
 
     event_id: int | None = None
+    # None preserves legacy positional state saving; [] explicitly disables it.
+    boundary_state_offloads: list[tuple[int, int, int]] | None = None
 
     def __init__(
         self,
@@ -1066,6 +1088,7 @@ class ReqMeta:
         load_key_block_offset: int = 0,
         load_last_block_key: str | None = None,
         load_keys: list[str] | None = None,
+        boundary_state_offloads: list[tuple[int, int, int]] | None = None,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -1088,6 +1111,7 @@ class ReqMeta:
         self.token_ids = token_ids
         self.original_block_size = original_block_size
         self.event_id = event_id
+        self.boundary_state_offloads = boundary_state_offloads
         self.last_block_gva = last_block_gva
         self.partial_block_index = partial_block_index
         self.block_ids_np = block_ids_np
@@ -1284,6 +1308,7 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         # Requests whose blocks became reusable since the previous step
         # (finished + preempted); the worker fences their in-flight saves.
         self.released_req_ids: set[str] = set(preempted_req_ids or ())
+        self.pool_layout_id: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata."""

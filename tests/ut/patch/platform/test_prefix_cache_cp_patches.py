@@ -9,6 +9,7 @@ import pytest
 import torch
 import vllm.v1.core.kv_cache_utils as vllm_kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
     generate_scheduler_kv_cache_config,
@@ -38,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layout import resolve_pool_layout
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
     _is_deepseek_v4_kv_cache_spec,
@@ -497,6 +499,85 @@ def test_resolve_kv_cache_block_sizes_with_cp_hybrid_groups(
     expected_scheduler_block_size = math.lcm(16, 32) * 2
     assert scheduler_block_size == expected_scheduler_block_size
     assert hash_block_size == expected_hash_block_size
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+@pytest.mark.parametrize("prefix_match_unit", [None, 128, 768])
+@pytest.mark.parametrize("multi", [False, True])
+def test_native_pool_resolver_matches_request_hash_units(enable_prefix_caching, prefix_match_unit, multi):
+    config = _make_vllm_config(
+        enable_prefix_caching=enable_prefix_caching, dcp=8, block_size=1536, prefix_match_unit=prefix_match_unit
+    )
+    config.parallel_config.cp_kv_cache_interleave_size = 768
+    child = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_connector_extra_config": {"pool_layout": "native_v1", "backend": "memcache"},
+    }
+    config.kv_transfer_config = SimpleNamespace(
+        **({"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [child]}} if multi else child)
+    )
+    groups = _make_hybrid_kv_cache_config(full_block_size=1536, mamba_block_size=1536)
+    groups.kv_cache_groups[1].kv_cache_spec = replace(groups.kv_cache_groups[1].kv_cache_spec, mamba_cache_mode="align")
+    if not enable_prefix_caching:
+        # Attention-only pooling can generate Request hashes without local
+        # prefix reuse. Recurrent states need the native checkpoint lifecycle.
+        groups.kv_cache_groups[1].kv_cache_spec = replace(groups.kv_cache_groups[0].kv_cache_spec, head_size=32)
+    expected_default = 1536 if enable_prefix_caching else 12288
+    assert _ascend_resolve_kv_cache_block_sizes(groups, config) == (12288, prefix_match_unit or expected_default)
+
+
+def test_native_pool_rejects_recurrent_groups_without_prefix_checkpoint_export():
+    config = _make_vllm_config(enable_prefix_caching=False, dcp=8, block_size=1536)
+    config.parallel_config.cp_kv_cache_interleave_size = 768
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config={"pool_layout": "native_v1", "backend": "memcache"},
+    )
+    groups = _make_hybrid_kv_cache_config(full_block_size=1536, mamba_block_size=1536)
+    groups.kv_cache_groups[1].kv_cache_spec = replace(groups.kv_cache_groups[1].kv_cache_spec, mamba_cache_mode="align")
+    with pytest.raises(ValueError, match="enable_prefix_caching=True"):
+        _ascend_resolve_kv_cache_block_sizes(groups, config)
+
+
+def test_native_pool_real_manager_exports_exact_dcp_recurrent_boundary():
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    config = _make_vllm_config(enable_prefix_caching=True, dcp=8, block_size=1536)
+    config.parallel_config.cp_kv_cache_interleave_size = 768
+    config.model_config = SimpleNamespace(model="/weights/Kimi-K3.1", dtype=torch.bfloat16)
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config={"pool_layout": "native_v1", "backend": "memcache"},
+    )
+    groups = _make_hybrid_kv_cache_config(full_block_size=1536, mamba_block_size=1536)
+    groups.kv_cache_groups[1].kv_cache_spec = replace(groups.kv_cache_groups[1].kv_cache_spec, mamba_cache_mode="align")
+    layout = resolve_pool_layout(config, groups)
+    manager = KVCacheManager(
+        kv_cache_config=groups,
+        max_model_len=32768,
+        scheduler_block_size=layout.scheduler_block_size,
+        hash_block_size=layout.hash_block_size,
+        enable_caching=True,
+        dcp_world_size=8,
+    )
+    layout.validate_native_manager(manager)
+    request = SimpleNamespace(
+        request_id="checkpoint",
+        block_hashes=[bytes([index + 1]) * 32 for index in range(8)],
+        num_prompt_tokens=12289,
+        shared_prefix_boundary=None,
+    )
+    for group_manager in manager.coordinator.single_type_managers:
+        group_manager.allocate_new_blocks(request.request_id, 12288, 12288)
+    attention, state = manager.coordinator.single_type_managers
+    assert (attention.block_size, state.block_size) == (12288, 1536)
+    state_blocks = state.req_to_blocks[request.request_id]
+    assert all(block.is_null for block in state_blocks[:7])
+    endpoint_block = state_blocks[7]
+    assert not endpoint_block.is_null
+    manager.cache_blocks(request, 12288)
+    assert manager.take_boundary_state_offloads() == {"checkpoint": [(1, endpoint_block.block_id, 12288)]}
+    assert manager.take_boundary_state_offloads() == {}
 
 
 @pytest.mark.parametrize(

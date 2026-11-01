@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     KVCacheSpec,
+    MambaSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -120,6 +121,7 @@ class AscendStoreCoordinator:
         group_cache_families: list[str],
         use_eagle: bool = False,
         retention_interval: int | None = None,
+        full_blocks_only: bool = False,
     ) -> None:
         assert len(kv_cache_groups) == len(group_block_sizes)
         assert len(kv_cache_groups) == len(group_cache_families)
@@ -132,6 +134,9 @@ class AscendStoreCoordinator:
         self.lcm_block_size = scheduler_block_size
         self.use_eagle = use_eagle
         self.retention_interval = retention_interval
+        self.full_blocks_only = full_blocks_only
+        self.native_coordinator: Any | None = None
+        self._native_managers: tuple[Any, ...] = ()
         self.group_block_sizes = group_block_sizes
         self.group_cache_families = group_cache_families
         self.group_effective_block_sizes = list(group_block_sizes)
@@ -153,9 +158,53 @@ class AscendStoreCoordinator:
             partial(type(self)._reachable_masks, proxy(self))
         )
 
+    def bind_native_coordinator(self, native_coordinator: Any) -> None:
+        """Check native geometry and preserve role-specific manager semantics.
+
+        Workers use the same effective specs without a scheduler manager. On
+        the scheduler, use its actual managers instead of inferring them from
+        the spec's inheritance hierarchy (a group role may select a different
+        manager for the same spec).
+        """
+        if not self.full_blocks_only:
+            raise ValueError("Native cache-manager binding requires full_blocks_only.")
+        managers = tuple(native_coordinator.single_type_managers)
+        native_sizes = tuple(manager.block_size for manager in managers)
+        if native_sizes != tuple(self.group_effective_block_sizes):
+            raise ValueError(
+                "AscendStore group geometry differs from the native cache manager: "
+                f"pool={self.group_effective_block_sizes}, native={native_sizes}."
+            )
+        native_hash_size = native_coordinator.block_pool.hash_block_size
+        if native_hash_size != self.hash_block_size:
+            raise ValueError(
+                "AscendStore hash geometry differs from the native cache manager: "
+                f"pool={self.hash_block_size}, native={native_hash_size}."
+            )
+        self.native_coordinator = native_coordinator
+        self._native_managers = managers
+        self.eagle_group_ids = set(native_coordinator.eagle_group_ids)
+        self._verify_and_split_kv_cache_groups()
+        self._cached_reachable_masks.cache_clear()
+
+    def get_max_replay_hit_tokens(self, request: Any) -> int:
+        """Return the native resend boundary, excluding extension-only states.
+
+        EAGLE may retain two checkpoints for an aligned prompt: one for a
+        resend and one for a longer sibling. The shorter boundary is the one
+        this request may resume from. A later recurrent state cannot be loaded
+        and then advertised as ``computed_tokens - 1`` to recompute logits.
+        """
+        if self.native_coordinator is None:
+            raise RuntimeError("AscendStore native replay lookup requires cache-manager binding.")
+        boundaries = self.native_coordinator.get_replay_boundaries(request)
+        max_length = min(min(boundaries, default=0), request.num_tokens - 1)
+        return max(0, max_length // self.lcm_block_size * self.lcm_block_size)
+
     def _verify_and_split_kv_cache_groups(self) -> None:
         attention_groups: list[tuple[KVCacheSpec, list[int], type[SingleTypeKVCacheManager]]] = []
         self.group_effective_specs: list[KVCacheSpec] = []
+        self.group_manager_classes: dict[int, type[SingleTypeKVCacheManager]] = {}
 
         for group_id, group in enumerate(self.kv_cache_groups):
             spec = _unwrap_spec(group.kv_cache_spec)
@@ -163,11 +212,16 @@ class AscendStoreCoordinator:
             self.group_effective_specs.append(effective_spec)
             if group_id not in self.cacheable_group_ids:
                 continue
-            manager_cls = _get_manager_class(spec)
+            if self._native_managers:
+                manager_cls = type(self._native_managers[group_id])
+            elif self.full_blocks_only:
+                manager_cls = _get_manager_class(spec, getattr(group, "role", None))
+            else:
+                manager_cls = _get_manager_class(spec)
+            self.group_manager_classes[group_id] = manager_cls
 
             for existing_spec, group_ids, existing_cls in attention_groups:
-                if existing_spec == effective_spec:
-                    assert manager_cls is existing_cls, "Expected same manager class for identical KV cache specs."
+                if existing_spec == effective_spec and manager_cls is existing_cls:
                     group_ids.append(group_id)
                     break
             else:
@@ -244,7 +298,7 @@ class AscendStoreCoordinator:
             if not _uses_reachable_mask(self.group_cache_families[group_id]):
                 masks.append((num_chunks, None))
                 continue
-            manager_cls = _get_manager_class(_unwrap_spec(self.kv_cache_groups[group_id].kv_cache_spec))
+            manager_cls = self.group_manager_classes[group_id]
             mask = _reachable_block_mask(
                 manager_cls,
                 start_block=0,
@@ -304,6 +358,10 @@ class AscendStoreCoordinator:
         external hits; locally computed complete blocks are marked lazily for
         the existing managers, including each group's terminal-hash selection.
         """
+        if self.full_blocks_only:
+            token_len = token_len // self.lcm_block_size * self.lcm_block_size
+            if token_len == 0:
+                return 0
         aligned_len = cdiv(token_len, self.lcm_block_size) * self.lcm_block_size
         lookup_masks = self.lookup_mask(aligned_len)
         exists: set[tuple[int, bytes]] = set()
@@ -344,6 +402,8 @@ class AscendStoreCoordinator:
         *,
         apply_eagle: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        if self.full_blocks_only:
+            max_length = max_length // self.lcm_block_size * self.lcm_block_size
         eagle_indices = self.eagle_attn_group_indices if apply_eagle else set()
         if len(self.attention_groups) == 1:
             spec, group_ids, manager_cls = self.attention_groups[0]
@@ -356,7 +416,7 @@ class AscendStoreCoordinator:
                 block_pool=cast(BlockPool, cached_block_pool),
                 kv_cache_spec=spec,
                 drop_eagle_block=0 in eagle_indices,
-                alignment_tokens=spec.block_size,
+                alignment_tokens=self.lcm_block_size if self.full_blocks_only else spec.block_size,
             )
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(len(self.kv_cache_groups))]
             for group_id, blocks in zip(group_ids, hit_blocks, strict=True):
@@ -383,7 +443,7 @@ class AscendStoreCoordinator:
 
                 drop_eagle_block = index in eagle_indices and index not in eagle_verified
                 max_group_length = curr_hit_length
-                if drop_eagle_block:
+                if drop_eagle_block and not (self.full_blocks_only and isinstance(spec, MambaSpec)):
                     max_group_length = min(curr_hit_length + spec.block_size, max_length)
                 hashes = self.block_hashes_for_spec(block_hashes, spec)
                 hit_blocks, new_hit_length = _find_longest_cache_hit(
@@ -411,10 +471,16 @@ class AscendStoreCoordinator:
             if is_simple_hybrid:
                 break
 
-        spec0, group_ids0, _ = self.attention_groups[0]
-        if isinstance(spec0, FullAttentionSpec):
-            num_blocks = cdiv(hit_length, spec0.block_size)
-            for group_id in group_ids0:
+        # All full-attention groups (including draft caches) must agree on the
+        # final boundary after a recurrent/window group shortens the hit.
+        full_groups = self.attention_groups if self.full_blocks_only else self.attention_groups[:1]
+        for spec, group_ids, manager_cls in full_groups:
+            if not isinstance(spec, FullAttentionSpec):
+                continue
+            if self.full_blocks_only and getattr(manager_cls, "retains_longer_hit", False):
+                continue
+            num_blocks = cdiv(hit_length, spec.block_size)
+            for group_id in group_ids:
                 full_blocks = hit_blocks_by_group[group_id]
                 assert full_blocks is not None
                 del full_blocks[num_blocks:]
@@ -449,7 +515,7 @@ def _get_manager_class_cache() -> dict[str, Any]:
     return cast(dict[str, Any], cache)
 
 
-def _get_manager_class(spec: KVCacheSpec) -> type[SingleTypeKVCacheManager]:
+def _get_manager_class(spec: KVCacheSpec, role: str | None = None) -> type[SingleTypeKVCacheManager]:
     cache = _get_manager_class_cache()
     registry = cache.get("registry", _CACHE_MISSING)
     if registry is _CACHE_MISSING:
@@ -461,7 +527,7 @@ def _get_manager_class(spec: KVCacheSpec) -> type[SingleTypeKVCacheManager]:
         cache["registry"] = registry
 
     if registry is not None:
-        manager_cls = registry.get_manager_class(spec)
+        manager_cls = registry.get_manager_class(spec) if role is None else registry.get_manager_class(spec, role)
         if manager_cls is not None:
             return manager_cls
 

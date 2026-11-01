@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layout import resolve_pool_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -63,6 +64,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
 
 
 class KVPoolScheduler:
+    pool_layout = None
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -123,6 +126,16 @@ class KVPoolScheduler:
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
+        self.pool_layout = (
+            resolve_pool_layout(vllm_config, kv_cache_config)
+            if extra_config.get("pool_layout") == "native_v1"
+            else None
+        )
+        self.kv_cache_manager = None
+        if self.pool_layout is not None:
+            self.use_hybrid = True
+            self.kv_cache_group_ids = list(range(len(kv_cache_groups)))
+            self.num_speculative_blocks_by_group = self._infer_mamba_groups()
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
@@ -139,6 +152,9 @@ class KVPoolScheduler:
         self.hash_block_size = (
             requested_hash_block_size if requested_hash_block_size is not None else min(cacheable_block_sizes)
         ) * self.dcp_size
+        if self.pool_layout is not None:
+            self.grouped_block_size = list(self.pool_layout.grouped_block_sizes)
+            self.hash_block_size = self.pool_layout.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
@@ -147,6 +163,8 @@ class KVPoolScheduler:
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
+        if self.pool_layout is not None:
+            self.cache_transfer_granularity = self.pool_layout.scheduler_block_size
         self.cache_coordinator = self._build_cache_coordinator()
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
@@ -255,6 +273,8 @@ class KVPoolScheduler:
                     vllm_config.kv_transfer_config.kv_connector_extra_config,
                 ).has_layer_reuse
         self.model_name = model_config.model.split("/")[-1]
+        if self.pool_layout is not None:
+            self.model_name = self.pool_layout.key_namespace
 
         self.client: LookupKeyClient | None = None
 
@@ -361,6 +381,7 @@ class KVPoolScheduler:
             group_cache_families=self.kv_cache_group_families,
             use_eagle=self.use_eagle,
             retention_interval=self.retention_interval,
+            full_blocks_only=self.pool_layout is not None,
         )
 
     def _make_layerwise_hit_check_keys(self, group_id: int, block_hash_hex: str) -> list[str]:
@@ -604,6 +625,10 @@ class KVPoolScheduler:
             return 0, False
 
         prompt_token_len = len(request.prompt_token_ids)
+        if self.pool_layout is not None:
+            if self.kv_cache_manager is None:
+                raise RuntimeError("native_v1 requires bind_kv_cache_manager before pool lookup")
+            prompt_token_len = self.cache_coordinator.get_max_replay_hit_tokens(request)
         if self.use_block_key_layerwise:
             token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
             if token_len < self.cache_transfer_granularity:
@@ -641,7 +666,7 @@ class KVPoolScheduler:
             return 0, False
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle:
+        if self.use_eagle and self.pool_layout is None:
             # Keep the draft model's recomputation zone intact: the
             # generation-point hidden states must be freshly computed, and the
             # local prefix-cache path already drops its trailing block
@@ -662,7 +687,7 @@ class KVPoolScheduler:
                     num_computed_tokens,
                     num_external_hit_tokens - self.lcm_block_size,
                 )
-        if num_external_hit_tokens == request.num_tokens:
+        if self.pool_layout is None and num_external_hit_tokens == request.num_tokens:
             num_external_hit_tokens -= 1
         if len(self.cacheable_group_ids) != len(self.original_block_size):
             # Private compressor state is rebuilt locally. Recompute the last
@@ -1021,6 +1046,7 @@ class KVPoolScheduler:
                     and not self.tp_mismatch
                     and not self.layerwise_offload
                     and not self.save_decode_cache
+                    and self.pool_layout is None
                 ):
                     continue
                 if req_id in self._preempted_req_ids:
@@ -1055,7 +1081,66 @@ class KVPoolScheduler:
                     self.touch_sending_mamba_blocks(req_meta)
                     meta.add_request(req_meta)
 
+        if self.pool_layout is not None:
+            self._prepare_native_metadata(meta, scheduler_output, force_skip_save)
         return meta
+
+    def _prepare_native_metadata(self, meta, scheduler_output, force_skip_save: bool) -> None:
+        """Use current block tables and exact native state hand-offs this step."""
+        meta.pool_layout_id = self.pool_layout.layout_id
+        state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if state is None:
+            if meta.requests:
+                raise RuntimeError("native_v1 requires vLLM KVConnectorBlockState support")
+            return
+        for req_meta in meta.requests:
+            req_meta.block_ids_by_group = normalize_block_ids_by_group(state.resolve_block_ids(req_meta.req_id))
+            # A mutable table's tail is not a committed historical checkpoint.
+            req_meta.boundary_state_offloads = []
+        if force_skip_save:
+            return
+        for req_id, offers in state.boundary_state_offloads.items():
+            request_tuple = self._unfinished_requests.get(req_id)
+            if request_tuple is None:
+                continue
+            request = request_tuple[0]
+            offloads = [
+                (group_id, block_id, boundary)
+                for group_id, block_id, boundary in offers
+                if group_id in self.pool_layout.state_group_ids
+                and block_id > 0
+                and boundary > 0
+                and boundary % self.cache_transfer_granularity == 0
+                and boundary // self.hash_block_size <= len(request.block_hashes)
+            ]
+            if not offloads:
+                continue
+            # Keep state-only jobs separate from a load and from the attention
+            # save watermark: native may offer a retained older boundary.
+            req_meta = ReqMeta(
+                req_id=req_id,
+                token_len_chunk=max(boundary for _, _, boundary in offloads),
+                block_ids_by_group=normalize_block_ids_by_group(state.resolve_block_ids(req_id)),
+                block_hashes=list(request.block_hashes),
+                can_save=True,
+                kv_cache_group_ids=sorted({group_id for group_id, _, _ in offloads}),
+                num_prompt_tokens=len(request.prompt_token_ids),
+                original_block_size=self.original_block_size,
+                boundary_state_offloads=offloads,
+            )
+            self._pin_native_state_blocks(req_meta)
+            meta.add_request(req_meta)
+
+    def _pin_native_state_blocks(self, req_meta: ReqMeta) -> None:
+        block_ids = sorted({block_id for _, block_id, _ in req_meta.boundary_state_offloads or ()})
+        if not block_ids:
+            return
+        assert self._block_pool is not None
+        event_id = self.get_sending_event_id()
+        self._block_pool.touch([self._block_pool.blocks[block_id] for block_id in block_ids])
+        req_meta.event_id = event_id
+        self.sending_events[event_id] = 0
+        self.sending_blocks[event_id] = block_ids
 
     def get_sending_event_id(self):
         """
@@ -1070,6 +1155,8 @@ class KVPoolScheduler:
         """
         keep the reference of all non-null mamba blocks that will send to external kv store
         """
+        if self.pool_layout is not None:
+            return  # Exact states are pinned after consuming KVConnectorBlockState.
         if not self.use_hybrid or not self.num_speculative_blocks_by_group or not req_meta.can_save:
             return
         # Layerwise transfer frees mamba blocks layer by layer on its own
@@ -1140,6 +1227,16 @@ class KVPoolScheduler:
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         self._block_pool = gpu_block_pool
+
+    def bind_kv_cache_manager(self, manager) -> None:
+        if self.pool_layout is None:
+            return
+        self.pool_layout.validate_native_manager(manager)
+        if self.pool_layout.state_group_ids and not callable(getattr(manager, "take_boundary_state_offloads", None)):
+            raise ValueError("native_v1 hybrid pooling requires vLLM boundary-state offload support")
+        self.kv_cache_manager = manager
+        self._block_pool = manager.block_pool
+        self.cache_coordinator.bind_native_coordinator(manager.coordinator)
 
     def update_finished_recving(self, finished_recving: set[str] | None) -> None:
         if finished_recving:
