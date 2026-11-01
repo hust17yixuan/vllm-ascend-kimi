@@ -81,6 +81,11 @@ does not invoke this backend.
 Dummy model warmup does not compile DeepGEMM. Send representative pure-prefill
 warmup requests before measuring or admitting latency-sensitive traffic;
 the first invocation of an unseen specialization can include JIT compilation.
+Include complete request waves and their tail: scheduler-dependent row counts
+can select additional tile configurations even when input length and maximum
+concurrency were already warmed. Record cold-request latency separately and
+verify that a repeated measured wave creates no new compiled kernel artifacts.
+Service readiness and a fixed warmup request count do not establish this.
 
 ## Shape and scale contract
 
