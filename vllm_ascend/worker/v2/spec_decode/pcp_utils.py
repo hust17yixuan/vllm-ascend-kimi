@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import copy
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace as dataclass_replace
@@ -151,19 +152,20 @@ def prepare_replicated_pcp_config(
             eplb_config = dataclass_replace(eplb_config, num_redundant_experts=0)
             logger.warning_once("EPLB is disabled for the replicated PCP draft model; target EPLB remains enabled.")
         # TODO: Separate draft execution settings from the worker topology.
-        # Temporarily disable DCP during reconstruction to avoid validating the
-        # target model with PCP=1; restoring DCP below does not rerun DCP checks
-        # or recompute DCP-dependent settings.
-        vllm_config = replace(
-            vllm_config,
-            parallel_config=replace(
-                target_parallel_config,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                enable_eplb=enable_eplb,
-                eplb_config=eplb_config,
-            ),
-            engram_config=engram_config,
+        # Like upstream DFlash, derive an execution config without revalidating
+        # VllmConfig: platform validation publishes a global AscendConfig, and
+        # PCP=1/EP=1 would disable the target's MegaMoe before buffer sizing.
+        # The 0.30 MTP/Eagle adapters also use this replicated route, so retain
+        # explicit PCP=1 here. Normalize DCP only for ParallelConfig validation;
+        # the target communicator still provides the draft's DCP topology.
+        vllm_config = copy.copy(vllm_config)
+        vllm_config.parallel_config = replace(
+            target_parallel_config,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_eplb=enable_eplb,
+            eplb_config=eplb_config,
         )
+        vllm_config.engram_config = engram_config
         vllm_config.parallel_config.decode_context_parallel_size = target_parallel_config.decode_context_parallel_size
     return vllm_config, replicated_pcp
