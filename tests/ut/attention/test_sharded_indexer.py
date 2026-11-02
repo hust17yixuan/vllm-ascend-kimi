@@ -133,7 +133,7 @@ def test_local_merge_propagates_triton_failure(local_selector):
 
 @pytest.fixture
 def packed_candidate_ops(local_selector):
-    def pack(indices, scores, world, rank, interleave, *, sort_candidates=False):
+    def pack(indices, scores, world, rank, interleave, *, sort_candidates=False, fuse_sort=False):
         ids = local_to_global(indices, world, rank, interleave)
         valid = (ids >= 0) & torch.isfinite(scores)
         return torch.stack(
@@ -144,7 +144,7 @@ def packed_candidate_ops(local_selector):
             -1,
         )
 
-    def merge(packed, rows, world, topk, *, local_rank, interleave, out, presorted=False):
+    def merge(packed, rows, world, topk, *, local_rank, interleave, out, presorted=False, owner_sharded=False):
         candidates = packed.view(world, rows, -1, 2).permute(1, 0, 2, 3).reshape(rows, 1, -1, 2)
         ids = candidates[..., 0]
         scores = candidates[..., 1].contiguous().view(torch.float32)
