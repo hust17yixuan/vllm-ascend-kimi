@@ -129,19 +129,20 @@ def runtime(monkeypatch):
         model._q_stream = aux if overlap else None
         model.k_norm = nn.LayerNorm(128, dtype=torch.bfloat16)
         model.k_norm.register_forward_hook(lambda *args: events.append(f"{current[0].name}:k_norm"))
+        page_size = 16 if dtype == torch.int8 else 4
         if paired:
             # Independent K/scale planes in each padded physical page.
             scale_bytes = torch.empty((), dtype=model.c8_k_scale_cache_dtype).element_size()
-            page_bytes = ((4 * (128 + scale_bytes) + 31) // 32) * 32 + 64
+            page_bytes = ((page_size * (128 + scale_bytes) + 31) // 32) * 32 + 64
             backing = torch.full((3 * page_bytes,), 17, dtype=torch.uint8)
-            key = backing.view(dtype).as_strided((3, 4, 1, 128), (page_bytes, 128, 128, 1))
+            key = backing.view(dtype).as_strided((3, page_size, 1, 128), (page_bytes, 128, 128, 1))
             scale = backing.view(model.c8_k_scale_cache_dtype).as_strided(
-                (3, 4, 1, 1), (page_bytes // scale_bytes, 1, 1, 1), 4 * 128 // scale_bytes
+                (3, page_size, 1, 1), (page_bytes // scale_bytes, 1, 1, 1), page_size * 128 // scale_bytes
             )
         else:
             backing = None
-            key = torch.zeros(3, 4, 1, 128, dtype=dtype)
-            scale = torch.zeros(3, 4, 1, 1, dtype=model.c8_k_scale_cache_dtype)
+            key = torch.zeros(3, page_size, 1, 128, dtype=dtype)
+            scale = torch.zeros(3, page_size, 1, 1, dtype=model.c8_k_scale_cache_dtype)
         model.k_cache = SimpleNamespace(kv_cache=(key, scale))
 
         def wk(x):
@@ -373,7 +374,10 @@ def test_pipeline_preparation_is_scoped_and_allocates_stream_once(runtime, monke
     assert (model._fused_k_cache is int8_op) is (case == "a3")
 
 
-@pytest.mark.parametrize("reason", ["large_batch", "unaligned_scale", "key_stride", "no_triton", "pcp", "dsa_cp"])
+@pytest.mark.parametrize(
+    "reason",
+    ["large_batch", "unaligned_scale", "key_stride", "partial_page", "scale_page_stride", "no_triton", "pcp", "dsa_cp"],
+)
 def test_int8_fusion_rejects_unsupported_layouts(runtime, reason):
     model, _ = runtime.make(fused=True, dtype=torch.int8)
     x, _, _ = inputs()
@@ -384,6 +388,10 @@ def test_int8_fusion_rejects_unsupported_layouts(runtime, reason):
         scale = torch.empty(scale.numel() + 1, dtype=torch.float16)[1:].view_as(scale)
     elif reason == "key_stride":
         key = torch.empty(3, 4, 1, 256, dtype=torch.int8)[..., ::2]
+    elif reason == "partial_page":
+        key, scale = key[:, :15], scale[:, :15]
+    elif reason == "scale_page_stride":
+        scale = torch.empty(3 * 17, dtype=torch.float16).as_strided(scale.shape, (17, 1, 1, 1))
     elif reason == "no_triton":
         runtime.scope["HAS_TRITON"] = False
     elif reason == "pcp":
