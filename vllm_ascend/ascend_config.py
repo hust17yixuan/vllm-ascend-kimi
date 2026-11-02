@@ -577,6 +577,9 @@ class AscendConfig:
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
+    # A3-only exact owner-prefix selection plus final candidate metadata for
+    # QSFA. Other adaptors retain their established selection and native ABI.
+    sfa_dcp_candidate_chain_opt: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True

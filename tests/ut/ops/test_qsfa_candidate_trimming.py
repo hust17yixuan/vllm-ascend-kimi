@@ -23,6 +23,9 @@ PREFIX = r"""
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#define __aicore__
+#include "qsfa_candidate_metadata.h"
+struct QSFAT { static constexpr bool hasCandidateMetadata=ENABLE_METADATA; };
 enum class QSFA_LAYOUT {TND, BSND, BNSD};
 constexpr int V_TEMPLATE=0, TEMPLATE_MODE=0;
 constexpr auto LAYOUT_T=QSFA_LAYOUT::TND;
@@ -34,7 +37,7 @@ struct GM {
         if(i>=data.size()) throw std::runtime_error("out-of-bounds GM read");
         return data[i];
     }
-} topKGm, actualSeqLengthsQGm;
+} topKGm, actualSeqLengthsQGm, candidateMetadataGm;
 struct {
     uint64_t sparseBlockCount=2048,sparseBlockSize=1,qSeqSize=1;
     uint32_t sparseMode=3,mBaseSize=128,gSize=128,kvHeadNum=1;
@@ -59,6 +62,7 @@ void check(const std::vector<int32_t>& row,uint64_t want,
     actualSeqLengthsQGm.data={static_cast<int32_t>(batch)};
     std::copy(row.begin(),row.end(),topKGm.data.begin()+(batch+query)*2048);
     topKGm.reads=0;
+    candidateMetadataGm.data.assign((batch+query+1)*2,-1);
     production(batch?1:0,query,0);
     if(tempLoopInfo.curActualSeqLen!=want) {
         std::cerr<<"case "<<cases<<" expected "<<want<<" got "
@@ -129,12 +133,15 @@ class CandidateTrimmingTest(unittest.TestCase):
             self.skipTest("C++17 host compiler unavailable")
         with tempfile.TemporaryDirectory(prefix="qsfa-candidates-") as directory:
             cpp, executable = Path(directory) / "test.cpp", Path(directory) / "test"
-            for layout in ["TND", "BSND"]:
-                with self.subTest(layout=layout):
+            for layout, metadata in [(layout, metadata) for layout in ["TND", "BSND"] for metadata in [False, True]]:
+                with self.subTest(layout=layout, metadata=metadata):
                     prefix = PREFIX.replace("LAYOUT_T=QSFA_LAYOUT::TND", f"LAYOUT_T=QSFA_LAYOUT::{layout}")
+                    prefix = prefix.replace("ENABLE_METADATA", "true" if metadata else "false")
                     cpp.write_text(prefix + production_body() + SUFFIX, encoding="utf-8")
                     build = subprocess.run(
-                        [compiler, "-std=c++17", "-O2", str(cpp), "-o", str(executable)], capture_output=True, text=True
+                        [compiler, "-std=c++17", "-O2", "-I", str(HEADER.parent), str(cpp), "-o", str(executable)],
+                        capture_output=True,
+                        text=True,
                     )
                     self.assertEqual(build.returncode, 0, build.stderr)
                     run = subprocess.run([str(executable)], capture_output=True, text=True)

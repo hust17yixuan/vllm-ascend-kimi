@@ -2118,6 +2118,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # A sharded-decode PCP rank can own no request but must still write
         # and gather KV with the other ranks.
         has_local_query = attn_metadata.num_actual_tokens > 0
+        candidate_metadata = None
         if self.runtime_has_indexer:
             # One unified indexer call: k path -> cache write -> top-k
             # selection (the selection kernel reads the freshly written
@@ -2129,6 +2130,19 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+            indexer_kwargs = {}
+            if (
+                has_local_query
+                and kv_cache[0].dtype == torch.int8
+                and not self.skip_topk
+                and getattr(self.indexer, "_sharded_dcp", False)
+                and getattr(self.indexer, "_local_topk", False)
+                and getattr(self.indexer, "_candidate_chain_opt", False)
+                and getattr(indexer_attn_metadata, "topk_selector", None) is None
+                and DeviceOperator.supports_sparse_candidate_metadata()
+                and self.indexer.topk_tokens == 2048
+            ):
+                indexer_kwargs["return_candidate_metadata"] = True
             topk_indices = self.indexer(
                 hidden_states,
                 q_c,
@@ -2136,7 +2150,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 indexer_attn_metadata,
                 compute_topk=not self.skip_topk and has_local_query,
                 attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
+                **indexer_kwargs,
             )
+            if indexer_kwargs:
+                topk_indices, candidate_metadata = topk_indices
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
             elif self.use_index_cache and has_local_query:
@@ -2167,6 +2184,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     attn_metadata,
                     actual_seq_lengths_query,
                     actual_seq_lengths_key,
+                    **({"candidate_metadata": candidate_metadata} if candidate_metadata is not None else {}),
                 )
 
         if has_local_query:

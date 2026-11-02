@@ -39,7 +39,10 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
 )
-from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.context_parallel.sharded_indexer import (
+    use_local_topk_output,
+    use_owner_prefix_candidates,
+)
 from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
 from vllm_ascend.device.device_op import DeviceOperator
@@ -245,6 +248,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
         self._dsa_cp_active = enable_dsa_cp()
         self._sharded_dcp = enable_sfa_dcp_sharded_indexer()
+        self._candidate_chain_opt = use_owner_prefix_candidates(
+            get_ascend_config().sfa_dcp_candidate_chain_opt,
+            native_int8_sparse=uses_native_int8_sparse_adaptor(get_current_hardware_profile()),
+        )
+        self._candidate_fp32_radix = (
+            get_ascend_config().sfa_dcp_candidate_chain_opt
+            and uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+        )
         self._local_topk = False
         self._dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         if self._sharded_dcp:
@@ -701,7 +712,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         indexer_metadata: AscendSFAIndexerMetadata,
         compute_topk: bool = True,
         attn_q_gather_handle: torch.distributed.Work | None = None,
-    ) -> torch.Tensor | None:
+        return_candidate_metadata: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """Full indexer pipeline: k path -> cache write -> top-k selection.
 
         The k path output is persisted first because the selection kernel
@@ -818,14 +830,23 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
                 )
-            return distributed_topk(
+            candidate_metadata = (
+                torch.empty((indices.shape[0], 2), dtype=torch.int32, device=indices.device)
+                if return_candidate_metadata
+                else None
+            )
+            result = distributed_topk(
                 indices,
                 scores,
                 get_dcp_group(),
                 self.topk_tokens,
                 self._dcp_interleave,
                 return_local=self._local_topk,
+                optimize_owner_prefix=self._candidate_chain_opt,
+                prefer_fp32_radix=self._candidate_fp32_radix,
+                **({"candidate_metadata": candidate_metadata} if candidate_metadata is not None else {}),
             )
+            return (result, candidate_metadata) if return_candidate_metadata else result
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,

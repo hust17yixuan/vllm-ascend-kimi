@@ -49,7 +49,7 @@ enum class QUANT_SCALE_REPO_MODE {
 
 template <typename Q_T, typename KV_T, typename OUT_T, const bool FLASH_DECODE = false,
 	  QSFA_LAYOUT LAYOUT_T = QSFA_LAYOUT::BSND, QSFA_LAYOUT KV_LAYOUT_T = QSFA_LAYOUT::BSND,
-          const int TEMPLATE_MODE = C_TEMPLATE, typename... Args>
+          const int TEMPLATE_MODE = C_TEMPLATE, const bool HAS_CANDIDATE_METADATA = false, typename... Args>
 struct QSFAType {
     using queryType = Q_T;
     using kvType = KV_T;
@@ -59,6 +59,7 @@ struct QSFAType {
     static constexpr QSFA_LAYOUT layout = LAYOUT_T;
     static constexpr QSFA_LAYOUT kvLayout = KV_LAYOUT_T;
     static constexpr int templateMode = TEMPLATE_MODE;
+    static constexpr bool hasCandidateMetadata = HAS_CANDIDATE_METADATA;
     static constexpr bool pageAttention = (KV_LAYOUT_T == QSFA_LAYOUT::PA_BSND);
 };
 
