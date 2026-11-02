@@ -124,6 +124,8 @@ def test_generic_merge_does_not_assume_owner_sharding(presorted, owner_sharded, 
         triton=SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
         init_device_properties_triton=Mock(),
         get_vectorcore_num=lambda: 64,
+        uses_native_int8_sparse_adaptor=lambda profile: False,
+        get_current_hardware_profile=lambda: object(),
         _merge_owner_prefix=prefix,
         _merge_candidates=generic,
     )

@@ -96,7 +96,9 @@ def load_kernels(path, names):
     assert {node.name for node in functions} == set(names)
     for node in functions:
         node.decorator_list = []
-    exec(compile(ast.Module(body=constants + functions, type_ignores=[]), str(ROOT / path), "exec"), scope)
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    code = ast.fix_missing_locations(ast.Module(body=[future, *constants, *functions], type_ignores=[]))
+    exec(compile(code, str(ROOT / path), "exec"), scope)
     return tl, scope
 
 
@@ -143,6 +145,8 @@ def test_supported_topk_uses_fused_merge_without_chip_probe():
         ),
         init_device_properties_triton=Mock(),
         get_vectorcore_num=lambda: 64,
+        uses_native_int8_sparse_adaptor=lambda profile: False,
+        get_current_hardware_profile=lambda: object(),
         _merge_candidates=kernel,
         is_950=probe,
     )
@@ -163,6 +167,8 @@ def test_grouped_dispatch_preserves_original_owner_coordinates():
         triton=SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length(), cdiv=lambda n, d: (n + d - 1) // d),
         init_device_properties_triton=Mock(),
         get_vectorcore_num=lambda: 40,
+        uses_native_int8_sparse_adaptor=lambda profile: False,
+        get_current_hardware_profile=lambda: object(),
         _merge_candidates=kernel,
         torch=SimpleNamespace(empty=Mock(return_value=partial), int32=np.int32),
     )
@@ -355,7 +361,7 @@ def test_fused_merge_exact_order_and_program_owned_rows(world, local_rank, local
 
 
 @pytest.mark.parametrize("world", [3, 8, 16])
-@pytest.mark.parametrize("group_size", [2, 4, 8])
+@pytest.mark.parametrize("group_size", [2, 4, 6, 8])
 @pytest.mark.parametrize("topk", [7, 2048])
 @pytest.mark.parametrize("return_local", [False, True])
 def test_grouped_merge_preserves_global_selection_and_owner_mapping(world, group_size, topk, return_local):
