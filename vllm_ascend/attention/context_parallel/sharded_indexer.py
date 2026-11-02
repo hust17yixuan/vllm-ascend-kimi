@@ -94,6 +94,7 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
             group.rank_in_group,
             interleave,
             sort_candidates=presorted,
+            fuse_sort=return_local and presorted,
         )
         gathered = group.all_gather(packed, dim=0)
         merge_packed_candidates(
@@ -105,5 +106,6 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
             interleave=interleave,
             out=output[start:end],
             presorted=presorted,
+            owner_sharded=return_local and presorted,
         )
     return output
