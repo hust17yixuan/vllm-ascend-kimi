@@ -16,6 +16,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -377,3 +378,66 @@ def test_optimized_and_legacy_builds_preserve_all_attention_inputs(runtime):
         else:
             assert value == other, name
     assert len(runtime.calls) == 2
+
+
+@pytest.mark.parametrize("hardware", ["A5", "A2"])
+def test_other_hardware_does_not_enter_a3_decode_predicate(runtime, monkeypatch, hardware):
+    builder, common = make_builder(runtime, hardware=hardware), make_common(runtime)
+
+    def forbidden(*args):
+        raise AssertionError("non-A3 metadata must not enter the A3 decode predicate")
+
+    monkeypatch.setattr(builder, "_can_use_local_decode_metadata", forbidden)
+    result = build(builder, common)
+    assert len(runtime.calls) == 2
+    torch.testing.assert_close(
+        result.block_table, torch.tensor([list(range(20, 28)), list(range(40, 48))], dtype=torch.int32)
+    )
+
+
+@pytest.mark.parametrize("state", ["DecodeOnly", "SpecDecoding"])
+def test_proven_decode_does_not_repeat_tensor_based_classification(runtime, monkeypatch, state):
+    builder, common = make_builder(runtime), make_common(runtime, state=state)
+    original = runtime.scope["split_decodes_and_prefills"]
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setitem(runtime.scope, "split_decodes_and_prefills", observe)
+    result = build(builder, common)
+    assert (result.num_decodes, result.num_prefills, result.num_decode_tokens) == (2, 0, 5)
+    assert len(calls) == 1, "the DCP wrapper must reuse the already-proven pure-decode counts"
+
+
+class RecordLengthConversions(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.temporary_lengths = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func == torch.ops.aten._to_copy.default and args[0].shape == (2,) and kwargs.get("dtype") == torch.int32:
+            self.temporary_lengths.append(func)
+        return func(*args, **kwargs)
+
+
+@pytest.mark.parametrize("source_dtype", [torch.int32, torch.int64])
+def test_a3_decode_copies_fresh_lengths_into_existing_int32_buffer(runtime, source_dtype):
+    builder, common = make_builder(runtime), make_common(runtime)
+    # A strided source also catches accidental assumptions about contiguity.
+    common.dcp_local_seq_lens = torch.tensor([11, -99, 13, -99], dtype=source_dtype)[::2]
+    pointer = builder.dcp_local_seq_lens_buf.data_ptr()
+    with RecordLengthConversions() as recorded:
+        first = build(builder, common)
+        torch.testing.assert_close(first.dcp_context.seq_lens, torch.tensor([11, 13], dtype=torch.int32))
+        common.dcp_local_seq_lens.copy_(torch.tensor([13, 11], dtype=source_dtype))
+        common.num_reqs = 1
+        common.num_actual_tokens = 1
+        common.max_query_len = 1
+        result = build(builder, common)
+    assert result.dcp_context.seq_lens.data_ptr() == pointer
+    torch.testing.assert_close(result.dcp_context.seq_lens, torch.tensor([13], dtype=torch.int32))
+    assert (result.num_decodes, result.num_prefills, result.num_decode_tokens) == (1, 0, 1)
+    assert recorded.temporary_lengths == [], "copy_ must convert directly into the persistent destination"

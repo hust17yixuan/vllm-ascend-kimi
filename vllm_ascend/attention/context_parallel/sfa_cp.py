@@ -972,6 +972,7 @@ class AscendSFADCPMetadataBuilder(
     AscendSFAMetadataBuilder,
 ):
     _use_local_decode_metadata: bool = False
+    _LOCAL_DECODE_STATES = frozenset({AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding})
 
     def __init__(
         self,
@@ -1179,7 +1180,7 @@ class AscendSFADCPMetadataBuilder(
     def _can_use_local_decode_metadata(self, common_attn_metadata: AscendCommonAttentionMetadata) -> bool:
         if not self._use_local_decode_metadata or self.nope:
             return False
-        if common_attn_metadata.attn_state not in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}:
+        if common_attn_metadata.attn_state not in self._LOCAL_DECODE_STATES:
             return False
         if common_attn_metadata.num_reqs == 0 or common_attn_metadata.num_actual_tokens == 0:
             return False
@@ -1215,11 +1216,13 @@ class AscendSFADCPMetadataBuilder(
         num_reqs = common_attn_metadata.num_reqs
         num_input_tokens = common_attn_metadata.num_input_tokens
         dcp_block_table = self._get_dcp_local_block_table(full_dcp_block_table, num_reqs)
-        if (
-            global_dcp_block_table is None
+        use_local_decode_metadata = (
+            self._use_local_decode_metadata
+            and global_dcp_block_table is None
             and global_dcp_num_blocks is None
             and self._can_use_local_decode_metadata(common_attn_metadata)
-        ):
+        )
+        if use_local_decode_metadata:
             block_table_view = dcp_block_table
             slot_mapping_view = dcp_slot_mapping
         else:
@@ -1244,21 +1247,29 @@ class AscendSFADCPMetadataBuilder(
         dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
         if dcp_local_seq_lens is None:
             dcp_local_seq_lens = self._get_dcp_local_seq_lens(metadata.seq_lens)
-        local_seq_lens_src = dcp_local_seq_lens[:num_reqs].to(
-            device=self.device,
-            dtype=torch.int32,
-            non_blocking=True,
-        )
-        self.dcp_local_seq_lens_buf[:num_reqs].copy_(local_seq_lens_src, non_blocking=True)
         local_seq_lens = self.dcp_local_seq_lens_buf[:num_reqs]
-
-        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
-            common_attn_metadata,
-            decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=(
-                self.dcp_enabled and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
-            ),
-        )
+        if use_local_decode_metadata:
+            # copy_ converts into the persistent destination; do not allocate
+            # an intermediate device/dtype conversion on the A3 decode path.
+            local_seq_lens.copy_(dcp_local_seq_lens[:num_reqs], non_blocking=True)
+            # Eligibility already proved that every active request is decode.
+            # Avoid re-creating query-length/mask tensors to classify it again.
+            num_decodes, num_prefills = num_reqs, 0
+            num_decode_tokens = common_attn_metadata.num_actual_tokens
+        else:
+            local_seq_lens_src = dcp_local_seq_lens[:num_reqs].to(
+                device=self.device,
+                dtype=torch.int32,
+                non_blocking=True,
+            )
+            local_seq_lens.copy_(local_seq_lens_src, non_blocking=True)
+            num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=(
+                    self.dcp_enabled and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+                ),
+            )
         kv_gather_block_ids = None
         kv_gather_block_table = None
         if (num_prefills > 0 or metadata.pcp_has_global_prefill) and not enable_sfa_dcp_sharded_indexer(
