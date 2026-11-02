@@ -286,3 +286,67 @@ def _fused_dcp_lse_combine_batched_kernel(
             merged += tl.where(local_valid, local_output, 0.0) * local_weight
         output_offsets = token_idx * output_stride_t + head_idx * output_stride_h + d_offsets * output_stride_d
         tl.store(output_ptr + output_offsets, merged, mask=d_mask)
+
+
+@triton.jit
+def _fused_dcp_lse_combine_a3_small_kernel(
+    recv_ptr,
+    output_ptr,
+    recv_stride_rank,
+    recv_stride_scatter,
+    recv_stride_replicated,
+    recv_stride_d,
+    output_stride_t,
+    output_stride_h,
+    output_stride_d,
+    head_dim,
+    num_heads,
+    total_rows,
+    DCP_SIZE: tl.constexpr,
+    BLOCK_RANKS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    """Decode LSE once per row pair, preserving rank-order FP32 accumulation."""
+    pid = tl.program_id(0)
+    programs = tl.num_programs(0)
+    d = tl.arange(0, BLOCK_D)[None, :]
+    ranks = tl.arange(0, BLOCK_RANKS)[:, None]
+    for start in range(pid * BLOCK_ROWS, total_rows, programs * BLOCK_ROWS):
+        row = start + tl.arange(0, BLOCK_ROWS)[:, None]
+        row_mask = row < total_rows
+        token = (row // num_heads).to(tl.int64)
+        head = (row % num_heads).to(tl.int64)
+        base = (
+            ranks * recv_stride_rank
+            + tl.trans(head) * recv_stride_scatter
+            + tl.trans(token) * recv_stride_replicated
+            + head_dim * recv_stride_d
+        )
+        mask = (ranks < DCP_SIZE) & tl.trans(row_mask)
+        code = tl.load(recv_ptr + base, mask, 0.0).to(tl.float32)
+        hi = tl.load(recv_ptr + base + recv_stride_d, mask, 0.0).to(tl.float32)
+        mid = tl.load(recv_ptr + base + 2 * recv_stride_d, mask, 0.0).to(tl.float32)
+        lo = tl.load(recv_ptr + base + 3 * recv_stride_d, mask, 0.0).to(tl.float32)
+        sign = tl.where(code < 0.0, -1.0, 1.0)
+        lses = sign * (hi * 65536.0 + mid * 256.0 + lo) * tl.exp2(tl.abs(code) - 128.0 - 23.0)
+        valid = mask & (code != 0.0) & (tl.abs(lses) < float("inf"))
+        lses = tl.where(valid, lses, -float("inf"))
+        maximum = tl.max(lses, 0)[:, None]
+        maximum = tl.where(maximum != -float("inf"), maximum, 0.0)
+        weights = tl.exp(lses - tl.trans(maximum))
+        merged = tl.zeros((BLOCK_ROWS, BLOCK_D), tl.float32)
+        denominator = tl.zeros((BLOCK_ROWS, 1), tl.float32)
+        d_mask = row_mask & (d < head_dim)
+        for rank in tl.range(0, DCP_SIZE, loop_unroll_factor=1):
+            index = tl.full((1, BLOCK_ROWS), rank, tl.int32)
+            weight = tl.trans(tl.gather(weights, index, 0))
+            rank_valid = tl.trans(tl.gather(valid, index, 0))
+            output_base = rank * recv_stride_rank + head * recv_stride_scatter + token * recv_stride_replicated
+            value = tl.load(recv_ptr + output_base + d * recv_stride_d, d_mask, 0.0).to(tl.float32)
+            # Mask before multiplying: zero weight must not propagate NaN.
+            merged += tl.where(rank_valid, value, 0.0) * weight
+            denominator += weight
+        merged /= tl.where(denominator > 0.0, denominator, 1.0)
+        offsets = token * output_stride_t + head * output_stride_h + d * output_stride_d
+        tl.store(output_ptr + offsets, merged, d_mask)

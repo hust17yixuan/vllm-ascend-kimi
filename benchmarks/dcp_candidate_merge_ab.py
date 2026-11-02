@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--rows", type=int, default=128)
     parser.add_argument("--world", type=int, default=16)
     parser.add_argument("--score-dtype", choices=("fp32", "bf16"), default="fp32")
-    parser.add_argument("--group-sizes", type=int, nargs="+", default=[0, 2, 4, 8])
+    parser.add_argument("--group-sizes", type=int, nargs="+", default=[0, 2, 4, 6, 8])
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--only", nargs="+")

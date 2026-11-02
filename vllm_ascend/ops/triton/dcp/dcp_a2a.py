@@ -8,12 +8,32 @@ from vllm.distributed.parallel_state import GroupCoordinator, _groups
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import is_950, uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
+    _fused_dcp_lse_combine_a3_small_kernel,
     _fused_dcp_lse_combine_batched_kernel,
     _pack_dcp_output_lse_batched_kernel,
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+_A3_SMALL_COMBINE_MAX_RANKS = 32
+
+
+def _a3_small_combine_rows(dtype, scatter_dim, head_dim, rows, world, cores, has_local, return_lse):
+    """Keep two rows per core for small BF16 head-scatter decode workloads."""
+    if (
+        dtype == torch.bfloat16
+        and scatter_dim == 1
+        and 0 < head_dim <= 512
+        and 1 < world <= _A3_SMALL_COMBINE_MAX_RANKS
+        and 2 * cores <= rows < 4 * cores
+        and cores > 0
+        and not has_local
+        and not return_lse
+    ):
+        return 2
+    return 0
 
 
 @triton.jit
@@ -443,6 +463,26 @@ def fused_dcp_lse_combine(
     init_device_properties_triton()
     vector_cores = get_vectorcore_num()
     grid_size = total_rows if total_rows < vector_cores else vector_cores
+    if uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+        small_rows = _a3_small_combine_rows(
+            recv.dtype, scatter_dim, head_dim, total_rows, dcp_size, vector_cores, local_output is not None, return_lse
+        )
+        if small_rows:
+            _fused_dcp_lse_combine_a3_small_kernel[(min(vector_cores, triton.cdiv(total_rows, small_rows)),)](
+                recv,
+                output,
+                *recv.stride(),
+                *output.stride(),
+                head_dim,
+                num_heads,
+                total_rows,
+                DCP_SIZE=dcp_size,
+                BLOCK_RANKS=triton.next_power_of_2(dcp_size),
+                BLOCK_D=triton.next_power_of_2(head_dim),
+                BLOCK_ROWS=small_rows,
+                multibuffer=False,
+            )
+            return output
     # Wider tiles need a bounded DCP and more rows on small-DCP cases.
     # Strided local features regress for DCP 1-2 when D > 256.
     batched = (

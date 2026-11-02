@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.sparse_index_remap import _a5_sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -15,6 +17,27 @@ PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
 MIN_FUSED_SORT_ROW_PERCENT = 75
+_A3_MERGE_GROUP_SIZES = (2, 4, 6, 8)
+
+
+def _a3_merge_group_size(rows: int, world_size: int, cores: int) -> int:
+    """Reduce the worst-case merge waves without changing the A5 policy."""
+    best = MERGE_RANKS_PER_GROUP
+    if rows <= 0 or world_size <= 1 or cores <= 0:
+        return best
+    row_waves = (rows + min(rows, cores) - 1) // min(rows, cores)
+
+    def work(group_size):
+        groups = (world_size + group_size - 1) // group_size
+        group_waves = (rows * groups + cores - 1) // cores
+        return group_waves * (min(group_size, world_size) - 1) + row_waves * (groups - 1)
+
+    best_work = work(best)
+    for candidate in _A3_MERGE_GROUP_SIZES:
+        candidate_work = work(candidate)
+        if candidate_work < best_work:
+            best, best_work = candidate, candidate_work
+    return best
 
 
 @triton.jit(do_not_specialize=["ROWS"])
@@ -591,11 +614,14 @@ def merge_packed_candidates(
         owners = world_size
         # These are host integers. Triton's constexpr wrappers add measurable
         # Python dispatch overhead to small eager batches.
-        groups = (world_size + MERGE_RANKS_PER_GROUP - 1) // MERGE_RANKS_PER_GROUP
+        group_size = MERGE_RANKS_PER_GROUP
+        if presorted and uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+            group_size = _a3_merge_group_size(rows, world_size, cores)
+        groups = (world_size + group_size - 1) // group_size
         row_waves = (rows + programs - 1) // programs
         group_waves = (rows * groups + cores - 1) // cores
         serial_work = row_waves * (world_size - 1)
-        grouped_work = group_waves * (MERGE_RANKS_PER_GROUP - 1) + row_waves * (groups - 1)
+        grouped_work = group_waves * (group_size - 1) + row_waves * (groups - 1)
         # Extra scratch traffic and a second launch need enough saved merge
         # waves to pay off. The Q1..512 sweep supports this 10% margin; large
         # batches with already balanced row ownership keep the single pass.
@@ -612,7 +638,7 @@ def merge_packed_candidates(
                 interleave,
                 block.bit_length() - 1,
                 True,
-                GROUP_SIZE=MERGE_RANKS_PER_GROUP,
+                GROUP_SIZE=group_size,
                 multibuffer=False,
             )
             packed, world_size, local_k = partial, groups, topk
