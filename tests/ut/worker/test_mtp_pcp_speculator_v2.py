@@ -5,6 +5,7 @@
 import json
 from contextlib import nullcontext
 from dataclasses import replace as dataclass_replace
+from importlib.machinery import ModuleSpec
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -166,15 +167,9 @@ def test_draft_runtime_config_preserves_target_worker_topology(
             assert changes["decode_context_parallel_size"] == (1 if target_pcp_size > 1 else dcp_size)
         if "model_config" in changes:
             assert changes["parallel_config"].decode_context_parallel_size == (1 if target_pcp_size > 1 else dcp_size)
-        if config is target_config and "model_config" not in changes:
-            reconstructed_parallel = changes["parallel_config"]
-            # model_config is swapped in after validation (V1 parity), so this
-            # branch runs on every build; record only a real DCP normalization.
-            if (
-                reconstructed_parallel.decode_context_parallel_size
-                != target_parallel_config.decode_context_parallel_size
-            ):
-                captured["reconstruction_dcp_size"] = reconstructed_parallel.decode_context_parallel_size
+        if config is target_parallel_config and changes.get("prefill_context_parallel_size") == 1:
+            if changes["decode_context_parallel_size"] != target_parallel_config.decode_context_parallel_size:
+                captured["reconstruction_dcp_size"] = changes["decode_context_parallel_size"]
         values = vars(config).copy()
         values.update(changes)
         if config is target_config and values["engram_config"] is not None:
@@ -370,6 +365,76 @@ def test_replicated_pcp_draft_eplb_policy(eplb_worker_config, tp_size, pcp_size,
     assert config.parallel_config.prefill_context_parallel_size == pcp_size
     assert config.parallel_config.enable_eplb == enabled
     assert config.parallel_config.eplb_config.num_redundant_experts == redundant
+
+
+@pytest.mark.parametrize("tp_size,pcp_size", [(1, 8), (8, 1), (2, 4)])
+def test_draft_config_preserves_target_megamoe_capacity(eplb_worker_config, monkeypatch, tp_size, pcp_size):
+    from vllm_ascend import ascend_config as ac
+    from vllm_ascend import ascend_forward_context as afc
+    from vllm_ascend import utils
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.worker.v2.spec_decode import pcp_utils
+
+    hardware = get_hardware_profile(AscendDeviceType.A5)
+    monkeypatch.setattr(ac, "get_current_hardware_profile", lambda: hardware)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: hardware)
+    monkeypatch.setattr(ac, "_MEGA_MOE_SUPPORTED", True)
+    find_spec = ac.importlib.util.find_spec
+    monkeypatch.setattr(
+        ac.importlib.util,
+        "find_spec",
+        lambda name, *args: ModuleSpec(name, loader=None) if name == "cann_ops_transformer" else find_spec(name, *args),
+    )
+    monkeypatch.setattr(ac, "_INIT_VLLM_CONFIG", None)
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(utils, "_IS_MOE_MODEL", None)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=tp_size * pcp_size))
+
+    target = replace(
+        eplb_worker_config,
+        parallel_config=replace(
+            eplb_worker_config.parallel_config,
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=pcp_size,
+            enable_eplb=False,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=128, max_num_batched_tokens=16384, max_num_seqs=64, is_encoder_decoder=False
+        ),
+        additional_config={"enable_fused_mc2": 2},
+    )
+
+    # Rebuilding VllmConfig would invoke the NPU platform hook and overwrite
+    # target settings. Exercise that hook even on CPU, and require no rebuild.
+    rebuilt_configs = []
+
+    def replace_and_publish(config, **changes):
+        result = replace(config, **changes)
+        if isinstance(result, VllmConfig):
+            rebuilt_configs.append(result)
+            ac.init_ascend_config(result)
+        return result
+
+    monkeypatch.setattr(pcp_utils, "replace", replace_and_publish)
+    target_ascend_config = ac.init_ascend_config(target)
+    assert target_ascend_config.enable_fused_mc2 == 1
+    assert ac.is_mega_moe_supported()
+    assert afc.is_moe_model(target)
+    assert afc.use_cann_megamoe(target)
+
+    draft, replicated = prepare_replicated_pcp_config(target)
+
+    assert rebuilt_configs == []
+    assert replicated is (pcp_size > 1)
+    assert (draft is target) is (pcp_size == 1)
+    assert draft.parallel_config.prefill_context_parallel_size == 1
+    assert target.parallel_config.prefill_context_parallel_size == pcp_size
+    afc.set_mc2_tokens_capacity(target, max_num_reqs=64, uniform_decode_query_len=4)
+    assert afc.get_mc2_tokens_capacity() == 16384
+    assert afc.get_mc2_tokens_capacity() // tp_size == 16384 // tp_size
+    assert ac.get_ascend_config() is target_ascend_config
+    assert ac.init_ascend_config(target) is target_ascend_config
 
 
 def test_pcp_only_eplb_draft_reaches_inherited_loader(eplb_worker_config):
