@@ -8,8 +8,9 @@ from vllm.distributed.parallel_state import GroupCoordinator, _groups
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
+    MAX_UNROLLED_COMBINE_ELEMENTS,
+    _encode_lse_fields,
     _fused_dcp_lse_combine_batched_kernel,
     _pack_dcp_output_lse_batched_kernel,
 )
@@ -77,28 +78,7 @@ def _pack_dcp_output_lse_kernel(
                 lse.to(send_ptr.dtype.element_ty),
             )
         else:
-            # Store a finite FP32 LSE as a signed exponent code plus three
-            # base-256 significand digits. Every stored value is an integer in
-            # [-255, 255], so FP16 and BF16 preserve it exactly.
-            finite_lse = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            abs_lse = tl.abs(lse)
-            nonzero_lse = abs_lse != 0.0
-            safe_abs_lse = tl.where(finite_lse & nonzero_lse, abs_lse, 1.0)
-            lse_exponent = tl.floor(tl.log2(safe_abs_lse))
-            lse_exponent = tl.maximum(-126.0, tl.minimum(lse_exponent, 127.0))
-            lse_exponent = tl.where(nonzero_lse, lse_exponent, 0.0)
-            significand = tl.where(
-                finite_lse & nonzero_lse,
-                abs_lse * tl.exp2(23.0 - lse_exponent),
-                0.0,
-            )
-            significand_hi = tl.floor(significand / 65536.0)
-            significand_remainder = significand - significand_hi * 65536.0
-            significand_mid = tl.floor(significand_remainder / 256.0)
-            significand_lo = significand_remainder - significand_mid * 256.0
-            exponent_code = lse_exponent + 128.0
-            exponent_code = tl.where(lse < 0.0, -exponent_code, exponent_code)
-            exponent_code = tl.where(finite_lse, exponent_code, 0.0)
+            exponent_code, significand_hi, significand_mid, significand_lo = _encode_lse_fields(lse)
             tl.store(
                 send_ptr + send_base + head_dim * send_stride_d,
                 exponent_code.to(send_ptr.dtype.element_ty),
@@ -331,11 +311,10 @@ def pack_dcp_output_lse(
     init_device_properties_triton()
     vector_cores = get_vectorcore_num()
     grid_size = total_rows if total_rows < vector_cores else vector_cores
-    # Keep enough row tiles to occupy the A5 vector cores. Feature-strided
+    # Keep enough row tiles to occupy the vector cores. Feature-strided
     # loads can regress with batching, especially for wide heads.
     batched = (
-        is_950()
-        and partial_output.dtype == torch.bfloat16
+        partial_output.dtype == torch.bfloat16
         and scatter_dim == 1
         and head_dim <= 2048
         and total_rows >= 8 * vector_cores
@@ -361,8 +340,8 @@ def pack_dcp_output_lse(
             LSE_PACK_DIM=lse_pack_dim,
             FROM_STATS=softmax_sum is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
-            BLOCK_ROWS=32 if head_dim == 512 else 8,
-            OUTPUT_HEAD_MAJOR=head_dim == 512 and num_tokens >= 128,
+            BLOCK_ROWS=32 if head_dim == 512 and num_tokens >= 128 and partial_output.stride(-1) == 1 else 8,
+            OUTPUT_HEAD_MAJOR=head_dim == 512,
         )
         return send
     _pack_dcp_output_lse_kernel[(grid_size,)](
@@ -443,23 +422,30 @@ def fused_dcp_lse_combine(
     init_device_properties_triton()
     vector_cores = get_vectorcore_num()
     grid_size = total_rows if total_rows < vector_cores else vector_cores
-    # Wider tiles need a bounded DCP and more rows on small-DCP cases.
-    # Strided local features regress for DCP 1-2 when D > 256.
+    # Stream ranks so the live output accumulator is independent of DCP size.
+    # Four rows per core amortize the wider row tile; small workloads keep the
+    # scalar path. No chip model, token/head list or DCP whitelist is required.
     batched = (
-        is_950()
-        and recv.dtype == torch.bfloat16
-        and 1 <= dcp_size <= 8
+        recv.dtype == torch.bfloat16
         and scatter_dim == 1
         and head_dim <= 512
-        and total_rows >= (8 if dcp_size <= 2 and head_dim > 256 else 4) * vector_cores
-        and (local_output is not None or total_rows >= 8 * vector_cores)
-        and (local_output is None or dcp_size > 2 or head_dim <= 256 or local_output.stride(-1) == 1)
+        and total_rows >= 4 * vector_cores
+        # Feature-strided code exceeds 192 KiB UB on the measured A3;
+        # one-row coalesced loads produce invalid CANN 9.2 VEC parameters.
+        and (local_output is None or local_output.stride(-1) == 1)
         and not return_lse
     )
     if batched:
-        # Expose more row tiles for DCP8 decode: the old 32-row batches
-        # only exposed 48 tiles for 128 tokens * 12 heads.
-        block_rows = 8 if local_output is not None else (16 if dcp_size >= 4 else 32)
+        block_rows = 8
+        block_d = triton.next_power_of_2(head_dim)
+        # Unrolling amortizes loop overhead when cores process multiple tiles.
+        # Bound its live output tiles; larger worlds use the same streaming math.
+        rank_unroll = (
+            dcp_size
+            if total_rows >= 2 * block_rows * vector_cores
+            and dcp_size * block_rows * block_d <= MAX_UNROLLED_COMBINE_ELEMENTS
+            else 1
+        )
         grid_size = min(vector_cores, triton.cdiv(total_rows, block_rows))
         _fused_dcp_lse_combine_batched_kernel[(grid_size,)](
             recv,
@@ -476,11 +462,11 @@ def fused_dcp_lse_combine(
             DCP_SIZE=dcp_size,
             BLOCK_RANKS=triton.next_power_of_2(dcp_size),
             HAS_LOCAL=local_output is not None,
-            BLOCK_D=triton.next_power_of_2(head_dim),
-            # Larger row batches amortize the rank loop without a local FIA
-            # contribution. Streaming ranks keeps the live UB state bounded.
+            COALESCED_LSE=True,
+            RANK_UNROLL=rank_unroll,
+            BLOCK_D=block_d,
             BLOCK_ROWS=block_rows,
-            multibuffer=local_output is not None,
+            multibuffer=False,
         )
         return output
     _fused_dcp_lse_combine_kernel[(grid_size,)](

@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.ops.triton.dcp import dcp_a2a
 from vllm_ascend.ops.triton.dcp.dcp_a2a import (
     fused_dcp_lse_combine,
@@ -500,3 +501,56 @@ def test_combine_with_raw_local_fia(scatter_dim, dcp_size, head_dim, local_dtype
     expected_lse = torch.logsumexp(lses.masked_fill(~torch.isfinite(lses), -torch.inf), dim=0)
     torch.testing.assert_close(actual[..., :head_dim], expected, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(actual[..., head_dim], expected_lse, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("ranks,heads", [(4, 12), (5, 24), (8, 12), (9, 16)])
+@torch.inference_mode()
+def test_a3_coalesced_lse_loads_and_graph(monkeypatch, ranks, heads):
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("The coalesced load specialization is qualified on A3")
+    tokens, dim = 64, 512
+    torch.manual_seed(2026 + ranks)
+    history = torch.randn(ranks, tokens, heads, dim, device="npu", dtype=torch.bfloat16)
+    history_lse = torch.randn(ranks, tokens, heads, 1, device="npu", dtype=torch.float32) * 20
+    local = torch.randn(tokens, heads, dim, device="npu", dtype=torch.bfloat16)
+    local_lse = torch.randn(tokens, heads, 1, device="npu", dtype=torch.float32) * 20
+    history[:, 0, 0] = torch.nan
+    history_lse[:, 0, 0] = -torch.inf
+    local[0, 0] = torch.nan
+    local_lse[0, 0] = torch.nan
+    history[0, 1, 1] = torch.nan
+    history_lse[0, 1, 1] = torch.nan
+    recv = pack_dcp_output_lse(
+        history.transpose(0, 1).reshape(tokens, ranks * heads, dim),
+        history_lse.transpose(0, 1).reshape(tokens, ranks * heads, 1),
+        ranks,
+        1,
+    )
+    expected = _reference_merge(
+        torch.cat((history, local.unsqueeze(0))),
+        torch.cat((history_lse[..., 0], local_lse[..., 0].unsqueeze(0))),
+    )
+    launches = []
+    original = dcp_a2a._fused_dcp_lse_combine_batched_kernel
+
+    class LaunchSpy:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(kwargs)
+                return original[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(dcp_a2a, "_fused_dcp_lse_combine_batched_kernel", LaunchSpy())
+    actual = fused_dcp_lse_combine(recv, dim, 1, local_output=local, local_lse=local_lse)
+    min_rows = (10 if ranks == 4 else 12) * dcp_a2a.get_vectorcore_num()
+    assert len(launches) == int(tokens * heads >= min_rows)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    assert torch.isfinite(actual).all()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        replayed = fused_dcp_lse_combine(recv, dim, 1, local_output=local, local_lse=local_lse)
+    local.mul_(0.5)
+    graph.replay()
+    eager = fused_dcp_lse_combine(recv, dim, 1, local_output=local, local_lse=local_lse)
+    torch.testing.assert_close(replayed, eager, atol=0, rtol=0)
