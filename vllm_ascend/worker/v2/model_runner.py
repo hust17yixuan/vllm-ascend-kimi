@@ -72,6 +72,8 @@ from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
 )
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
     configure_dspark_kv_transfer,
@@ -141,6 +143,7 @@ class NPUModelRunner(GPUModelRunner):
     # backing allocation. Ascend MRV2 preserves that allocation and exposes
     # backend-specific views; MLA may use a page-strided fused/component view.
     supports_standardized_shared_kv_backing = True
+    _a3_host_preparation = False
 
     execute_model_state: ExecuteModelState | None
     kv_connector: KVConnector
@@ -256,6 +259,7 @@ class NPUModelRunner(GPUModelRunner):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        self._init_a3_host_preparation()
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -1329,6 +1333,40 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _init_a3_host_preparation(self) -> None:
+        self._a3_host_preparation = (
+            uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+            and enable_sfa_dcp_sharded_indexer(self.vllm_config)
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
+        if self._a3_host_preparation:
+            # CPU-only scratch never escapes into InputBatch, attention
+            # metadata or an asynchronous transfer. Public snapshots stay owned.
+            self._a3_req_indices = np.empty(self.max_num_reqs, dtype=np.intp)
+            self._a3_scheduled_tokens = np.empty(self.max_num_reqs, dtype=np.int32)
+            self._a3_computed_tokens = np.empty(self.max_num_reqs, dtype=np.int32)
+
+    def _update_a3_seq_lens_cpu(self, scheduler_output, req_ids, refresh_counts: bool) -> None:
+        indices = self._a3_req_indices
+        state = self.req_states
+        if refresh_counts:
+            cached = scheduler_output.scheduled_cached_reqs.req_ids
+            cached_indices = indices[: len(cached)]
+            for i, req_id in enumerate(cached):
+                cached_indices[i] = state.req_id_to_index[req_id]
+            # The existing event has completed before reading this D2H mirror.
+            # AscendRequestState's NumPy and torch host views share storage.
+            state.num_computed_tokens_np[cached_indices] = self.num_computed_tokens_cpu.numpy()[cached_indices]
+        size = len(req_ids)
+        indices = indices[:size]
+        scheduled = self._a3_scheduled_tokens[:size]
+        for i, req_id in enumerate(req_ids):
+            indices[i] = state.req_id_to_index[req_id]
+            scheduled[i] = scheduler_output.num_scheduled_tokens[req_id]
+        computed = self._a3_computed_tokens[:size]
+        np.take(state.num_computed_tokens_np, indices, out=computed)
+        np.add(computed, scheduled, out=self.input_buffers.seq_lens_np[:size])
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
@@ -1338,15 +1376,21 @@ class NPUModelRunner(GPUModelRunner):
 
         # Keep the exact host mirror for consumers such as FIA and PCP.
         # Device-length backends retain the scheduler's CPU upper bound.
-        if not self._skip_spec_cpu_length_sync and (
+        refresh_counts = not self._skip_spec_cpu_length_sync and (
             (self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config))
             or self.sync_spec_pp_cpu_counts
-        ):
+        )
+        if refresh_counts:
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                req_index = self.req_states.req_id_to_index[req_id]
-                self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+            if not self._a3_host_preparation:
+                for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+                    req_index = self.req_states.req_id_to_index[req_id]
+                    self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+
+        if self._a3_host_preparation:
+            self._update_a3_seq_lens_cpu(scheduler_output, req_ids, refresh_counts)
+            return
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.

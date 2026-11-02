@@ -35,6 +35,8 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, all_mla_use_flashmla
+from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -57,6 +59,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    _a3_host_metadata = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -67,6 +70,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config, self.replicated_pcp = prepare_replicated_pcp_config(vllm_config)
         super().__init__(vllm_config, device)
+        self._init_a3_host_metadata()
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self.attn_architecture: str | None = None
@@ -260,10 +264,31 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.vllm_config.cache_config.block_size
             )
 
+    def _init_a3_host_metadata(self) -> None:
+        self._a3_host_metadata = uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+        if self._a3_host_metadata:
+            self._a3_draft_decode_mask = None
+            self._a3_query_lens_cache = None
+
+    def _get_a3_draft_decode_mask(self, num_reqs_padded: int) -> torch.Tensor:
+        # This mask is always false and read-only to metadata consumers. Unlike
+        # valid lengths, it carries no request- or step-dependent state.
+        if not 0 <= num_reqs_padded <= self.max_num_reqs:
+            return torch.zeros(num_reqs_padded, dtype=torch.bool)
+        if self._a3_draft_decode_mask is None or self._a3_draft_decode_mask.numel() != num_reqs_padded:
+            # Keep the exact shape to avoid even a tensor slice on repeated
+            # builds. Replace on shape changes so retained metadata stays valid.
+            self._a3_draft_decode_mask = torch.zeros(num_reqs_padded, dtype=torch.bool)
+        return self._a3_draft_decode_mask
+
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
+        is_prefilling = (
+            self._get_a3_draft_decode_mask(num_reqs_padded)
+            if self._a3_host_metadata and not self.use_dcp
+            else torch.zeros(num_reqs_padded, dtype=torch.bool)
+        )
         if not self.use_dcp:
             if self.attn_architecture == "MLA" and not self._draft_mla_uses_device_lengths:
                 # FIA consumes a host list of *valid* KV lengths. The target's
@@ -380,7 +405,15 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
         """Match FULL-graph query lengths to the padded request count."""
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
+        if self._a3_host_metadata:
+            key = (num_reqs_padded, self.num_query_per_req)
+            if self._a3_query_lens_cache is None or self._a3_query_lens_cache[0] != key:
+                # Replace rather than mutate: older metadata may retain its
+                # list after a graph shape or speculative width changes.
+                self._a3_query_lens_cache = (key, [(i + 1) * key[1] for i in range(key[0])])
+            query_lens_list = self._a3_query_lens_cache[1]
+        else:
+            query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
         for metadata in attn_metadata.values():
             if getattr(metadata, "external_flashmla", None) is not None:
                 continue
