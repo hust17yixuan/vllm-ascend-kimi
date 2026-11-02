@@ -1005,13 +1005,14 @@ class AscendSFADCPMetadataBuilder(
             device=device,
         )
         self.replicated_view_block_size = self.kernel_block_size
-        if kv_cache_spec.block_size % self.replicated_view_block_size != 0:
+        physical_block_size = getattr(kv_cache_spec, "block_table_block_size", None) or kv_cache_spec.block_size
+        if physical_block_size % self.replicated_view_block_size != 0:
             raise RuntimeError(
                 "SFA replicated view requires the KV cache block size "
-                f"({kv_cache_spec.block_size}) to be divisible by "
+                f"({physical_block_size}) to be divisible by "
                 f"{self.replicated_view_block_size}."
             )
-        self.blocks_per_phys_block = kv_cache_spec.block_size // self.replicated_view_block_size
+        self.blocks_per_phys_block = physical_block_size // self.replicated_view_block_size
         max_num_input_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         max_model_len = vllm_config.model_config.max_model_len
         total_cp_size = self.dcp_size
@@ -1019,7 +1020,7 @@ class AscendSFADCPMetadataBuilder(
         # the DCP physical KV layout only populates rank-local block columns.
         self.max_local_block_table_cols = get_sfa_dcp_max_local_block_table_cols(
             max_model_len,
-            kv_cache_spec.block_size,
+            physical_block_size,
             total_cp_size,
             self.blocks_per_phys_block,
         )
@@ -1527,10 +1528,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         )
 
     @staticmethod
-    def _finish_dcp_gather(
+    def _finish_dcp_packed_gather(
         context: DCPGatherContext,
         keep_view: bool = False,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> torch.Tensor:
         if context.handle is not None:
             context.handle.wait()
         gathered = context.gathered
@@ -1538,6 +1539,15 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             gathered = gathered.permute(context.restore_perm)
             if not keep_view:
                 gathered = gathered.contiguous()
+        return gathered
+
+    @classmethod
+    def _finish_dcp_gather(
+        cls,
+        context: DCPGatherContext,
+        keep_view: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        gathered = cls._finish_dcp_packed_gather(context, keep_view=keep_view)
         return torch.split(gathered, context.split_sizes, dim=-1)
 
     def _all_gather_dim_async(
@@ -1892,10 +1902,19 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # [T, H, D] storage behind the views;
         # additional-config sfa_dcp_force_tmajor_restore=true keeps the
         # t-major materialization selectable for comparison runs.
-        ql_nope, q_pe = self._finish_dcp_gather(
-            gather_context,
-            keep_view=not enable_sfa_dcp_force_tmajor_restore(),
-        )
+        packed_query_kwargs = {}
+        if kv_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+            # Quantized SFA consumes the complete gathered query on A3/A5.
+            # The adaptor materializes contiguous TND storage when needed.
+            packed_query_kwargs["packed_query"] = self._finish_dcp_packed_gather(
+                gather_context,
+                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
+            )
+        else:
+            ql_nope, q_pe = self._finish_dcp_gather(
+                gather_context,
+                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
+            )
         sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -1913,6 +1932,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             # query length, so SFA must not apply its right-down causal crop.
             sparse_mode=0,
             return_lse=True,
+            **packed_query_kwargs,
         )
         # On A5, derive LSE inside the existing transport pack kernel. Keep
         # the statistics as views; the packer accepts independent strides.

@@ -928,21 +928,28 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKv(const RunInfo &runInfo)
         WaitFlag<AscendC::HardEvent::MTE3_V>(0);
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(qsfaMergeMte3Idx & 1);
         LocalTensor<K_ROPE_T> mergeUb = kvMergUb_.template ReinterpretCast<K_ROPE_T>();
-        Duplicate(mergeUb, static_cast<K_ROPE_T>(0.0), constInfo.headDim);
+        // Each NZ column contains contiguous S2 rows. Fill several rows per
+        // transfer instead of issuing two strided DMAs for every invalid token.
+        // Reuse one 32 KiB half of the existing KV input buffer after the waits.
+        const uint32_t zeroRowsCapacity = INPUT1_BUFFER_OFFSET / (constInfo.headDim * sizeof(K_ROPE_T));
+        const int64_t zeroStart = qsfaS2GmStartOffset + qsfaMte2Size;
+        const uint32_t zeroRows = (qsfaS2GmLimit - zeroStart < zeroRowsCapacity) ?
+            static_cast<uint32_t>(qsfaS2GmLimit - zeroStart) : zeroRowsCapacity;
+        Duplicate(mergeUb, static_cast<K_ROPE_T>(0.0), zeroRows * constInfo.headDim);
         SetFlag<AscendC::HardEvent::V_MTE3>(0);
         WaitFlag<AscendC::HardEvent::V_MTE3>(0);
 
         DataCopyExtParams dataCopyParams;
-        dataCopyParams.blockCount = constInfo.headDim / blockElementNum;
-        dataCopyParams.blockLen = blockElementNum * sizeof(K_ROPE_T);
         dataCopyParams.srcStride = 0;
-        dataCopyParams.dstStride = (constInfo.s2BaseSize - 1) * blockElementNum * sizeof(K_ROPE_T);
-        for (int64_t s2GmOffset = qsfaS2GmStartOffset + qsfaMte2Size; s2GmOffset < qsfaS2GmLimit; s2GmOffset++) {
+        for (int64_t s2GmOffset = zeroStart; s2GmOffset < qsfaS2GmLimit; s2GmOffset += zeroRows) {
+            const uint32_t rows = (qsfaS2GmLimit - s2GmOffset < zeroRows) ?
+                static_cast<uint32_t>(qsfaS2GmLimit - s2GmOffset) : zeroRows;
+            dataCopyParams.blockCount = constInfo.headDim / blockElementNum;
+            dataCopyParams.blockLen = rows * blockElementNum * sizeof(K_ROPE_T);
+            dataCopyParams.dstStride = (constInfo.s2BaseSize - rows) * blockElementNum * sizeof(K_ROPE_T);
             DataCopyPad(kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 + s2GmOffset * blockElementNum],
                         mergeUb, dataCopyParams);
-        }
-        dataCopyParams.blockCount = constInfo.headDimRope / blockElementNum;
-        for (int64_t s2GmOffset = qsfaS2GmStartOffset + qsfaMte2Size; s2GmOffset < qsfaS2GmLimit; s2GmOffset++) {
+            dataCopyParams.blockCount = constInfo.headDimRope / blockElementNum;
             DataCopyPad(kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 + 512 * constInfo.headDim +
                                    s2GmOffset * blockElementNum],
                         mergeUb, dataCopyParams);

@@ -203,6 +203,59 @@ def test_fused_k_scale_cache_preserves_slots_pages_and_q(runtime, paired, overla
     candidate.wq_b.assert_called_once()
 
 
+@pytest.mark.parametrize("route", ["a5", "a3", "local"])
+def test_sharded_forward_preserves_a3_and_a5_candidate_contracts(runtime, monkeypatch, route):
+    model, _ = runtime.make(dtype=torch.int8 if route == "a3" else torch.float8_e4m3fn)
+    model._sharded_dcp = True
+    model._local_topk = False
+    model.topk_tokens, model._dcp_interleave = 16, 768
+    x, q, metadata = inputs()
+    metadata.topk_selector = None
+    metadata.block_table = torch.zeros(4, 1, dtype=torch.int32)
+    metadata.seq_lens = torch.tensor([6144, 6145, 6146, 6147], dtype=torch.int32)
+    metadata.local_visible_lengths = torch.ones(4, 1, dtype=torch.int32) if route == "local" else None
+    metadata.qli_dcp_args = (
+        dict(global_seq_lens=metadata.seq_lens, cp_world=8, cp_rank=7, cp_interleave=768) if route == "a5" else None
+    )
+    starts = torch.arange(5, dtype=torch.int32)
+    local_lengths = torch.full((4,), 768, dtype=torch.int32)
+    plan = torch.empty(1024, dtype=torch.int32)
+    model._get_local_qli_inputs = Mock(return_value=(starts, local_lengths, plan))
+    indices = torch.zeros(4, 1, 16, dtype=torch.int32)
+    scores = torch.ones(4, 1, 16, dtype=torch.float32 if route == "a3" else torch.bfloat16)
+    native, local = Mock(return_value=(indices, scores)), Mock(return_value=(indices, scores))
+    group = SimpleNamespace(world_size=8, rank_in_group=7)
+    runtime.scope.update(
+        DeviceOperator=SimpleNamespace(indexer_select_dcp_candidates=native, indexer_select_local_candidates=local),
+        uses_native_int8_sparse_adaptor=lambda _: route == "a3",
+        get_current_hardware_profile=lambda: None,
+        get_dcp_group=lambda: group,
+    )
+    merge = Mock(return_value=indices)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.context_parallel.sharded_indexer",
+        SimpleNamespace(distributed_topk=merge),
+    )
+    assert model(x, q, x, metadata) is indices
+    selected, unused = (local, native) if route == "local" else (native, local)
+    selected.assert_called_once()
+    unused.assert_not_called()
+    args, kwargs = selected.call_args
+    assert args[2] is model.k_cache.kv_cache[0] and args[3] is model.k_cache.kv_cache[1]
+    assert args[5] is starts and args[6] is local_lengths and kwargs["qli_metadata"] is plan
+    if route == "a5":
+        assert len(args) == 8 and kwargs["global_seq_lens"] is metadata.seq_lens
+    elif route == "a3":
+        assert len(args) == 9 and args[7] is metadata.seq_lens
+    else:
+        assert args[8] is metadata.local_visible_lengths
+    if route != "local":
+        assert (kwargs["cp_world"], kwargs["cp_rank"], kwargs["cp_interleave"]) == (8, 7, 768)
+    assert merge.call_args.args[0] is indices and merge.call_args.args[1] is scores
+    assert merge.call_args.args[2] is group
+
+
 def test_q_stream_waits_for_k_projection_and_joins_before_topk(runtime):
     model, _ = runtime.make(fused=True, overlap=True)
     x, q, metadata = inputs()

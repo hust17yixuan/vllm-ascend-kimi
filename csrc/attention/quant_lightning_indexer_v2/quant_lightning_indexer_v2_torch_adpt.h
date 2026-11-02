@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "acl/acl_base_rt.h"
+
 #include <limits>
 
 namespace vllm_ascend::qli_v2 {
@@ -161,7 +163,11 @@ std::tuple<at::Tensor, at::Tensor> ConstructQuantLightningIndexerOutputTensor(
     at::Tensor sparseIndicesOut = at::empty(outputSize, query.options().dtype(at::kInt));
     at::Tensor sparseValuesOut;
     if (returnValue) {
-        sparseValuesOut = at::empty(outputSize, query.options().dtype(at::kBFloat16));
+        // arch22 (910B/910_93) 直接输出 FP32 score; 950/arch35 保持 BF16。
+        const char *socName = aclrtGetSocName();
+        const bool fp32Score =
+            (socName == nullptr) || (std::string(socName).find("Ascend950") == std::string::npos);
+        sparseValuesOut = at::empty(outputSize, query.options().dtype(fp32Score ? at::kFloat : at::kBFloat16));
     } else {
         sparseValuesOut = at::empty({0}, query.options().dtype(at::kBFloat16));
     }
@@ -191,6 +197,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexerCandidate(
         ConstructQuantLightningIndexerOutputTensor(query, key, topk, queryLayoutStr, keyLayoutStr, returnValue);
     at::Tensor sparseIndicesOut = std::get<0>(quantLightningIndexerOutput);
     at::Tensor sparseValuesOut = std::get<1>(quantLightningIndexerOutput);
+    if (enableDcp) {
+        // The kernel visits only rows covered by cu_seqlens_q. Graph padding
+        // must retain the local-candidate sentinel contract before exchange.
+        sparseIndicesOut.fill_(-1);
+        sparseValuesOut.fill_(-std::numeric_limits<float>::infinity());
+    }
 
     int64_t keyHeadNum = (keyLayoutStr == "TND") ? key.size(DIM_1) : key.size(DIM_2);
     at::Tensor candidateTopkIndexOut;

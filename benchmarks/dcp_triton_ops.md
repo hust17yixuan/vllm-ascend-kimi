@@ -1,5 +1,104 @@
 # DCP operator measurements
 
+## Grouped exact merge and fused preparation: 2026-10-30 follow-up
+
+The frozen reference is PR40 at `04715a6e2`, after the first native-sort
+optimization. The final production file has SHA256
+`b3f903c3df00e0cb925000295ae740c6b9cde74944d45ac87374b2174454cc92`.
+Measurements use Ascend910_9362 with 40 vector cores per logical device,
+CANN 9.2.0, torch 2.10.0+cpu, torch_npu 2.10.0.post7, Triton 3.6.0 and
+Python 3.11.10. Paired vLLM remains unchanged at
+`ced6857afa0ea7b2e3f0846a62e1394e90f15607`.
+
+One Triton kernel prepares finite FP32 scores and exact FP32 ID keys before
+the existing two stable native sorts. This removes separate validity, cast
+and masking kernels. Candidate packing and the communication layout remain
+unchanged.
+
+Shape decisions use ordinary Python integer arithmetic. In the measured
+Triton version, host calls to the constexpr `cdiv` wrapper cost about 2.7 us
+each. Removing these wrappers resolves a small Q16/DCP8 eager regression:
+four alternating-order rechecks improve from 281-294 us to 267-269 us,
+while graph latency remains about 156 us versus 234 us. All JIT kernel ASTs
+are unchanged by this host-only correction, and all 560 tests pass again.
+
+Presorted candidate merge may first retain K winners from each group of four
+ranks, then merge those sorted partial results. A discarded entry already has
+K entries at least as good in its group, so discarding it cannot change the
+global Top-K values or ID order. Equal score/ID pairs remain interchangeable.
+The second launch uses the original DCP world for owner-local remapping;
+the number of partial groups must never replace the owner coordinate system.
+The two launches use the same stream, with no cross-program barrier or host
+synchronization.
+
+Grouping adds scratch traffic and a launch. Dispatch therefore requires at
+least 10% fewer estimated merge waves, using query rows, DCP size and vector
+core count. The Q1/16/64/128/129/256/512 sweep supports this margin: on the
+measured device, Q128/DCP8 and DCP16 group, while Q256 and Q512 keep one pass.
+There is no chip-model check or DCP whitelist. AllGather boundaries are
+unchanged. Group scratch is `ceil(DCP/4) * Q * K * 8` bytes when enabled.
+
+Production compute with fixed peer buffers replacing HCCL, Q128, K2048,
+interleave768, FP32 scores; graph medians in microseconds:
+
+| DCP | Previous PR40 | New, forward order | New, reverse order |
+| ---: | ---: | ---: | ---: |
+| 4 | 432.09 | 371.63 | 370.90 |
+| 8 | 707.29 | 624.73 | 623.21 |
+| 16 | 1259.99 | 1097.55 | 1099.87 |
+
+The reverse-order reference medians are 433.62, 709.51 and 1257.87 us,
+respectively. Q128/DCP16 compute latency decreases by 12.6-12.9%.
+All 48 paired comparisons, spanning FP32/BF16 and the row/DCP grid above,
+pass exact eager and graph checks. Every measured graph pair improves;
+the reduction ranges from 2.9% to 53.2% across this grid. These are
+shape-specific candidate-compute results, not model throughput.
+
+Real single-node eight-rank HCCL, Q128, FP32 scores, K2048:
+
+| Candidate path including AllGather | PR31 baseline | Previous PR40 | New |
+| --- | ---: | ---: | ---: |
+| Forward order | 916.67 us | 805.45 us | 720.38 us |
+| Reverse order | 909.27 us | 811.25 us | 723.48 us |
+
+Each cell is the median of eight per-rank graph medians, from nine samples
+of 20 calls. Compilation, graph capture and profiling are excluded. The
+reverse sweep does not profile. New latency is 10.6-10.8% lower than the
+previous PR40 and 20.4-21.4% lower than PR31. All 48 rank results across
+three versions and two sweeps match independent CPU Top-K oracles in eager
+and graph mode. Peak extra PyTorch allocation is 68.0/35.5/30.0 MiB for
+PR31/previous PR40/new; this excludes allocations outside the PyTorch allocator.
+
+The final focused suite passes 560 tests, including the existing NPU merge
+suite expanded to DCP16, exact FP32 boundaries and ties, strided inputs,
+invalid rows, grouped owner mapping, and changed-input graph replay.
+The old test that prohibited all native sort/gather calls now checks the
+single collective and exact result; native local sorting was already part
+of the previous PR40.
+
+Compare a frozen previous PR40 checkout with the current source:
+
+```bash
+python benchmarks/dcp_candidate_merge_ab.py \
+  --reference-root "$PREVIOUS_PR40" --expected-source-root "$CURRENT_PR40" \
+  --expected-source-sha "$(sha256sum "$CURRENT_PR40/vllm_ascend/ops/triton/sharded_indexer.py" | cut -d' ' -f1)" \
+  --rows 128 --world 16 --score-dtype fp32 --iterations 20 --repeats 9 \
+  --only compute_reference compute_candidate --output compare.json
+```
+
+Select the intended source and paired vLLM before importing packages; the
+driver rejects an unexpected candidate path or SHA256. Native profiling
+uses the existing `dcp_four_point_ab.py` driver and its distributed command
+below, with eight assigned devices and `--world 8` for this follow-up.
+
+Limits: current A5 performance, real DCP16 HCCL, full-model accuracy and
+serving throughput were not rerun for this follow-up. A separate
+CANN9.1/Triton3.2 attempt failed exact merge checks in the frozen reference
+as well, and is excluded from these results; that compatibility issue is
+unresolved. One Q1/DCP8/BF16 eager grid pair measures 317.84 -> 332.64 us;
+this outlier was not repeated, and an all-eager speedup is not claimed.
+Runtime versions and original profile archives must accompany any comparison.
+
 ## Native local sorting and exact candidate merge: 2026-10-30
 
 Measured on one Ascend910_9362 device with 40 vector cores, CANN 9.2.0,
@@ -324,3 +423,141 @@ These data support reducing scattered memory movement and scalar address work. T
 | `sparse_index_remap.py` | `1490ed4e74cb3c71b0c3ea7d2d54accb61492e106da6aeca3001d8e8b773f4ca` |
 | `dcp/dcp_a2a.py` | `85d92b5128c8a6a8172724e2a7f7bf716594d8fc7f662104ebdff344a74ca5ed` |
 | `dcp/dcp_a2a_batched.py` | `bcd1d80d5e5b84fc54749052eba6a74192bcc527b37c1ea227c125c054460fc3` |
+
+## Owner-prefix follow-up (2026-10-31)
+
+This follow-up uses release v0.30.0 plus PR53 `9acd68dd4` and PR55
+`1be0186dc` as its frozen baseline. The tables above describe earlier code.
+The new candidate path keeps FP32 comparator scores, descending score order,
+ascending global-ID ties, INT32 ID transport and one AllGather per row tile.
+
+For owner-local output, each rank needs only its own winners. Its candidate
+at sorted position `m` has global rank `m + S(m)`, where `S(m)` counts all
+strictly better peer entries. `S(m)` is monotone, so winners form an exact
+prefix. The kernel locates that boundary with bounded search and contiguous
+peer-tile counts. A tile containing any non-better entry terminates that
+peer's scan. Interpolation changes probe positions only; comparison results
+and monotone bounds establish correctness. All-own-winner and empty-owner
+guards avoid unnecessary search. Equal-score owner interleave blocks permit
+exact whole-block skipping because peer IDs cannot lie inside those blocks.
+
+The owner contract is explicit (`owner_sharded=True` plus `presorted=True`);
+generic callers retain the existing merge. The new merge writes every output
+slot, including the invalid `-1` suffix. It uses neither approximate TopK nor
+score quantization, host synchronization or cross-program scratch state.
+
+At K2048, fusion also requires at least 75% as many rows as vector cores and
+enough estimated serial merge levels to amortize a local sorting network.
+This workload policy has no device-model whitelist. It selects one fused
+Triton sort/pack, one AllGather and one fused owner merge for A3 T48/DCP16
+and A5 T128/DCP8. Small or low-DCP workloads retain native sort preparation
+and still use the new owner merge. Fused pack alone is not claimed to beat
+native sorting; acceptance concerns the complete candidate chain.
+
+Use separate source roots for the baseline and candidate. Run from an
+experiment directory under the executor's user-specific data path, with
+`src/baseline` containing the frozen baseline:
+
+```bash
+PYTHONPATH=src/candidate python src/candidate/benchmarks/dcp_candidate_pipeline_ab.py \
+  --reference-root src/baseline --world 16 --rows 48 --dtype fp32 --output compute.json
+PYTHONPATH=src/candidate python src/candidate/benchmarks/dcp_candidate_pipeline_ab.py \
+  --reference-root src/baseline --world 8 --rows 128 --dtype bf16 --reverse --output reverse.json
+```
+
+The driver checks exact packed pairs and owner IDs in eager execution and
+the measured graph. Its dependent `compute` section copies this rank's actual
+pack output into fixed peer buffers before merge. **It excludes real HCCL**;
+do not describe it as communication or full-model latency. Use `--pattern`
+with `ties`, `owner_wins` and `peer_wins` to expose skew regressions.
+
+For an allocated 16-rank group, the separate production-chain driver uses
+real HCCL, validates every rank against an independent CPU full sort and can
+export complete `ascend_pt` profiling:
+
+```bash
+PYTHONPATH=src/candidate torchrun --standalone --nproc-per-node 16 \
+  src/candidate/benchmarks/dcp_candidate_hccl_ab.py --world 16 --rows 48 --dtype fp32 \
+  --source-root src/candidate --output hccl-B --profile profiles/B
+```
+
+Run the same command against `src/baseline` before and after B. Both drivers
+default to 15 graph samples of 100 calls, excluding compilation, capture and
+profiling. Inspect raw samples and device/process occupancy before accepting
+a comparison. A5 profiling configuration uses T128/DCP8/BF16, TopK2048 and
+interleave768; these operator tests do not reproduce the full model workload.
+
+## Exact digit-sort follow-up (2026-11-01)
+
+The frozen reference is PR53 `8a221c58d` plus PR55 `1be0186dc`, integrated at
+`94ca3953e`. This follow-up changes local preparation only. Every comparison
+uses the same owner-prefix merge and the same dependent receive-buffer copy.
+No new HCCL or full-model speedup is established by these measurements.
+
+BF16 candidate scores now use an exact stable digit sort inside the existing
+fused pack kernel. At K2048, a 13-bit digit and an 11-bit current-position
+tag form a unique integer key below 2^24. FP32 represents every such key
+exactly. Sorting these keys and gathering the original pairs gives a stable
+least-significant-digit pass even if the native value sort is unstable.
+The composite order is descending score, then ascending local ID. The local
+map is monotone, so global-ID ties retain the same order. Original FP32 score
+bits and INT32 mapped IDs are transported without encoding losses.
+
+BF16-to-FP32 conversion has 16 meaningful score bits; this is a property of
+the input dtype, not quantization of FP32 scores. Signed zeros share an
+ordering key but keep their original payload bits. Nonfinite scores retain
+the existing invalid-entry policy. The ID key includes the exact 2^24
+boundary. An on-device range check can remove one pass, and the general path
+handles larger keys without a host read, support gate or collective change.
+
+The public FP32 path retains its previous paired network. An experimental
+FP32 digit implementation substantially improved A3 but regressed on A5;
+it is not enabled by default. No machine whitelist or DCP upper bound is
+added. The existing workload occupancy policy still determines fusion.
+The production chain remains fused Triton preparation, one AllGather, and
+fused Triton merge for its selected workloads.
+
+Use the new fixed-merge mode to compare native preparation, the frozen
+fused pack, and this follow-up without mixing in merge improvements:
+
+```bash
+PYTHONPATH=src/candidate python src/candidate/benchmarks/dcp_candidate_pipeline_ab.py \
+  --reference-root src/baseline --fixed-merge --world 8 --rows 128 --dtype bf16 \
+  --output fixed-merge.json
+```
+
+Repeat with `--reverse` and with `--pattern ties`, `owner_wins` and
+`peer_wins`. Each result retains all 15 graph samples of 100 calls. Profiling
+and compilation are excluded from timing. Native preparation remains a
+separate diagnostic comparator, including where it is faster than fusion.
+
+The retained same-host results below use CANN9.2, Torch2.10.0,
+torch_npu2.10.0.post7 and Triton3.6.0. A3 is Ascend910_9362 with 40 vector
+cores; A5 is Ascend950DT_9581 with 64. They are not matched cross-hardware
+performance comparisons. All entries use BF16 native comparator input.
+Latency is in microseconds; `compute` means dependent pack/copy/merge.
+
+| Platform / T / DCP | Frozen fused pack | Digit pack | Frozen compute | Digit compute | Native compute |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A3 / 48 / 16 | 198.51 | 37.59 | 302.64 | 146.04 | 190.55 |
+| A3 / 128 / 8 | 395.18 | 73.53 | 514.49 | 194.15 | 247.22 |
+| A3 / 128 / 8, reverse | 395.13 | 73.49 | 517.20 | 194.83 | 249.22 |
+| A5 / 48 / 16 | 26.65 | 24.12 | 74.89 | 72.64 | 71.83 |
+| A5 / 128 / 8 | 51.68 | 46.94 | 103.65 | 99.13 | 86.52 |
+| A5 / 128 / 8, reverse | 51.63 | 46.93 | 103.62 | 99.08 | 86.43 |
+
+The BF16 T128/DCP8 compute reduction is 62.3% on A3 and 4.4% on A5 in both
+orders. Native preparation remains faster than the digit fusion on A5.
+The A3 FP32 deployment path is unchanged: T48/DCP16 compute is 298.78 versus
+298.70 us; this is not an FP32 speedup. FP32 T128 and BF16 T1/T16 are also
+unchanged paths. A3 T16 has an unrepeated 122.43-to-123.89-us compute
+variation despite nearly identical pack timing; universal speedup is not
+claimed. BF16 T129/DCP16 and T49/DCP17 improve in the completed matrix.
+
+Validation includes 148 related checks on each platform (78 actual NPU
+cases), plus 32 CPU digit-order cases with normal and random IEEE bit
+patterns. Those counts overlap. Exact packed score bits, signed zero,
+near-ULP values, nonfinite rows, mapped IDs above 2^24, strided tensors and
+changing-input graph replay are covered. The local array-arithmetic and
+dispatch suites separately pass 557 cases. This is operator validation,
+not full-model accuracy validation.
