@@ -17,6 +17,7 @@
 #define KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_KERNEL_MLA_H
 
 #include "kernel_operator.h"
+#include "qsfa_candidate_metadata.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
@@ -75,6 +76,10 @@ public:
                                 const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
 				                __gm__ uint8_t *gmTiling, TPipe *tPipe);
 
+    __aicore__ inline void SetCandidateMetadata(__gm__ uint8_t *metadata)
+    {
+        candidateMetadataGm.SetGlobalBuffer((__gm__ int32_t *)metadata);
+    }
     __aicore__ inline void Process();
 
 private:
@@ -147,6 +152,7 @@ private:
     GlobalTensor<T> softmaxSumGm;
     GlobalTensor<int32_t> blockTableGm;
     GlobalTensor<int32_t> topKGm;
+    GlobalTensor<int32_t> candidateMetadataGm;
 
     GlobalTensor<int32_t> actualSeqLengthsQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
@@ -368,6 +374,33 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetSparseActua
         tempLoopInfo.curActualSeqLen = (constInfo.sparseBlockCount * constInfo.sparseBlockSize > threshold) ?
                                            threshold :
                                            constInfo.sparseBlockCount * constInfo.sparseBlockSize;
+        if constexpr (QSFAT::hasCandidateMetadata) {
+            if (constInfo.sparseBlockSize == 1 && constInfo.kvHeadNum == 1 &&
+                constInfo.mBaseSize == constInfo.gSize && constInfo.s2Start == 0 &&
+                constInfo.coreStartKVSplitPos == 0 && tempLoopInfo.curActualSeqLen > 0 &&
+                tempLoopInfo.curActualSeqLen <= INT32_MAX) {
+                uint64_t row = s1Idx;
+                if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
+                    row += bIdx == 0 ? 0 : actualSeqLengthsQGm.GetValue(bIdx - 1);
+                } else {
+                    row += bIdx * constInfo.qSeqSize;
+                }
+                const int32_t count = candidateMetadataGm.GetValue(row * 2);
+                const int32_t maxId = candidateMetadataGm.GetValue(row * 2 + 1);
+                const int64_t validLimit = threshold < static_cast<int64_t>(tempLoopInfo.curActualSeqLenOri) ?
+                    threshold : static_cast<int64_t>(tempLoopInfo.curActualSeqLenOri);
+                if (QsfaCandidateMetadataRemovesTail(count, tempLoopInfo.curActualSeqLen) &&
+                    QsfaCanUseCandidateMetadata(count, maxId, tempLoopInfo.curActualSeqLen, validLimit)) {
+                    if (count == 0) {
+                        tempLoopInfo.emptySparseLength = tempLoopInfo.curActualSeqLen;
+                    }
+                    tempLoopInfo.curActualSeqLen = count;
+                    return;
+                }
+            }
+        }
+        // Unsafe or unhelpful metadata retains the original trimming path,
+        // including its reduction boundaries and empty-row MAX/SUM identity.
         // Only trim one complete query row. Keep the original scheduling for
         // grouped M tiles, block-sparse inputs and S2-split work assignments.
         if (constInfo.sparseBlockSize != 1 || constInfo.kvHeadNum != 1 ||

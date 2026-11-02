@@ -1832,6 +1832,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         actual_seq_lengths_query,
         actual_seq_lengths_key,
         block_table=None,
+        candidate_metadata=None,
     ):
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
@@ -1915,6 +1916,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 gather_context,
                 keep_view=not enable_sfa_dcp_force_tmajor_restore(),
             )
+        if candidate_metadata is not None:
+            assert self._local_topk and dsa_cp_context is None
+            packed_query_kwargs["candidate_metadata"] = candidate_metadata
         sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

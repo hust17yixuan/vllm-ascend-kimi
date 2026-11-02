@@ -10,6 +10,11 @@ PACKED_PAIR_BYTES = 8  # INT32 global ID and FP32 score bits.
 MIN_SINGLE_TILE_ROWS = 256
 
 
+def use_owner_prefix_candidates(enabled: bool, *, native_int8_sparse: bool) -> bool:
+    """The A3 opt-in leaves the established non-A3 algorithm unchanged."""
+    return enabled if native_int8_sparse else True
+
+
 def use_local_topk_output(sharded_indexer: bool, pcp_size: int, dsa_cp: bool, *, turboquant: bool = False) -> bool:
     """Keep one output coordinate system for producing and shared-index layers."""
     return sharded_indexer and pcp_size == 1 and not dsa_cp and not turboquant
@@ -73,7 +78,18 @@ def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int
     return max(MIN_SINGLE_TILE_ROWS, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
 
 
-def distributed_topk(indices, scores, group, topk: int, interleave: int, *, return_local: bool = False):
+def distributed_topk(
+    indices,
+    scores,
+    group,
+    topk: int,
+    interleave: int,
+    *,
+    return_local: bool = False,
+    candidate_metadata=None,
+    optimize_owner_prefix: bool = True,
+    prefer_fp32_radix: bool = False,
+):
     from vllm_ascend.ops.triton.sharded_indexer import MAX_FUSED_TOPK, merge_packed_candidates, pack_local_candidates
 
     # Exchange candidates only. Never gather an indexer's token-history cache.
@@ -94,6 +110,8 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
             group.rank_in_group,
             interleave,
             sort_candidates=presorted,
+            fuse_sort=return_local and presorted and optimize_owner_prefix,
+            **({"prefer_fp32_radix": True} if prefer_fp32_radix else {}),
         )
         gathered = group.all_gather(packed, dim=0)
         merge_packed_candidates(
@@ -105,5 +123,7 @@ def distributed_topk(indices, scores, group, topk: int, interleave: int, *, retu
             interleave=interleave,
             out=output[start:end],
             presorted=presorted,
+            owner_sharded=return_local and presorted and optimize_owner_prefix,
+            **({"candidate_metadata": candidate_metadata[start:end]} if candidate_metadata is not None else {}),
         )
     return output

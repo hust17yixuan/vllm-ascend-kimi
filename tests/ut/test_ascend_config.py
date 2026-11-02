@@ -1600,6 +1600,22 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_candidate_chain_default_and_false_string_disable(self, mock_fix):
+        vc = VllmConfig()
+        self.assertFalse(init_ascend_config(vc).sfa_dcp_candidate_chain_opt)
+        clear_ascend_config()
+        vc.additional_config = {"sfa_dcp_candidate_chain_opt": "false"}
+        self.assertFalse(init_ascend_config(vc).sfa_dcp_candidate_chain_opt)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_candidate_chain_explicit_true_is_preserved(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {"sfa_dcp_candidate_chain_opt": True}
+        self.assertTrue(init_ascend_config(vc).sfa_dcp_candidate_chain_opt)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_enable_cpu_binding_string_false_disables(self, mock_fix):
         # Core regression: bool("false") is True in Python, so
         # {"enable_cpu_binding": "false"} previously left CPU binding enabled.

@@ -653,6 +653,12 @@ class BaseDeviceAdaptor:
             )
         return topk_indices
 
+    @staticmethod
+    def supports_sparse_candidate_metadata() -> bool:
+        return uses_native_int8_sparse_adaptor(get_current_hardware_profile()) and hasattr(
+            torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_a3_metadata"
+        )
+
     @classmethod
     def execute_sparse_flash_attention_process(
         cls,
@@ -669,6 +675,7 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
+        candidate_metadata: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
@@ -698,6 +705,7 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
                 packed_query=packed_query,
+                **({"candidate_metadata": candidate_metadata} if candidate_metadata is not None else {}),
             )
         else:
             key_rope = kv_cache[1]
@@ -765,6 +773,7 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
+        candidate_metadata: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
         # Reuse the packed gather without splitting and concatenating it again.
@@ -774,7 +783,14 @@ class BaseDeviceAdaptor:
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         )
-        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        op = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+        metadata_kwargs = {}
+        if candidate_metadata is not None:
+            if not uses_native_int8_sparse_adaptor(get_current_hardware_profile()):
+                raise ValueError("Sparse candidate metadata is supported only by the A3 adaptor")
+            op = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_a3_metadata
+            metadata_kwargs["candidate_metadata"] = candidate_metadata
+        return op(
             query=query.contiguous(),
             key=kv,
             value=kv,
@@ -796,6 +812,7 @@ class BaseDeviceAdaptor:
             # The A5 kernel trims trailing -1 indices only in its LSE path.
             # The caller discards statistics when return_lse is false.
             return_softmax_lse=True,
+            **metadata_kwargs,
         )
 
     # ===== SWA / Compressor KV Scatter =====
