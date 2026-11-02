@@ -972,7 +972,11 @@ class AscendSFADCPMetadataBuilder(
     AscendSFAMetadataBuilder,
 ):
     _use_local_decode_metadata: bool = False
-    _LOCAL_DECODE_STATES = frozenset({AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding})
+    # V2 labels multi-token speculative decode as ChunkedPrefill. These states
+    # are only candidates: CPU request flags below must still prove pure decode.
+    _LOCAL_DECODE_STATES = frozenset(
+        {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding, AscendAttentionState.ChunkedPrefill}
+    )
 
     def __init__(
         self,

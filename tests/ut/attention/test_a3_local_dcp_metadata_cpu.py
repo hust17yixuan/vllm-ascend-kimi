@@ -14,6 +14,7 @@ from enum import Enum, auto
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -35,11 +36,12 @@ def runtime():
     module = ModuleType("_a3_local_dcp_metadata_test_runtime")
     sys.modules[module.__name__] = module
     scope = module.__dict__
-    scope.update(torch=torch, dataclass=dataclass, field=field, Enum=Enum, auto=auto)
+    scope.update(torch=torch, np=np, dataclass=dataclass, field=field, Enum=Enum, auto=auto)
     scope["cdiv"] = lambda x, y: (x + y - 1) // y
     load_definitions(module, "vllm_ascend/device/hardware.py", ["AscendDeviceType"])
     load_definitions(module, "vllm_ascend/device/device_config.py", ["uses_native_int8_sparse_adaptor"])
     load_definitions(module, "vllm_ascend/attention/attention_v1.py", ["AscendAttentionState"])
+    load_definitions(module, "vllm_ascend/worker/v2/attn_utils.py", ["build_attn_state"])
     load_definitions(module, "vllm_ascend/attention/sfa_v1.py", ["AscendSFAMetadata"])
     load_definitions(module, "vllm_ascend/attention/context_parallel/sfa_cp.py", ["DCPContext", "AscendSFADCPMetadata"])
     load_definitions(module, "vllm_ascend/attention/context_parallel/common_cp.py", ["DCPMetadataBuilderMixin"])
@@ -190,6 +192,76 @@ def build(builder, common, **kwargs):
     return builder._build_with_metadata_view(common, lambda: builder._build(common), **kwargs)
 
 
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+@pytest.mark.parametrize("uniform_queries", [False, True])
+@pytest.mark.parametrize("entry", ["build", "graph_capture", "drafting"])
+def test_v2_dspark_decode_skips_replicated_metadata(runtime, chunked_prefill, uniform_queries, entry):
+    builder, common = make_builder(runtime), make_common(runtime)
+    builder.vllm_config.model_config.runner_type = "generate"
+    builder.vllm_config.scheduler_config.enable_chunked_prefill = chunked_prefill
+    if uniform_queries:
+        # Two requests, each with one valid token plus three draft tokens.
+        common.query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
+        common.query_start_loc_cpu = common.query_start_loc.clone()
+        common.num_actual_tokens = 8
+        common.positions = torch.tensor([15, 16, 17, 18, 21, 22, 23, 24])
+        common.slot_mapping = torch.tensor([-1, 48, 49, 50, -1, -1, -1, 92])
+    scheduled = np.diff(common.query_start_loc_cpu.numpy())
+    # Match V2: scheduled tokens minus the per-request draft-token count.
+    draft_tokens = np.array([3, 3] if uniform_queries else [0, 3], dtype=np.int32)
+    valid = scheduled - draft_tokens
+    common.attn_state = runtime.scope["build_attn_state"](
+        builder.vllm_config, common.seq_lens_cpu.numpy(), common.num_reqs, scheduled, valid
+    )
+    assert common.attn_state == runtime.scope["AscendAttentionState"].ChunkedPrefill
+    slots, blocks = common.slot_mapping, common.block_table_tensor
+    if entry == "build":
+        result = builder.build(0, common)
+    elif entry == "graph_capture":
+        result = builder.build_for_graph_capture(common, attn_state=runtime.scope["AscendAttentionState"].DecodeOnly)
+    else:
+        result = builder.build_for_drafting(common, draft_index=1)
+    assert runtime.calls == [], "V2 pure DSpark decode must skip the replicated producers"
+    torch.testing.assert_close(result.block_table, blocks[:, :4])
+    torch.testing.assert_close(result.dcp_context.seq_lens, torch.tensor([11, 13], dtype=torch.int32))
+    assert result.dcp_context.slot_mapping is slots
+    assert (result.num_decodes, result.num_prefills, result.num_decode_tokens) == (2, 0, 8 if uniform_queries else 5)
+    assert common.slot_mapping is slots and common.block_table_tensor is blocks
+
+
+@pytest.mark.parametrize("batch", ["mixed_prefill", "short_prefill", "recompute", "no_flags", "long_query"])
+def test_v2_chunked_prefill_keeps_replicated_metadata_without_pure_decode_evidence(runtime, batch):
+    builder, common = make_builder(runtime), make_common(runtime)
+    builder.vllm_config.model_config.runner_type = "generate"
+    builder.vllm_config.scheduler_config.enable_chunked_prefill = True
+    if batch == "mixed_prefill":
+        common.is_prefilling[1] = True
+    elif batch in {"short_prefill", "recompute"}:
+        common.is_prefilling.fill_(True)
+        if batch == "recompute":
+            runtime.scope["is_pd_decode_recompute_scheduler_enabled"] = lambda *args: True
+    elif batch == "no_flags":
+        common.is_prefilling = None
+        runtime.scope["is_pd_decode_recompute_scheduler_enabled"] = lambda *args: True
+    else:
+        common.max_query_len = 5
+    scheduled = np.diff(common.query_start_loc_cpu.numpy())
+    valid = np.ones(common.num_reqs, dtype=np.int32)
+    if common.is_prefilling is not None:
+        valid[common.is_prefilling.numpy()] = scheduled[common.is_prefilling.numpy()]
+    common.attn_state = runtime.scope["build_attn_state"](
+        builder.vllm_config,
+        common.seq_lens.numpy(),
+        common.num_reqs,
+        scheduled,
+        valid,
+    )
+    assert common.attn_state == runtime.scope["AscendAttentionState"].ChunkedPrefill
+    result = build(builder, common)
+    assert len(runtime.calls) == 2
+    assert result.block_table.shape == (2, 8)
+
+
 @pytest.mark.parametrize("state", ["DecodeOnly", "SpecDecoding"])
 def test_a3_decode_uses_local_views_and_preserves_cache_inputs(runtime, state):
     builder, common = make_builder(runtime), make_common(runtime, state=state)
@@ -245,7 +317,7 @@ def test_a3_non_decode_and_unknown_batches_fall_back(runtime, reason):
     builder, common = make_builder(runtime), make_common(runtime)
     kwargs = {}
     if reason == "prefill":
-        common.attn_state = runtime.scope["AscendAttentionState"].ChunkedPrefill
+        common.attn_state = runtime.scope["AscendAttentionState"].PrefillNoCache
     elif reason == "unknown_state":
         common.attn_state = None
     elif reason == "short_prefill":
@@ -354,8 +426,9 @@ def test_all_decode_builder_entries_keep_local_views(runtime, entry):
     assert common.slot_mapping is slots and common.block_table_tensor is blocks
 
 
-def test_optimized_and_legacy_builds_preserve_all_attention_inputs(runtime):
-    builder, common = make_builder(runtime), make_common(runtime)
+@pytest.mark.parametrize("state", ["SpecDecoding", "ChunkedPrefill"])
+def test_optimized_and_legacy_builds_preserve_all_attention_inputs(runtime, state):
+    builder, common = make_builder(runtime), make_common(runtime, state=state)
     optimized = build(builder, common)
     builder._use_local_decode_metadata = False
     legacy = build(builder, common)
@@ -381,8 +454,9 @@ def test_optimized_and_legacy_builds_preserve_all_attention_inputs(runtime):
 
 
 @pytest.mark.parametrize("hardware", ["A5", "A2"])
-def test_other_hardware_does_not_enter_a3_decode_predicate(runtime, monkeypatch, hardware):
-    builder, common = make_builder(runtime, hardware=hardware), make_common(runtime)
+@pytest.mark.parametrize("state", ["SpecDecoding", "ChunkedPrefill"])
+def test_other_hardware_does_not_enter_a3_decode_predicate(runtime, monkeypatch, hardware, state):
+    builder, common = make_builder(runtime, hardware=hardware), make_common(runtime, state=state)
 
     def forbidden(*args):
         raise AssertionError("non-A3 metadata must not enter the A3 decode predicate")
