@@ -13,6 +13,7 @@ import torch_npu
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.device.device_config import uses_native_int8_sparse_adaptor
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+from vllm_ascend.ops.triton import indexer_quant_cache_int8 as kernels
 from vllm_ascend.ops.triton.indexer_quant_cache_int8 import indexer_quant_cache_int8
 
 pytestmark = pytest.mark.skipif(
@@ -112,17 +113,22 @@ def test_native_quantization_and_cache_contents(tokens, paired, slot_dtype, stri
         assert_matches_native(cache, x, host_slots, initial)
 
 
+@pytest.mark.parametrize("tokens", [1, 3, 16, 17, 48, 127, 128])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 @torch.inference_mode()
-def test_graph_replay_refreshes_inputs_and_slots():
+def test_graph_replay_refreshes_inputs_and_slots(tokens, slot_dtype):
     cache = make_cache()
-    x, slots, host_slots = make_inputs(48)
+    x, slots, _ = make_inputs(tokens, slot_dtype)
     indexer_quant_cache_int8(cache[0], cache[1], x, slots)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        indexer_quant_cache_int8(cache[0], cache[1], x, slots)
+    # Explicit GLOBAL capture catches per-launch synchronous H2D lock
+    # initialization even after an eager warmup successfully ran the kernel.
+    with torch.npu.graph(graph, capture_error_mode="global"):
+        for _ in range(3):
+            indexer_quant_cache_int8(cache[0], cache[1], x, slots)
     for seed in range(10, 14):
-        next_x, _, next_slots = make_inputs(48, seed=seed)
+        next_x, _, next_slots = make_inputs(tokens, slot_dtype, seed=seed)
         valid = next_slots >= 0
         next_slots[valid] += (seed - 9) * 128
         initial = snapshot(cache)
@@ -130,6 +136,49 @@ def test_graph_replay_refreshes_inputs_and_slots():
         slots.copy_(next_slots.npu())
         graph.replay()
         assert_matches_native(cache, x, next_slots, initial)
+
+
+@pytest.mark.parametrize("tokens", [1, 48, 128])
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_compiler_does_not_allocate_cross_block_locks(monkeypatch, tokens, strided):
+    """Detect lock-generating store lowering before testing graph capture."""
+    compiled = []
+    original_run = kernels._indexer_quant_cache_int8_kernel.run
+
+    def record_kernel(*args, **kwargs):
+        result = original_run(*args, **kwargs)
+        compiled.append(result)
+        return result
+
+    monkeypatch.setattr(kernels._indexer_quant_cache_int8_kernel, "run", record_kernel)
+    cache = make_cache()
+    x, slots, _ = make_inputs(tokens, strided=strided)
+    indexer_quant_cache_int8(cache[0], cache[1], x, slots)
+    torch.npu.synchronize()
+    assert len(compiled) == 1
+    metadata = compiled[0].metadata
+    assert metadata.sync_block_lock_layout == 0, "Cache writes must not require launcher lock initialization"
+    # Some older compiler versions expose the initialization value separately.
+    assert getattr(metadata, "lock_init_val", 0) == 0
+    assert getattr(metadata, "lock_init_value", 0) == 0
+
+
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_whole_block_writes_preserve_holes_and_page_boundaries(slot_dtype):
+    cache = make_cache()
+    x, slots, host_slots = make_inputs(48, slot_dtype)
+    # Touch both sides of page boundaries, several lanes of one DMA block, and
+    # the last cache block. Leave holes in every block that must remain intact.
+    host_slots[:] = -1
+    selected = torch.tensor([0, 7, 15, 16, 31, 127, 128, 129, 143, 255, 256, 1023], dtype=slot_dtype)
+    host_slots[::4] = selected.flip(0)
+    slots.copy_(host_slots.npu())
+    initial = snapshot(cache)
+    for _ in range(5):
+        indexer_quant_cache_int8(cache[0], cache[1], x, slots)
+    assert_matches_native(cache, x, host_slots, initial)
 
 
 @torch.inference_mode()
