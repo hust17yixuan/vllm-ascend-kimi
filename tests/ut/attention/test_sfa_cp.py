@@ -1186,7 +1186,7 @@ def test_sfa_dcp_builder_sizes_replicated_view_from_padded_block_table() -> None
         self.dcp_size = 2
         self.kernel_block_size = 128
 
-    kv_cache_spec = SimpleNamespace(block_size=128)
+    kv_cache_spec = SimpleNamespace(block_size=128, dtype=torch.bfloat16)
     for pcp_size, expected_num_reqs in ((1, 5), (2, 9)):
         vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(
