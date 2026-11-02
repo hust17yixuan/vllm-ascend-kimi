@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: Remaps the DCP sparse-attention top-k indices from the replicated view to DCP-local KV positions on the SFA DCP decode path, keeps only the entries owned by the current DCP rank, compacts them to the front of the last dimension preserving top-k order, and pads the tail with `-1`. It replaces the ~30-op host-side torch chain in `AscendSFADCPImpl._remap_sparse_indices` with two Triton kernels.
+- **Function**: Remaps global sparse-attention indices into DCP-local KV positions, retains this rank's owners in selected order and pads the tail with `-1`. A5 uses one position-sort kernel for K<=4096; the broader Triton path uses two chunked kernels. SFA calls Triton directly without a production Torch reference or persistent reference-only buffers. Kimi local-output merge already incorporates this operation and skips a second remap.
 - **Formula** (per row, all integer arithmetic; `idx >= 0` marks valid lanes):
     - `block_idx = idx // interleave_size`
     - `owner = block_idx % dcp_size`
@@ -13,7 +13,7 @@
 - **Algorithm flow** (processed per row, chunked for parallelism):
   1. Fused kernel, grid `(num_chunks, rows)`: each program loads `BLOCK = min(128, next_power_of_2(topk_count))` indices, computes the remap and the owner-validity mask vectorized (int32), then serial-compacts the chunk's valid entries to the front of its `chunk_out` slot with scalar `get_element` operations, writes the chunk's valid count, and pre-fills the chunk's region of the output with `-1`.
   2. Gather kernel, grid `(rows,)`: per row, iterates over the chunks and masked-copies `chunk_out[:cnt]` to the row front in chunk order, restoring top-k order across chunks.
-- **Supported modes**: Atlas A2 and Atlas A3 (verified on both); 950PR&950DT Products N/A. The routing in `sfa_cp.py` is `HAS_TRITON and topk_indices.is_npu`, so any NPU device with triton-ascend takes the Triton path; the torch implementation remains the fallback. Used by the SFA DCP decode path of sparse-attention models (e.g. GLM5.2) in both eager and graph-capture modes.
+- **Supported modes**: Atlas A2/A3 use chunked compaction. A5 uses position sorting for K<=4096, as covered by the baseline A5 tests and measurements. All nonempty DCP remaps require Triton; errors propagate. The follow-up integer-expression reuse still requires hardware regression validation.
 
 ## Parameters
 
@@ -28,9 +28,9 @@
 ## Constraints
 
 - `topk_count` must not exceed the configured `index_topk` (checked by the caller).
-- Valid index values are in `[0, topk_count * dcp_size * interleave_size)`; `-1` is the padding value. The integer math is bit-exact with the fp32 torch fallback (indices are far below the 2^24 fp32 exactness bound).
+- Valid global IDs must fit INT32; `-1` marks padding. A5 sorts only position keys and gathers index payloads as bits, so remapping does not round valid ID values through FP32.
 - `BLOCK` is capped at 128 and the compaction is deliberately serial: a `tl.cumsum` prefix-sum compaction produces nondeterministic garbage on A2 and traps the vector core under repeated launches on A3 (triton-ascend 3.2.0 / CANN 9.1, re-verified 2026-08). Re-validate if the compiler is upgraded.
-- Two kernels are required: cross-program ordering (top-k order across chunks) cannot be expressed inside a single kernel without a global barrier, and an atomic-based reservation would make the output order nondeterministic.
+- The chunked implementation requires two kernels to preserve cross-chunk order. The A5 implementation sorts unique row-position keys instead; index payload bits remain INT32 throughout the gather.
 - Inference only (decode path); no dtype other than int32 is required by the caller.
 
 ## Origin and Differences

@@ -20,12 +20,15 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 def _pack_dcp_output_lse_kernel(
     output_ptr,
     lse_ptr,
+    sum_ptr,
     send_ptr,
     output_stride_t,
     output_stride_h,
     output_stride_d,
     lse_stride_t,
     lse_stride_h,
+    sum_stride_t,
+    sum_stride_h,
     send_stride_rank,
     send_stride_scatter,
     send_stride_replicated,
@@ -36,6 +39,7 @@ def _pack_dcp_output_lse_kernel(
     total_rows,
     SCATTER_TOKENS: tl.constexpr,
     LSE_PACK_DIM: tl.constexpr,
+    FROM_STATS: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     program_idx = tl.program_id(0)
@@ -64,6 +68,9 @@ def _pack_dcp_output_lse_kernel(
         tl.store(send_ptr + send_base + d_offsets * send_stride_d, output, mask=d_mask)
 
         lse = tl.load(lse_ptr + token_idx * lse_stride_t + head_idx * lse_stride_h).to(tl.float32)
+        if FROM_STATS:
+            total = tl.load(sum_ptr + token_idx * sum_stride_t + head_idx * sum_stride_h).to(tl.float32)
+            lse = lse + tl.log(total)
         if LSE_PACK_DIM == 1:
             tl.store(
                 send_ptr + send_base + head_dim * send_stride_d,
@@ -300,11 +307,20 @@ def pack_dcp_output_lse(
     softmax_lse: torch.Tensor,
     dcp_size: int,
     scatter_dim: int,
+    softmax_sum: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack strided partial output and FP32 LSE into one HCCL payload."""
+    """Pack output and LSE, or compute LSE from max/sum during packing."""
     num_tokens, num_heads, head_dim, local_scatter_size, replicated_size = _validate_dcp_inputs(
         partial_output, softmax_lse, dcp_size, scatter_dim
     )
+    if softmax_sum is not None:
+        if (
+            softmax_sum.shape != softmax_lse.shape
+            or softmax_sum.dtype != torch.float32
+            or softmax_sum.device != partial_output.device
+        ):
+            raise ValueError("softmax_sum must match the FP32 softmax_max shape and device")
+    sum_input = softmax_lse if softmax_sum is None else softmax_sum
     lse_pack_dim = _lse_pack_dim(partial_output.dtype)
     send = torch.empty(
         (dcp_size, local_scatter_size, replicated_size, head_dim + lse_pack_dim),
@@ -323,16 +339,19 @@ def pack_dcp_output_lse(
         and scatter_dim == 1
         and head_dim <= 2048
         and total_rows >= 8 * vector_cores
-        and partial_output.stride(-1) == 1
+        and (partial_output.stride(-1) == 1 or (head_dim == 512 and num_tokens >= 128))
     )
     if batched:
         _pack_dcp_output_lse_batched_kernel[(grid_size,)](
             partial_output,
             softmax_lse,
+            sum_input,
             send,
             *partial_output.stride(),
             softmax_lse.stride(0),
             softmax_lse.stride(1),
+            sum_input.stride(0),
+            sum_input.stride(1),
             *send.stride(),
             local_scatter_size,
             head_dim,
@@ -340,17 +359,22 @@ def pack_dcp_output_lse(
             total_rows,
             SCATTER_TOKENS=scatter_dim == 0,
             LSE_PACK_DIM=lse_pack_dim,
+            FROM_STATS=softmax_sum is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
-            BLOCK_ROWS=8,
+            BLOCK_ROWS=32 if head_dim == 512 else 8,
+            OUTPUT_HEAD_MAJOR=head_dim == 512 and num_tokens >= 128,
         )
         return send
     _pack_dcp_output_lse_kernel[(grid_size,)](
         partial_output,
         softmax_lse,
+        sum_input,
         send,
         *partial_output.stride(),
         softmax_lse.stride(0),
         softmax_lse.stride(1),
+        sum_input.stride(0),
+        sum_input.stride(1),
         *send.stride(),
         local_scatter_size,
         head_dim,
@@ -358,6 +382,7 @@ def pack_dcp_output_lse(
         total_rows,
         SCATTER_TOKENS=scatter_dim == 0,
         LSE_PACK_DIM=lse_pack_dim,
+        FROM_STATS=softmax_sum is not None,
         BLOCK_D=triton.next_power_of_2(head_dim),
     )
     return send
@@ -427,27 +452,35 @@ def fused_dcp_lse_combine(
         and scatter_dim == 1
         and head_dim <= 512
         and total_rows >= (8 if dcp_size <= 2 and head_dim > 256 else 4) * vector_cores
-        and local_output is not None
-        and (dcp_size > 2 or head_dim <= 256 or local_output.stride(-1) == 1)
+        and (local_output is not None or total_rows >= 8 * vector_cores)
+        and (local_output is None or dcp_size > 2 or head_dim <= 256 or local_output.stride(-1) == 1)
         and not return_lse
     )
     if batched:
-        assert local_output is not None and local_lse is not None
+        # Expose more row tiles for DCP8 decode: the old 32-row batches
+        # only exposed 48 tiles for 128 tokens * 12 heads.
+        block_rows = 8 if local_output is not None else (16 if dcp_size >= 4 else 32)
+        grid_size = min(vector_cores, triton.cdiv(total_rows, block_rows))
         _fused_dcp_lse_combine_batched_kernel[(grid_size,)](
             recv,
             output,
-            local_output,
-            local_lse,
-            *local_output.stride(),
-            *local_lse.stride()[:2],
+            local_output if local_output is not None else recv,
+            local_lse if local_lse is not None else recv,
+            *(local_output.stride() if local_output is not None else (0, 0, 0)),
+            *(local_lse.stride()[:2] if local_lse is not None else (0, 0)),
             *recv.stride(),
             *output.stride(),
             head_dim,
             num_heads,
             total_rows,
             DCP_SIZE=dcp_size,
+            BLOCK_RANKS=triton.next_power_of_2(dcp_size),
+            HAS_LOCAL=local_output is not None,
             BLOCK_D=triton.next_power_of_2(head_dim),
-            BLOCK_ROWS=8,
+            # Larger row batches amortize the rank loop without a local FIA
+            # contribution. Streaming ranks keeps the live UB state bounded.
+            BLOCK_ROWS=block_rows,
+            multibuffer=local_output is not None,
         )
         return output
     _fused_dcp_lse_combine_kernel[(grid_size,)](
@@ -481,6 +514,7 @@ def dcp_a2a_fused_combine(
     pcp_group: GroupCoordinator | None = None,
     return_lse: bool = False,
     defer_combine: bool = False,
+    softmax_sum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pack, scatter over DCP or TP, optionally gather over PCP, then merge.
 
@@ -492,6 +526,7 @@ def dcp_a2a_fused_combine(
         softmax_lse,
         scatter_size,
         scatter_dim=scatter_dim,
+        softmax_sum=softmax_sum,
     )
     if scatter_size > 1:
         if scatter_group is None:
@@ -522,6 +557,7 @@ def dcp_a2a_fused(
     pcp_group_name: str | None = None,
     return_lse: bool = False,
     defer_combine: bool = False,
+    softmax_sum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused DCP output merge, optionally gathering contributions across PCP.
 
@@ -565,6 +601,7 @@ def dcp_a2a_fused(
         pcp_group=pcp_group,
         return_lse=return_lse,
         defer_combine=defer_combine,
+        softmax_sum=softmax_sum,
     )
 
 
@@ -577,6 +614,7 @@ def dcp_a2a_fused_fake(
     pcp_group_name: str | None = None,
     return_lse: bool = False,
     defer_combine: bool = False,
+    softmax_sum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Propagate output metadata for torch.compile without running HCCL.
 
