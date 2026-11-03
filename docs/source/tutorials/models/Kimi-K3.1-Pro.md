@@ -240,7 +240,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Prefill"
 
-        Download the [Prefill template](kimi-k31-pro/scripts-a3/prefill_k31_pd.sh) and save it as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, and model path. Add `--headless` to the `vllm serve` command on P1–P3. Fill in the KV port and the HCCL base port and port range for your environment (range format: `start-end`), avoiding port conflicts.
+        Save the Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, and model path. Add `--headless` to the `vllm serve` command on P1–P3. Fill in the KV port and the HCCL base port and port range for your environment (range format: `start-end`), avoiding port conflicts.
 
         ```bash
         #!/usr/bin/env bash
@@ -347,7 +347,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Decode"
 
-        Download the [Decode template](kimi-k31-pro/scripts-a3/decode_k31_pd.sh) and save it as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, and model path. Fill in the KV port and the HCCL base port and port range for your environment (range format: `start-end`), avoiding port conflicts.
+        Save the Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, and model path. Fill in the KV port and the HCCL base port and port range for your environment (range format: `start-end`), avoiding port conflicts.
 
         ```bash
         #!/usr/bin/env bash
@@ -463,7 +463,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Prefill"
 
-        Download the [Prefill template](kimi-k31-pro/scripts-a5/prefill_k31_pd.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<PREFILL_KV_PORT>"
@@ -557,7 +557,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Decode"
 
-        Download the [Decode template](kimi-k31-pro/scripts-a5/decode_k31_pd.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Decode template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<DECODE_KV_PORT>"
@@ -810,7 +810,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Prefill"
 
-        Download the [1M Prefill template](kimi-k31-pro/scripts-a3/prefill_k31_pd_1m.sh) and save it as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1. Add `--headless` to the `vllm serve` command on P1–P3.
+        Save the 1M Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1. Add `--headless` to the `vllm serve` command on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -909,7 +909,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Decode"
 
-        Download the [1M Decode template](kimi-k31-pro/scripts-a3/decode_k31_pd_1m.sh) and save it as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1.
+        Save the 1M Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1.
 
         ```bash
         #!/usr/bin/env bash
@@ -1015,7 +1015,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Prefill"
 
-        Download the [1M Prefill template](kimi-k31-pro/scripts-a5/prefill_k31_pd_1m.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the 1M Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<PREFILL_KV_PORT>"
@@ -1109,7 +1109,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Decode"
 
-        Download the [1M Decode template](kimi-k31-pro/scripts-a5/decode_k31_pd_1m.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the 1M Decode template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<DECODE_KV_PORT>"
@@ -1345,7 +1345,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
     === "Prefill"
 
-        Download the [Pooled Prefill template](kimi-k31-pro/scripts-a5/prefill_k31_pool.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Pooled Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<PREFILL_KV_PORT>"
@@ -1458,7 +1458,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
     === "Decode"
 
-        Download the [Pooled Decode template](kimi-k31-pro/scripts-a5/decode_k31_pool.sh) and save it as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Pooled Decode template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
 
         ```bash
         KV_PORT="<DECODE_KV_PORT>"
