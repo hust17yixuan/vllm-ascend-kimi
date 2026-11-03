@@ -1339,7 +1339,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
     !!! important "Pending Confirmation"
 
-        The supplied Prefill launch command does not configure PP/PCP, but both connectors describe Prefill as `PP4 / PCP8 / DP1`. Prefill/Decode maximum lengths are `172032 / 140000`. These source values are retained. Reconcile the launch and connector topologies and confirm the length limits and lookup identifiers before deploying the pooled configuration.
+        The supplied Prefill launch command does not configure PP/PCP, but both connectors describe Prefill as `PP4 / PCP8 / DP1`. The source topology settings are retained. Reconcile the launch and connector topologies and confirm the lookup identifiers before deploying the pooled configuration. Both Prefill and Decode use maximum length `172032`.
 
     The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
@@ -1517,7 +1517,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
             --cp-kv-cache-interleave-size 768 \
             --enable-expert-parallel \
             --served-model-name kimi-k3.1-pro \
-            --max-model-len 140000 \
+            --max-model-len 172032 \
             --max-num-batched-tokens 768 \
             --max-num-seqs 40 \
             --gpu-memory-utilization 0.91 \
