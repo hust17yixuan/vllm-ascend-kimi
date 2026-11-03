@@ -142,7 +142,7 @@ Select an image for the deployment platform and host operating system, and start
 
 === "Ascend A5 (Image Pending)"
 
-    The K3.1 Pro image URLs for A5 are pending. The existing container templates are retained below; select an image that includes `kimi_k31` support and matching dependencies. See Chapter 5 for the service launch configurations.
+    The K3.1 Pro image URLs for A5 are pending. The existing container templates are retained below; select an image that includes `kimi_k3` support and matching dependencies. See Chapter 5 for the service launch configurations.
 
     === "Ubuntu"
 
@@ -459,7 +459,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     Prefill uses eager execution, memory utilization `0.85`, a batched-token limit of `16384`, and a sequence limit of `64`, with MegaMoE, FlashComm1, and shared-expert DP enabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.91`, a batched-token limit of `768`, and a sequence limit of `40`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled.
 
-    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k31`.
+    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
     === "Prefill"
 
@@ -509,9 +509,9 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -603,9 +603,9 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -794,7 +794,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
     | Draft TP / num_speculative_tokens | `8 / 3` | `8 / 3` |
     | Draft enforce_eager / kv_cache_dtype | `false / auto` | `false / auto` |
-    | tokenizer / reasoning parser / tool parser | `kimi_k31` | `kimi_k31` |
+    | tokenizer / reasoning parser / tool parser | `kimi_k3` | `kimi_k3` |
 
 ### 5.2 Long-Context and 1M PD Separation Deployment {#52-long-context}
 
@@ -1011,7 +1011,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k31`.
+    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
     === "Prefill"
 
@@ -1061,9 +1061,9 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -1155,9 +1155,9 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -1341,7 +1341,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
         The supplied Prefill launch command does not configure PP/PCP, but both connectors describe Prefill as `PP4 / PCP8 / DP1`. Prefill/Decode maximum lengths are `172032 / 140000`. These source values are retained. Reconcile the launch and connector topologies and confirm the length limits and lookup identifiers before deploying the pooled configuration.
 
-    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k31`.
+    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
     === "Prefill"
 
@@ -1392,9 +1392,9 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -1504,9 +1504,9 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k31 \
-            --tool-call-parser kimi_k31 \
-            --tokenizer-mode kimi_k31 \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --tokenizer-mode kimi_k3 \
             --data-parallel-size $3 \
             --data-parallel-rank $4 \
             --data-parallel-address $5 \
@@ -1667,7 +1667,7 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: Which multimodal inputs are supported by the current Kimi K3.1 Pro implementation?** A: This guide provides configuration and verification examples for image input. See Section 6.
 
-- **Q: Which server options are required for Kimi K3.1 Pro reasoning and tool calling?** A: Configure `--tokenizer-mode`, `--enable-auto-tool-choice`, `--reasoning-parser`, and `--tool-call-parser` together. Use `kimi_k3` for the tokenizer and parsers on A3, and `kimi_k31` on A5.
+- **Q: Which server options are required for Kimi K3.1 Pro reasoning and tool calling?** A: Configure `--tokenizer-mode`, `--enable-auto-tool-choice`, `--reasoning-parser`, and `--tool-call-parser` together. Use `kimi_k3` for the tokenizer and parsers on both A3 and A5.
 
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
