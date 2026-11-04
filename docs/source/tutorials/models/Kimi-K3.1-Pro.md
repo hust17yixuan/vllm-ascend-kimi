@@ -16,7 +16,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
 
-This guide provides eight-node 4P4D basic and 1M configurations for A3 and A5. Use the parallelism, cache types, and parsers specified by each platform's templates. See Section 5.3 for pending pooled deployment items.
+This guide provides eight-node 4P4D basic and 1M configurations for A3 and A5. Use the parallelism, cache types, and parsers specified by each platform's templates. Section 5.3 provides the A3 pooled reference and lists the remaining A5 pooled deployment items.
 
 This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Ascend A3 and A5.
 
@@ -47,7 +47,7 @@ The target checkpoint directory must contain the model configuration, tokenizer,
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target weights and record their absolute directory path. The commands use `<YOUR_MODEL_PATH>` for the target checkpoint and `<YOUR_DRAFT_MODEL_PATH>` for the DSpark draft checkpoint. DSpark3 is optional on A3 and already enabled in the A5 templates, which require both paths. Use the same paths on every node, preferably in a shared directory such as `/root/.cache/` configured as a shared mount, and mount those directories inside every container.
+**Paths:** Download the target weights and record their absolute directory path. The commands use `<YOUR_MODEL_PATH>` for the target checkpoint and `<YOUR_DRAFT_MODEL_PATH>` for the DSpark draft checkpoint. DSpark3 is optional in the A3 basic and 1M templates and already enabled in the A3 pooled and A5 templates, which require both paths. Use the same paths on every node, preferably in a shared directory such as `/root/.cache/` configured as a shared mount, and mount those directories inside every container.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -215,7 +215,7 @@ Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and
 
 ## 5 Online Service Deployment {#5-online-service-deployment}
 
-This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in Section 3.1. The A3 and A5 basic and 1M configurations follow their respective deployment scripts; pending pooled configuration items are listed in Section 5.3.
+This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in Section 3.1. The A3 and A5 basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending A5 configuration items are listed in Section 5.3.
 
 ### 5.1 Basic Multi-node PD Separation Deployment {#51-pd-deployment}
 
@@ -239,7 +239,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     DSpark3 is optional. Draft TP is 4 on Prefill and 16 on Decode and must match the target TP on each role; both roles use three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
-    MooncakeConnectorV2 exchanges actual layer metadata through its handshake, so neither role needs `pp_layer_partition` in `kv_connector_extra_config`. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node; leave this environment variable unset on Decode.
+    MooncakeConnectorV2 exchanges actual layer metadata through its handshake and also uses the configured Prefill partition when selecting transfer layers. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and `"pp_layer_partition": "25,25,24,19"` in the connector's `prefill` configuration on both roles, including pooled deployment. Leave the environment variable unset on Decode.
 
     The A3 templates set `enable_flashcomm1` to `false` on Prefill and `true` on Decode; the values do not need to match across roles. This switch controls the generic MoE sequence-parallel path, whose effective behavior also depends on the topology and matching implementation. Kimi K3 also has model-specific sequence-parallel conditions. Check startup logs during deployment rather than inferring runtime behavior from the configured value alone.
 
@@ -330,7 +330,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1
+                  "dcp_size": 1,
+                  "pp_layer_partition": "25,25,24,19"
                 },
                 "decode": {
                   "dp_size": 4,
@@ -435,7 +436,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1
+                  "dcp_size": 1,
+                  "pp_layer_partition": "25,25,24,19"
                 },
                 "decode": {
                   "dp_size": 4,
@@ -919,7 +921,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1
+                  "dcp_size": 1,
+                  "pp_layer_partition": "25,25,24,19"
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1016,7 +1019,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1
+                  "dcp_size": 1,
+                  "pp_layer_partition": "25,25,24,19"
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1259,83 +1263,135 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
 ### 5.3 Pooled PD Separation Deployment {#53-pooled-pd}
 
-Kimi K3.1 Pro uses the same pooled common-service setup procedure as K3: start MetaService and a standalone MemCache process on every node, then start the platform-specific pooled Prefill and Decode engines.
+This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
+
+The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The A5 engine templates below retain their pending topology confirmation.
+
+These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in Section 5.3.7. The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
 #### 5.3.1 Prepare the MF Components
 
-The vLLM-Ascend image includes `memcache_hybrid` and `memfabric_hybrid`. Check their versions and installation locations with:
+Use the model environment prepared in Section 4. The supplied A3 environment uses `memcache_hybrid==1.3.0` and `memfabric_hybrid==1.3.0`. Check the packages with the same Python environment used by vLLM:
 
 ```bash
-python -m pip show memcache_hybrid memfabric_hybrid
+python3 -m pip show memcache_hybrid memfabric_hybrid
 ```
 
-The `memcache_hybrid/config` directory under the `Location` reported for `memcache_hybrid` is represented below by `<MEMCACHE_CONFIG_DIR>`. It contains `mmc-meta.conf` and `mmc-local.conf`.
-
-To install other versions, run:
+If these compatible versions are missing, install them in that environment:
 
 ```bash
-python -m pip install "memfabric_hybrid==<MEMFABRIC_VERSION>"
-python -m pip install "memcache_hybrid==<MEMCACHE_VERSION>"
+python3 -m pip install "memfabric_hybrid==1.3.0" "memcache_hybrid==1.3.0"
 ```
 
-Replace the version placeholders with the required compatible versions. If online installation is unavailable, download packages from [PyPI](https://pypi.org/) and install them offline. To install an unreleased version, build it from source by following the [MemCache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md).
+For offline installation or a source build, follow the [MemCache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md). See the [KV Cache Pool deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for additional backend and platform requirements.
+
+Choose an absolute working directory, represented by `<MEMCACHE_CONFIG_DIR>`, on every provider and engine node and on the MetaService host. Keep the following files there; this need not be the package installation directory:
+
+| File | Purpose |
+|---|---|
+| `runtime_env.sh` | Select the Python interpreter, add package libraries to `LD_LIBRARY_PATH`, and set `PYTHONHASHSEED=0` |
+| `mmc-meta.conf` | MetaService configuration; needed only on the MetaService host |
+| `mmc-local-standalone.conf` | Standalone provider configuration, with DRAM and optional SSD capacity |
+| `mmc-local.conf` | Engine client configuration, with `dram.size=0GB` |
+| `memcache_standalone.py` | Start and keep the standalone provider running |
+
+Save the following as `<MEMCACHE_CONFIG_DIR>/runtime_env.sh`. Set `MEMC_PYTHON` before sourcing it if the interpreter is not `python3`. Both packages must be installed in the selected interpreter's environment:
+
+```bash
+#!/usr/bin/env bash
+export MEMC_PYTHON="${MEMC_PYTHON:-python3}"
+MEMFABRIC_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memfabric_hybrid").submodule_search_locations)))')"
+MEMCACHE_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memcache_hybrid").submodule_search_locations)))')"
+export LD_LIBRARY_PATH="${MEMFABRIC_PACKAGE_DIR}/lib:${MEMCACHE_PACKAGE_DIR}/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONHASHSEED=0
+```
+
+Check imports from the actual engine launch directory as well as a neutral directory such as `/tmp`. A local directory named `vllm_ascend` can shadow an editable installation:
+
+```bash
+source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+"$MEMC_PYTHON" -c 'import vllm, vllm_ascend, memcache_hybrid, memfabric_hybrid; print(vllm.__file__); print(vllm_ascend.__file__)'
+```
+
+For A3, expose all 16 logical NPU devices to each node's container. For SSD caching, also expose the dedicated block device to the provider container, for example `--device=<SSD_BLOCK_DEVICE>` when creating the container. A container with a private PID namespace cannot show providers running in another container; check device ownership on the host before starting a replacement provider.
 
 #### 5.3.2 Prepare the MemCache Configuration Files
 
-Select one node to run MetaService and replace `<META_SERVICE_IP>` in `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` with that node's service IP:
+Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
 ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
+ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8099
+ock.mmc.log_level = info
 ```
 
-On every Prefill and Decode node, configure `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` with the same MetaService IP and check the following settings:
+On every P/D node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` for the **engine clients**. Use the same MetaService address everywhere:
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
 ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
-Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to check available memory on every node. The example below assumes at least 600 GB of available memory. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` on each node and adjust its DRAM capacity to the memory available on that node:
+Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine each node's available memory after reserving resources for the model and operating system. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` for the **standalone provider**, selecting one of the following configurations:
 
-```ini
-# MetaService node IP
-ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+=== "DRAM Only"
 
-# Log level: debug, info, warn, error
-ock.mmc.log_level = info
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 100GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
 
-# Maximum supported rank count; changing this after ranks connect requires a MetaService restart
-ock.mmc.local_service.world_size = 256
+=== "DRAM and SSD"
 
-# device_sdma is the typical A3 intra-SuperPod transport
-ock.mmc.local_service.protocol = device_sdma
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 100GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <SSD_BLOCK_DEVICE>
+    ubsio.mem.size_in_gb = 50
+    ubsio.standalone.device_count = 1
+    ubsio.standalone.force_new_disk = false
+    ```
 
-# DRAM capacity provided by the standalone LocalService
-ock.mmc.local_service.dram.size = 600GB
-ock.mmc.local_service.max.dram.size = 1024GB
-```
+`world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 100 GiB DRAM segments total `858993459200` bytes (800 GiB); the UBS IO memory pool (`ubsio.mem.size_in_gb=50`) is additional process memory and is not another registered DRAM segment.
+
+The SSD reference uses a dedicated 600 GiB loop-backed block device with direct I/O enabled. Replace `<SSD_BLOCK_DEVICE>` with the device actually provisioned for this provider. Check its binding on the host with `losetup <SSD_BLOCK_DEVICE>` and its visibility in the container with `test -b '<SSD_BLOCK_DEVICE>'`. A loop-device name may change after reboot. Keep the supplied `force_new_disk=false` setting; do not format the device, overwrite its backing file, or open it in a second provider. This setting alone does not establish restart recovery.
+
+The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For A5, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
 #### 5.3.3 Start MetaService
 
-On the selected MetaService node, set the absolute path of `mmc-meta.conf` and start the service:
+Check for an existing MetaService before starting a new one. On the selected MetaService host, source the runtime environment and select the metadata configuration:
 
 ```bash
-export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
-python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
+source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf'
+test -r "$MMC_META_CONFIG_PATH"
+"$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
 ```
 
-Keep this process running and ensure that TCP ports `5000` and `6000` are reachable from all Prefill and Decode nodes. If metrics are enabled, also make port `8000` reachable where needed. Update every node's configuration if you change the ports.
+Keep the process running. All P/D nodes must reach the configured MetaService on TCP ports `5000` and `6000`; query metrics on port `8099`. Update every configuration if the addresses or ports change. Reuse an existing healthy MetaService without restarting it as part of a single provider's startup.
 
 #### 5.3.4 Start the Standalone MemCache Processes
 
-Create `memcache_standalone.py` on every Prefill and Decode node:
+Save the following as `<MEMCACHE_CONFIG_DIR>/memcache_standalone.py` on every P/D node:
 
 ```python
 import time
@@ -1349,30 +1405,260 @@ if __name__ == "__main__":
     if result != 0:
         print(f"Failed to initialize MemCache, result = {result}", flush=True)
         raise SystemExit(1)
-    print("Successfully initialized MemCache.", flush=True)
+    print("Successfully initialized memcache.", flush=True)
 
     while True:
         time.sleep(1)
 ```
 
-Specify the standalone cache configuration and start one MemCache process on every node:
+After confirming that no existing provider uses the same resources, start **one** standalone provider per node in a separate shell:
 
 ```bash
-export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
-python3 memcache_standalone.py
+source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf'
+test -r "$MMC_LOCAL_CONFIG_PATH"
+"$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
 ```
 
-Wait until all nodes print `Successfully initialized MemCache.` before starting the vLLM engines.
+Wait for `Successfully initialized memcache.` on all eight nodes. For SSD providers, also check for `Init ubsio kv cache success` in the same process's current log. Confirm that each process is still alive and that MetaService reports the expected registered capacity before starting the engines.
+
+The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly and open the same SSD from multiple processes.
 
 #### 5.3.5 Create the Engine Templates
 
 === "Ascend A3"
 
-    The A3 templates in Section 5.1 configure PD transfer only. Pooled deployment requires a cache-pool connector, lookup identifiers, and MemCache configuration on top of the existing PCP4 / DCP16 topology.
+    Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as Section 5.1.2. Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
 
-    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the A3 draft model listed in Section 3.1. Use the same draft checkpoint on both roles and the same directory path on every node.
+    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the A3 draft checkpoint from Section 3.1.
 
-    <span style="color:#c00000;font-weight:700">[TODO: A3 pooled engine configuration (cache-pool connector and lookup identifiers)]</span>
+    Prefill explicitly exposes all 16 logical NPU devices for TP4 × PCP4. Its fourth argument is the PP node rank; DP rank remains 0 on every Prefill node. The template adds `--headless` automatically on P1–P3. Decode uses the fourth argument as its DP rank. All nodes must source `runtime_env.sh` and select the client configuration before invoking vLLM.
+
+    === "Prefill"
+
+        ```bash
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        local_ip='<PREFILL_LOCAL_IP>'
+        dp_rank=0
+        PREFILL_DP_RPC_PORT=16341
+        worker_args=()
+        if [[ "$4" != 0 ]]; then
+            worker_args+=(--headless)
+        fi
+        nic_name='<PREFILL_NIC_NAME>'
+
+        unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+        unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
+
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export HCCL_BUFFSIZE=1024
+        export HCCL_IF_BASE_PORT=45000
+        export HCCL_HOST_SOCKET_PORT_RANGE=45000-45511
+        export HCCL_NPU_SOCKET_PORT_RANGE=auto
+        export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        test -r "$MMC_LOCAL_CONFIG_PATH"
+        export VLLM_PP_LAYER_PARTITION="25,25,24,19"
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export PYTHONHASHSEED=0
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+
+        exec vllm serve '<YOUR_MODEL_PATH>' \
+            --host 0.0.0.0 --port "$2" \
+            --quantization ascend \
+            --tensor-parallel-size "$7" \
+            --nnodes 4 \
+            --node-rank "$4" \
+            --master-addr "$5" \
+            --master-port "$6" \
+            "${worker_args[@]}" \
+            --prefill-context-parallel-size 4 \
+            --pipeline-parallel-size 4 \
+            --decode-context-parallel-size 1 \
+            --data-parallel-size "$3" \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank "$dp_rank" \
+            --data-parallel-address "$5" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --distributed-executor-backend mp \
+            --enable-expert-parallel --seed 1024 \
+            --tokenizer-mode kimi_k3 \
+            --enable-auto-tool-choice \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --served-model-name kimi-k3.1-pro \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 32 \
+            --enforce-eager --trust-remote-code \
+            --gpu-memory-utilization 0.9 \
+            --block-size 768 \
+            --kv-cache-dtype int8 \
+            --attention_config.indexer_kv_dtype int8 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":4,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-gb 1 \
+            --skip-mm-profiling \
+            --enable-prefix-caching \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}' \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}' \
+            --kv-transfer-config '{
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_producer",
+              "kv_connector_extra_config": {
+                "connectors": [
+                  {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_port": "33100",
+                    "kv_connector_extra_config": {
+                      "prefill": {
+                        "dp_size": 1,
+                        "tp_size": 4,
+                        "pp_size": 4,
+                        "pcp_size": 4,
+                        "dcp_size": 1,
+                        "pp_layer_partition": "25,25,24,19"
+                      },
+                      "decode": {
+                        "dp_size": 4,
+                        "tp_size": 16,
+                        "pp_size": 1,
+                        "pcp_size": 1,
+                        "dcp_size": 16
+                      }
+                    }
+                  },
+                  {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                      "backend": "memcache",
+                      "lookup_rpc_port": "33101",
+                      "use_layerwise": false
+                    }
+                  }
+                ]
+              }
+            }'
+        ```
+
+    === "Decode"
+
+        ```bash
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        local_ip='<DECODE_LOCAL_IP>'
+        nic_name='<DECODE_NIC_NAME>'
+
+        unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+        unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
+
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export HCCL_BUFFSIZE=1024
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES="$1"
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        test -r "$MMC_LOCAL_CONFIG_PATH"
+
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export PYTHONHASHSEED=0
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+
+        exec vllm serve '<YOUR_MODEL_PATH>' \
+            --host 0.0.0.0 --port "$2" \
+            --quantization ascend \
+            --tensor-parallel-size "$7" \
+            --data-parallel-size "$3" \
+            --data-parallel-rank "$4" \
+            --data-parallel-address "$5" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 16 \
+            --cp-kv-cache-interleave-size 768 \
+            --block-size 768 \
+            --enable-expert-parallel --seed 1024 \
+            --tokenizer-mode kimi_k3 \
+            --enable-auto-tool-choice \
+            --reasoning-parser kimi_k3 \
+            --tool-call-parser kimi_k3 \
+            --served-model-name kimi-k3.1-pro \
+            --max-model-len 1048576 \
+            --max-num-batched-tokens 8192 \
+            --max-num-seqs 32 \
+            --trust-remote-code \
+            --gpu-memory-utilization 0.80 \
+            --kv-cache-dtype int8 \
+            --attention_config.indexer_kv_dtype int8 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-gb 1 \
+            --skip-mm-profiling \
+            --enable-prefix-caching \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}' \
+            --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --kv-transfer-config '{
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_consumer",
+              "kv_connector_extra_config": {
+                "connectors": [
+                  {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_port": "33500",
+                    "kv_connector_extra_config": {
+                      "prefill": {
+                        "dp_size": 1,
+                        "tp_size": 4,
+                        "pp_size": 4,
+                        "pcp_size": 4,
+                        "dcp_size": 1,
+                        "pp_layer_partition": "25,25,24,19"
+                      },
+                      "decode": {
+                        "dp_size": 4,
+                        "tp_size": 16,
+                        "pcp_size": 1,
+                        "dcp_size": 16
+                      }
+                    }
+                  },
+                  {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                      "backend": "memcache",
+                      "lookup_rpc_port": "33501",
+                      "use_layerwise": false
+                    }
+                  }
+                ]
+              }
+            }'
+        ```
 
 === "Ascend A5"
 
@@ -1613,6 +1899,58 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
 #### 5.3.6 Start the Engines and Proxy
 
+=== "Ascend A3"
+
+    After MetaService and all eight standalone providers are ready, deploy `launch_online_dp.py` from `<VLLM_ASCEND_SOURCE_DIR>/examples/external_online_dp/` and save the matching template as `run_dp_template.sh` in the same launch directory on every node. Run one launcher process per node:
+
+    ```bash
+    python3 launch_online_dp.py \
+        --dp-size '<DP_SIZE>' \
+        --tp-size '<TP_SIZE>' \
+        --dp-size-local 1 \
+        --dp-rank-start '<LOCAL_RANK>' \
+        --dp-address '<PD_MASTER_IP>' \
+        --dp-rpc-port '<MASTER_OR_RPC_PORT>' \
+        --vllm-start-port '<API_PORT>'
+    ```
+
+    | Placeholder | A3 Prefill | A3 Decode |
+    |---|---|---|
+    | `<DP_SIZE>` | `1` | `4` |
+    | `<TP_SIZE>` | `4` | `16` |
+    | `<LOCAL_RANK>` | PP node rank `0`–`3` for P0–P3 | DP rank `0`–`3` for D0–D3 |
+    | `<PD_MASTER_IP>` | P0 IP on all four Prefill nodes | D0 IP on all four Decode nodes |
+    | `<MASTER_OR_RPC_PORT>` | One shared Prefill master port, for example `41000` | One shared Decode DP RPC port, for example `16331` |
+    | `<API_PORT>` | P0 API port, for example `29088`; P1–P3 are headless | Local Decode API port, for example `29000` on each separate host |
+
+    Template arguments `$1`–`$7` are the local device list, API port, DP size, local rank, master IP, master/RPC port, and TP size. On Prefill, the launcher rank becomes `--node-rank`, and the fifth and sixth arguments become `--master-addr` and `--master-port`. `PREFILL_DP_RPC_PORT=16341` is configured separately in the template; keep it identical on P0–P3 and distinct from the Prefill master port. The Prefill DP rank remains `0`.
+
+    Start P0 before P1–P3 and D0 before D1–D3. Use the actual D0 address on every Decode node, including D0; do not retain a host address from a different role assignment. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and unset it on Decode. Both roles retain `prefill.pp_layer_partition=25,25,24,19` in the Mooncake connector configuration, matching the supplied commands. The connector uses this partition when selecting source layers, in addition to its layer-metadata handshake.
+
+    The supplied lookup identifiers are `33101` on Prefill and `33501` on Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned MemCache registration rank. One instance per separate host can reuse its role's identifier. Give additional instances on the same host distinct identifiers and non-conflicting service ports.
+
+    Once P0 and all four Decode APIs are ready, start the Proxy with the command in Section 5.1.2, registering only P0 as the prefiller and D0–D3 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
+
+    | Setting | A3 pooled Prefill | A3 pooled Decode |
+    |---|---|---|
+    | DP / TP / PP | `1 / 4 / 4` | `4 / 16 / 1` |
+    | PCP / DCP | `4 / 1` | `1 / 16` |
+    | Maximum model length | `1048576` | `1048576` |
+    | Block size / CP interleave | `768` / not explicitly set | `768 / 768` |
+    | Main / indexer cache dtype | `int8 / int8` | `int8 / int8` |
+    | Batched tokens / maximum sequences | `8192 / 32` | `8192 / 32` |
+    | GPU memory utilization | `0.90` | `0.80` |
+    | Graph mode | Eager | `FULL_DECODE_ONLY` |
+    | DSpark tokens / draft TP | `3 / 4` | `3 / 16` |
+    | Draft cache / eager | `bfloat16 / true` | `bfloat16 / false` |
+    | `enable_flashcomm1` / shared-expert DP | `true / true` | Not explicitly set |
+    | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
+    | Allocator expandable segments | `True` | `False` |
+    | Pool backend / layerwise | `memcache / false` | `memcache / false` |
+    | Pool role | `kv_producer` | `kv_consumer` |
+
+    The pooled reference has different sequence limits, FlashComm/shared-expert settings, and allocator settings from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in Section 5.1.
+
 === "Ascend A5"
 
     Start MetaService, then the standalone MemCache processes on all nodes. Once the cache services are ready, set the following environment variable in each engine's launch shell to select its `mmc-local.conf`:
@@ -1622,6 +1960,22 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
     ```
 
     After resolving the topology discrepancy above, start the pooled P/D engines with matching `launch_online_dp.py` arguments, then start the Proxy. The source scripts set Prefill `LOOKUP_RPC_PORT=0` and Decode to `$4 + 4`; these identifiers must match the final DP topology.
+
+#### 5.3.7 Verify the Pool and Model Service
+
+Check the current provider PID and its current log on every node. With SSD enabled, both MemCache and UBS IO initialization must succeed. Query the configured MetaService, bypassing HTTP proxies:
+
+```bash
+curl --noproxy '*' -fsS --max-time 10 \
+    'http://<META_SERVICE_IP>:8099/metrics' \
+    | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
+```
+
+For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. SSD-enabled providers must also report nonzero SSD capacity consistent with their devices. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
+
+After the engines and Proxy are ready, send the text and multimodal requests in Section 6 using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+
+Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
 
 ## 6 Functional Verification
 
