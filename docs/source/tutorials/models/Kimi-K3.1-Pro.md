@@ -10,6 +10,12 @@ This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 a
 
 ## 1 Introduction {#1-introduction}
 
+!!! note
+
+    The PD separation deployment (including the Proxy) in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode separately. It is not recommended for use in production environments.
+
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+
 !!! warning "Experimental support"
 
     Kimi K3.1 Pro support in vLLM-Ascend `v0.30.0` is an initial experimental release. It is intended for evaluation and validation with the fixed deployment configurations in this guide. Supported scenarios, performance, and configuration interfaces may evolve in later releases; do not treat this guide as a production support commitment.
@@ -213,23 +219,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 #### 5.1.1 Create the Engine Templates {#511-create-the-engine-templates}
 
-**Key deployment parameters:**
-
-| Parameter | Description and tuning guidance |
-|---|---|
-| `--tensor-parallel-size` / `--data-parallel-size` / `--pipeline-parallel-size` | Control tensor, data and pipeline parallelism. Update node assignments, launcher arguments and the P/D connector topology together when changing these values. |
-| `--prefill-context-parallel-size` / `--decode-context-parallel-size` | Control Prefill and Decode context parallelism. Choose values for the device topology and long-sequence cache requirements, keeping TP, PP and connector settings consistent. |
-| `--max-model-len` | Limit the total input and output tokens per request. Check KV cache capacity before increasing this limit and reserve room for generated output. |
-| `--max-num-seqs` | Limit the number of sequences processed in a scheduling iteration. Increasing this value can improve concurrent throughput but also increase cache usage and request latency. |
-| `--max-num-batched-tokens` | Set the token budget per scheduling iteration. Tune it for input length and concurrency, comparing throughput, time to first token and time per output token. |
-| `--gpu-memory-utilization` | Set the fraction of device memory budgeted for the model executor. A larger budget can leave more space for KV cache; retain runtime headroom and check for out-of-memory errors. |
-| `--enable-prefix-caching` | Allow KV cache reuse for matching prefixes. Record cold or warm cache state when benchmarking to make results comparable. |
-| `--enforce-eager` / `--compilation-config` | Select eager or graph execution. The templates use eager Prefill and `FULL_DECODE_ONLY` Decode; recheck memory usage and performance after changing modes. |
-| `--kv-cache-dtype` / `--attention_config.indexer_kv_dtype` | Set the main attention KV cache and indexer K cache types. Keep a platform-supported combination and validate accuracy and cache capacity after changes. |
-| `--block-size` / `--cp-kv-cache-interleave-size` | Control KV cache block size and token interleaving granularity for context parallelism. Use the platform template values and check P/D cache layout and connector compatibility before changing them. |
-| `--speculative-config` | Configure the DSpark draft model and speculative token count. Draft TP must equal target-model TP for each role; evaluate gains using acceptance rate and end-to-end throughput. |
-| `--enable-expert-parallel` / `--additional-config` | Control expert parallelism and platform optimization options. Start from the template for each platform and role, then change and measure one option at a time. |
-
 === "A3 series"
 
     A3 uses eight nodes in a 4P4D deployment: **PP4 / PCP4 / TP4** on Prefill, with layer partition `25,25,24,19`, and **DP4 / DCP16 / TP16** on Decode. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
@@ -248,11 +237,20 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, and model path. Add `--headless` to the `vllm serve` command on P1–P3. Fill in the KV port and the HCCL base port and port range for your environment (range format: `start-end`), avoiding port conflicts.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
+
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
+        headless_args=()
+        if (( NODE_RANK > 0 )); then
+            headless_args=(--headless)
+        fi
 
         KV_PORT='<PREFILL_KV_PORT>'
         nic_name='<PREFILL_NIC_NAME>'
@@ -270,7 +268,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        # TP4 x PCP4 requires all 16 local devices; the launcher passes only TP devices in $1.
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -285,23 +282,24 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
-            --port "$2" \
+            --port "$API_PORT" \
             --quantization ascend \
             --enable-auto-tool-choice \
             --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
             --tokenizer-mode kimi_k3 \
-            --data-parallel-size "$3" \
+            --data-parallel-size "1" \
             --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 4 \
             --decode-context-parallel-size 1 \
             --nnodes 4 \
-            --node-rank "$4" \
+            --node-rank "$NODE_RANK" \
+            "${headless_args[@]}" \
             --distributed-executor-backend mp \
             --data-parallel-backend mp \
-            --master-addr "$5" \
-            --master-port "$6" \
-            --tensor-parallel-size "$7" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
+            --tensor-parallel-size "4" \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
@@ -475,11 +473,16 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -491,15 +494,11 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         ENGINE_ID="<PREFILL_ENGINE_ID>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-        node_rank="$4"
-        master_addr="$5"
-        master_port="$6"
         headless_args=()
-        if (( node_rank > 0 )); then
+        if (( NODE_RANK > 0 )); then
             headless_args=(--headless)
         fi
 
-        # TP1 x PCP8 uses all eight local devices; the launcher passes only TP devices in $1.
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export HCCL_IF_IP="$local_ip"
         export VLLM_HOST_IP="$local_ip"
@@ -529,14 +528,14 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --tensor-parallel-size "$7" \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --tensor-parallel-size "1" \
             --prefill-context-parallel-size 8 \
             --nnodes 4 \
-            --node-rank "$node_rank" \
-            --master-addr "$master_addr" \
-            --master-port "$master_port" \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
@@ -676,38 +675,66 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
+**Key deployment parameters:**
+
+| Parameter | Description and tuning guidance |
+|---|---|
+| `--tensor-parallel-size` / `--data-parallel-size` / `--pipeline-parallel-size` | Control tensor, data and pipeline parallelism. Update node assignments, launcher arguments and the P/D connector topology together when changing these values. |
+| `--prefill-context-parallel-size` / `--decode-context-parallel-size` | Control Prefill and Decode context parallelism. Choose values for the device topology and long-sequence cache requirements, keeping TP, PP and connector settings consistent. |
+| `--max-model-len` | Limit the total input and output tokens per request. Check KV cache capacity before increasing this limit and reserve room for generated output. |
+| `--max-num-seqs` | Limit the number of sequences processed in a scheduling iteration. Increasing this value can improve concurrent throughput but also increase cache usage and request latency. |
+| `--max-num-batched-tokens` | Set the token budget per scheduling iteration. Tune it for input length and concurrency, comparing throughput, time to first token and time per output token. |
+| `--gpu-memory-utilization` | Set the fraction of device memory budgeted for the model executor. A larger budget can leave more space for KV cache; retain runtime headroom and check for out-of-memory errors. |
+| `--enable-prefix-caching` | Allow KV cache reuse for matching prefixes. Record cold or warm cache state when benchmarking to make results comparable. |
+| `--enforce-eager` / `--compilation-config` | Select eager or graph execution. The templates use eager Prefill and `FULL_DECODE_ONLY` Decode; recheck memory usage and performance after changing modes. |
+| `--kv-cache-dtype` / `--attention_config.indexer_kv_dtype` | Set the main attention KV cache and indexer K cache types. Keep a platform-supported combination and validate accuracy and cache capacity after changes. |
+| `--block-size` / `--cp-kv-cache-interleave-size` | Control KV cache block size and token interleaving granularity for context parallelism. Use the platform template values and check P/D cache layout and connector compatibility before changing them. |
+| `--speculative-config` | Configure the DSpark draft model and speculative token count. Draft TP must equal target-model TP for each role; evaluate gains using acceptance rate and end-to-end throughput. |
+| `--enable-expert-parallel` / `--additional-config` | Control expert parallelism and platform optimization options. Start from the template for each platform and role, then change and measure one option at a time. |
+
 #### 5.1.2 Start the Engines and Proxy {#512-start-the-engines-and-proxy}
 
 === "A3 series"
 
-    Deploy `launch_online_dp.py` on every node and save the corresponding Prefill or Decode template as `run_dp_template.sh`. Replace the launch placeholders using the table below and run the command on the corresponding node.
+    **Start Prefill (P0–P3)**
 
-    Template arguments `$1`–`$7` are the device list, API port, DP size, node rank, group master IP, master/RPC port, and TP size. A3 Prefill uses TP4 × PCP4, so its template explicitly exposes all 16 logical NPU devices. Decode uses TP16 and the device list passed by the launcher.
+    Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
+
+    This A3 deployment uses DP=1, PP=4, TP=4, and PCP=4 on Prefill, with 16 NPU devices per node.
+
+    ```bash
+    bash run_dp_template.sh
+    ```
+
+    | Prefill script variable | Configuration |
+    |---|---|
+    | `NODE_RANK` | Set to `0, 1, 2, 3` on P0–P3 respectively; this is the PP node rank. |
+    | `MASTER_ADDR` | Use the P0 IP on all four P nodes. |
+    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
+    | `API_PORT` | P0 API listening port; register the P0 IP and port with the Proxy. P1–P3 use `--headless` and do not expose an API service. |
+
+    The template automatically adds `--headless` on P1–P3. Start P0 before P1–P3, keeping model paths, layer partitioning, and parallelism settings consistent across all four P nodes.
+
+    **Start Decode (D0–D3)**
+
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory to start one DP instance per node:
+
+    This guide uses the repository launcher that passes seven positional arguments. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; do not substitute versions that pass parameters through `$8` or `AICLUSTERHUB_PCP_SIZE` / `AICLUSTERHUB_DCP_SIZE` without adapting the template.
 
     ```bash
     python launch_online_dp.py \
-        --dp-size '<DP_SIZE>' \
-        --tp-size '<TP_SIZE>' \
+        --dp-size 4 \
+        --tp-size 16 \
         --dp-size-local 1 \
-        --dp-rank-start '<LOCAL_RANK>' \
-        --dp-address '<PD_MASTER_IP>' \
-        --dp-rpc-port '<DP_RPC_PORT>' \
-        --vllm-start-port '<VLLM_START_PORT>'
+        --dp-rank-start '<DECODE_DP_RANK>' \
+        --dp-address '<DECODE_MASTER_IP>' \
+        --dp-rpc-port '<DECODE_DP_RPC_PORT>' \
+        --vllm-start-port '<DECODE_API_PORT>'
     ```
 
+    Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
 
-    | Placeholder | A3 Prefill | A3 Decode |
-    |---|---|---|
-    | `<DP_SIZE>` | `1` | `4` |
-    | `<TP_SIZE>` | `4` | `16` |
-    | `<LOCAL_RANK>` | PP node rank: `0`–`3` for P0–P3 | DP rank: `0`–`3` for D0–D3 |
-    | `<PD_MASTER_IP>` | P0 IP, shared by all four Prefill nodes | D0 IP, shared by all four Decode nodes |
-    | `<DP_RPC_PORT>` | Prefill master port, shared by all four Prefill nodes | Decode RPC port, shared by all four Decode nodes |
-    | `<VLLM_START_PORT>` | API start port on this node; register P0's port with the Proxy | API start port on this node; register each Decode node's port with the Proxy |
-
-    On every Prefill node, including rank 0, `<PD_MASTER_IP>` and `<DP_RPC_PORT>` are passed to `--master-addr` and `--master-port`, and `<LOCAL_RANK>` is passed to `--node-rank`. Add `--headless` only to the P1–P3 templates. Keep PP4, PCP4, TP4, layer partition `25,25,24,19`, and model paths consistent.
-
-    Configure separate master addresses, RPC ports, and API port ranges for the Prefill and Decode groups. Keep `--dp-size-local 1` on both roles to launch one template process per node. Start rank 0 of each group before the other nodes. Each API port registered with the Proxy must match that node's actual launch port.
+    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     **Start the Proxy**
 
@@ -725,7 +752,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
-    Register only P0 as the Prefill service. Send client inference requests to the Proxy. Use the Decode APIs for health checks, metrics, and profiling control.
+    Register only P0 as the Prefill service. Send client inference requests to the Proxy, which forwards them to P0 and the four Decode nodes. The Decode APIs also support health checks, metrics queries, and profiling.
 
     **Key PD Settings**
 
@@ -764,29 +791,45 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 === "950DT Products"
 
-    Deploy `launch_online_dp.py` and save the appropriate template as `run_dp_template.sh` on every node. Template arguments `$1`–`$7` are the device list, API port, DP size, node rank, group master IP, master/RPC port, and TP size. Prefill uses TP1 × PCP8, so its template explicitly exposes all eight devices; Decode uses TP8 and the device list supplied by the launcher.
+    **Start Prefill (P0–P3)**
+
+    Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
+
+    This 950DT Products deployment uses DP=1, PP=4, TP=1, and PCP=8 on Prefill, with eight NPU devices per node.
+
+    ```bash
+    bash run_dp_template.sh
+    ```
+
+    | Prefill script variable | Configuration |
+    |---|---|
+    | `NODE_RANK` | Set to `0, 1, 2, 3` on P0–P3 respectively; this is the PP node rank. |
+    | `MASTER_ADDR` | Use the P0 IP on all four P nodes. |
+    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
+    | `API_PORT` | P0 API listening port; register the P0 IP and port with the Proxy. P1–P3 use `--headless` and do not expose an API service. |
+
+    The template automatically adds `--headless` on P1–P3. Start P0 before P1–P3, keeping model paths, layer partitioning, and parallelism settings consistent across all four P nodes.
+
+    **Start Decode (D0–D3)**
+
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory to start one DP instance per node:
+
+    This guide uses the repository launcher that passes seven positional arguments. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; do not substitute versions that pass parameters through `$8` or `AICLUSTERHUB_PCP_SIZE` / `AICLUSTERHUB_DCP_SIZE` without adapting the template.
 
     ```bash
     python launch_online_dp.py \
-        --dp-size '<DP_SIZE>' \
-        --tp-size '<TP_SIZE>' \
+        --dp-size 4 \
+        --tp-size 8 \
         --dp-size-local 1 \
-        --dp-rank-start '<LOCAL_RANK>' \
-        --dp-address '<PD_MASTER_IP>' \
-        --dp-rpc-port '<DP_RPC_PORT>' \
-        --vllm-start-port '<VLLM_START_PORT>'
+        --dp-rank-start '<DECODE_DP_RANK>' \
+        --dp-address '<DECODE_MASTER_IP>' \
+        --dp-rpc-port '<DECODE_DP_RPC_PORT>' \
+        --vllm-start-port '<DECODE_API_PORT>'
     ```
 
-    | Placeholder | 950DT Products Prefill | 950DT Products Decode |
-    |---|---|---|
-    | `<DP_SIZE>` | `1` | `4` |
-    | `<TP_SIZE>` | `1` | `8` |
-    | `<LOCAL_RANK>` | PP node rank: `0`–`3` for P0–P3 | DP rank: `0`–`3` for D0–D3 |
-    | `<PD_MASTER_IP>` | P0 IP, shared by all four Prefill nodes | D0 IP, shared by all four Decode nodes |
-    | `<DP_RPC_PORT>` | Prefill master port, shared by all four Prefill nodes | Decode RPC port, shared by all four Decode nodes |
-    | `<VLLM_START_PORT>` | Local API start port; register only P0 with the Proxy | Local API start port; register every Decode node with the Proxy |
+    Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
 
-    Configure separate master addresses, RPC ports, and API port ranges for Prefill and Decode. Keep `--dp-size-local 1` on both roles. The Prefill template maps `$4` to `--node-rank` and `$5/$6` to `--master-addr/--master-port`, adding `--headless` automatically for nonzero ranks. Keep PP4 / PCP8 / TP1, layer partition `24,24,24,21`, and model paths consistent across the four Prefill nodes. Start rank 0 of each group before its other nodes.
+    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     **Start the Proxy**
 
@@ -836,11 +879,20 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     === "Prefill"
 
-        Save the 1M Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in [Section 5.1.1](#511-create-the-engine-templates). Add `--headless` to the `vllm serve` command on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
+
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
+        headless_args=()
+        if (( NODE_RANK > 0 )); then
+            headless_args=(--headless)
+        fi
 
         KV_PORT='<PREFILL_KV_PORT>'
         nic_name='<PREFILL_NIC_NAME>'
@@ -858,7 +910,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        # TP4 x PCP4 requires all 16 local devices; the launcher passes only TP devices in $1.
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -873,23 +924,24 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
-            --port "$2" \
+            --port "$API_PORT" \
             --quantization ascend \
             --enable-auto-tool-choice \
             --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
             --tokenizer-mode kimi_k3 \
-            --data-parallel-size "$3" \
+            --data-parallel-size "1" \
             --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 4 \
             --decode-context-parallel-size 1 \
             --nnodes 4 \
-            --node-rank "$4" \
+            --node-rank "$NODE_RANK" \
+            "${headless_args[@]}" \
             --distributed-executor-backend mp \
             --data-parallel-backend mp \
-            --master-addr "$5" \
-            --master-port "$6" \
-            --tensor-parallel-size "$7" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
+            --tensor-parallel-size "4" \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
@@ -1043,11 +1095,16 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     === "Prefill"
 
-        Save the 1M Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -1059,15 +1116,11 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         ENGINE_ID="<PREFILL_ENGINE_ID>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-        node_rank="$4"
-        master_addr="$5"
-        master_port="$6"
         headless_args=()
-        if (( node_rank > 0 )); then
+        if (( NODE_RANK > 0 )); then
             headless_args=(--headless)
         fi
 
-        # TP1 x PCP8 uses all eight local devices; the launcher passes only TP devices in $1.
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export HCCL_IF_IP="$local_ip"
         export VLLM_HOST_IP="$local_ip"
@@ -1097,14 +1150,14 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
         vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --tensor-parallel-size "$7" \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --tensor-parallel-size "1" \
             --prefill-context-parallel-size 8 \
             --nnodes 4 \
-            --node-rank "$node_rank" \
-            --master-addr "$master_addr" \
-            --master-port "$master_port" \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
@@ -1248,17 +1301,17 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 === "A3 series"
 
-    Use the 1M templates above and the A3 launch commands in [Section 5.1](#51-pd-deployment) to start the engines and Proxy.
+    Using the 1M templates above, follow [Section 5.1.2](#512-start-the-engines-and-proxy) to run Bash directly on each P node and the Python launcher on each D node, then start the Proxy.
 
     Check the logs for model length `1048576`, PCP4 / TP4 on Prefill, and DCP16 / TP16 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
 === "950DT Products"
 
-    Use the role-specific templates in this section with the 950DT Products launcher and Proxy commands in [Section 5.1.2](#512-start-the-engines-and-proxy). Check that both roles report maximum model length `1048574` and that Decode uses DCP8. Validate a short request first, then long requests through the Proxy, keeping total input and output tokens within the configured limit.
+    Using the 1M templates above, follow [Section 5.1.2](#512-start-the-engines-and-proxy) to run Bash directly on each P node and the Python launcher on each D node, then start the Proxy. Check maximum length `1048574` on both roles and DCP8 on Decode; validate a short request before testing long sequences through the Proxy.
 
 ### 5.3 Pooled PD Separation Deployment {#53-pooled-pd}
 
-This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
+The pool startup flow is platform-specific. A3 uses a separate MetaService, eight standalone MemCache providers, and zero-capacity engine client configurations. 950DT Products starts MetaService using the same procedure as A3, without per-node standalone MMC processes, and retains the existing vLLM worker launch method. Its pool `env.sh` selects each node's `nodes/<NODE_NAME>/mmc-local.conf`. The reference `dram.size` is `60GB`; adjust it to each machine's available memory. Keep the configurations and startup flows separate.
 
 The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 100 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
@@ -1266,146 +1319,183 @@ These are supplied deployment references. Environment readiness does not establi
 
 #### 5.3.1 Prepare the MF Components {#531-prepare-the-mf-components}
 
-Use the model environment prepared in [Section 4](#4-installation). The supplied A3 environment uses `memcache_hybrid==1.3.0` and `memfabric_hybrid==1.3.0`. Check the packages with the same Python environment used by vLLM:
+=== "A3 series"
 
-```bash
-python3 -m pip show memcache_hybrid memfabric_hybrid
-```
+    Use the model environment prepared in [Section 4](#4-installation). The supplied A3 environment uses `memcache_hybrid==1.3.0` and `memfabric_hybrid==1.3.0`. Check the packages with the same Python environment used by vLLM:
 
-If these compatible versions are missing, install them in that environment:
+    ```bash
+    python3 -m pip show memcache_hybrid memfabric_hybrid
+    ```
 
-```bash
-python3 -m pip install "memfabric_hybrid==1.3.0" "memcache_hybrid==1.3.0"
-```
+    If these compatible versions are missing, install them in that environment:
 
-For offline installation or a source build, follow the [MemCache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md). See the [KV Cache Pool deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for additional backend and platform requirements.
+    ```bash
+    python3 -m pip install "memfabric_hybrid==1.3.0" "memcache_hybrid==1.3.0"
+    ```
 
-Choose an absolute working directory, represented by `<MEMCACHE_CONFIG_DIR>`, on every provider and engine node and on the MetaService host. Keep the following files there; this need not be the package installation directory:
+    For offline installation or a source build, follow the [MemCache installation guide](https://gitcode.com/Ascend/memcache/blob/master/doc/install_run.md). See the [KV Cache Pool deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for additional backend and platform requirements.
 
-| File | Purpose |
-|---|---|
-| `runtime_env.sh` | Select the Python interpreter, add package libraries to `LD_LIBRARY_PATH`, and set `PYTHONHASHSEED=0` |
-| `mmc-meta.conf` | MetaService configuration; needed only on the MetaService host |
-| `mmc-local-standalone.conf` | Standalone provider configuration, with DRAM capacity |
-| `mmc-local.conf` | Engine client configuration, with `dram.size=0GB` |
-| `memcache_standalone.py` | Start and keep the standalone provider running |
+    Choose an absolute working directory, represented by `<MEMCACHE_CONFIG_DIR>`, on every provider and engine node and on the MetaService host. Keep the following files there; this need not be the package installation directory:
 
-Save the following as `<MEMCACHE_CONFIG_DIR>/runtime_env.sh`. Set `MEMC_PYTHON` before sourcing it if the interpreter is not `python3`. Both packages must be installed in the selected interpreter's environment:
+    | File | Purpose |
+    |---|---|
+    | `runtime_env.sh` | Select the Python interpreter, add package libraries to `LD_LIBRARY_PATH`, and set `PYTHONHASHSEED=0` |
+    | `mmc-meta.conf` | MetaService configuration; needed only on the MetaService host |
+    | `mmc-local-standalone.conf` | Standalone provider configuration, with DRAM capacity |
+    | `mmc-local.conf` | Engine client configuration, with `dram.size=0GB` |
+    | `memcache_standalone.py` | Start and keep the standalone provider running |
 
-```bash
-#!/usr/bin/env bash
-export MEMC_PYTHON="${MEMC_PYTHON:-python3}"
-MEMFABRIC_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memfabric_hybrid").submodule_search_locations)))')"
-MEMCACHE_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memcache_hybrid").submodule_search_locations)))')"
-export LD_LIBRARY_PATH="${MEMFABRIC_PACKAGE_DIR}/lib:${MEMCACHE_PACKAGE_DIR}/lib:${LD_LIBRARY_PATH:-}"
-export PYTHONHASHSEED=0
-```
+    Save the following as `<MEMCACHE_CONFIG_DIR>/runtime_env.sh`. Set `MEMC_PYTHON` before sourcing it if the interpreter is not `python3`. Both packages must be installed in the selected interpreter's environment:
 
-Check imports from the actual engine launch directory as well as a neutral directory such as `/tmp`. A local directory named `vllm_ascend` can shadow an editable installation:
+    ```bash
+    #!/usr/bin/env bash
+    export MEMC_PYTHON="${MEMC_PYTHON:-python3}"
+    MEMFABRIC_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memfabric_hybrid").submodule_search_locations)))')"
+    MEMCACHE_PACKAGE_DIR="$("$MEMC_PYTHON" -c 'import importlib.util; print(next(iter(importlib.util.find_spec("memcache_hybrid").submodule_search_locations)))')"
+    export LD_LIBRARY_PATH="${MEMFABRIC_PACKAGE_DIR}/lib:${MEMCACHE_PACKAGE_DIR}/lib:${LD_LIBRARY_PATH:-}"
+    export PYTHONHASHSEED=0
+    ```
 
-```bash
-source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-"$MEMC_PYTHON" -c 'import vllm, vllm_ascend, memcache_hybrid, memfabric_hybrid; print(vllm.__file__); print(vllm_ascend.__file__)'
-```
+    Check imports from the actual engine launch directory as well as a neutral directory such as `/tmp`. A local directory named `vllm_ascend` can shadow an editable installation:
 
-For A3, expose all 16 logical NPU devices to each node's container.
+    ```bash
+    source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+    "$MEMC_PYTHON" -c 'import vllm, vllm_ascend, memcache_hybrid, memfabric_hybrid; print(vllm.__file__); print(vllm_ascend.__file__)'
+    ```
+
+    For A3, expose all 16 logical NPU devices to each node's container.
+
+=== "950DT Products"
+
+    Use MF package versions compatible with 950DT Products. On the MetaService host, prepare `runtime_env.sh` as shown in the A3 tab and select a Python environment with the matching packages installed. Standalone-provider files and startup steps apply only to A3. Retain the pool `env.sh` configuration on P/D nodes and load it in the actual engine launch environment.
 
 #### 5.3.2 Prepare the MemCache Configuration Files {#532-prepare-the-memcache-configuration-files}
 
-Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
+=== "A3 series"
 
-```ini
-ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8099
-ock.mmc.log_level = info
-```
+    The DRAM capacities below are reference values. Adjust `dram.size` and `max.dram.size` to each machine's available memory, reserving capacity for the model, operating system, and other processes. Keep `dram.size=0GB` for A3 engine clients, which do not allocate cache locally.
 
-On every P/D node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` for the **engine clients**. Use the same MetaService address everywhere:
 
-```ini
-ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-ock.mmc.log_level = info
-ock.mmc.local_service.world_size = 256
-ock.mmc.local_service.protocol = device_sdma
-ock.mmc.local_service.dram.size = 0GB
-ock.mmc.local_service.max.dram.size = 1024GB
-```
+    Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
 
-Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine each node's available memory after reserving resources for the model and operating system. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` for the **standalone provider** on every node. The example below assumes at least 100 GiB of memory is available for the pool; adjust its DRAM capacity to the memory available on that node:
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8099
+    ock.mmc.log_level = info
+    ```
 
-```ini
-ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-ock.mmc.log_level = info
-ock.mmc.local_service.world_size = 256
-ock.mmc.local_service.protocol = device_sdma
-ock.mmc.local_service.dram.size = 100GB
-ock.mmc.local_service.max.dram.size = 1024GB
-```
+    On every P/D node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` for the **engine clients**. Use the same MetaService address everywhere:
 
-`world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 100 GiB DRAM segments total `858993459200` bytes (800 GiB).
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ```
 
-The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For 950DT Products, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+    Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine each node's available memory after reserving resources for the model and operating system. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` for the **standalone provider** on every node. The example below assumes at least 100 GiB of memory is available for the pool; adjust its DRAM capacity to the memory available on that node:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.dram.size = 100GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ```
+
+    `world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 100 GiB DRAM segments total `858993459200` bytes (800 GiB).
+
+=== "950DT Products"
+
+    Use the eight supplied node configurations at `nodes/<NODE_NAME>/mmc-local.conf`, with reference value `ock.mmc.local_service.dram.size=60GB`. Adjust it to each machine's available memory, reserving capacity for the model, operating system, and other processes. The pool `env.sh` must select the current node's configuration through `MMC_LOCAL_CONFIG_PATH`. Do not replace it with the A3 zero-capacity client configuration or add the A3 standalone-provider configuration.
+
+    `60GB` is a node configuration value; it does not establish total registered capacity, the number of initialization instances, or model-side cache hits. Retain the MetaService address, transport protocol, and other fields from the supplied node configurations and verify them at runtime.
+
+    Create the MetaService `mmc-meta.conf` using the A3 tab as a reference. Set addresses and ports for your environment and keep them consistent across all node configurations.
 
 #### 5.3.3 Start MetaService {#533-start-metaservice}
 
-Check for an existing MetaService before starting a new one. On the selected MetaService host, source the runtime environment and select the metadata configuration:
+=== "A3 series"
 
-```bash
-source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf'
-"$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
-```
+    Check for an existing MetaService before starting a new one. On the selected MetaService host, source the runtime environment and select the metadata configuration:
 
-Keep the process running. All P/D nodes must reach the configured MetaService on TCP ports `5000` and `6000`; query metrics on port `8099`. Update every configuration if the addresses or ports change. Reuse an existing healthy MetaService without restarting it as part of a single provider's startup.
+    ```bash
+    source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+    export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf'
+    "$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    Keep the process running. All P/D nodes must reach the configured MetaService on TCP ports `5000` and `6000`; query metrics on port `8099`. Update every configuration if the addresses or ports change. Reuse an existing healthy MetaService without restarting it as part of a single provider's startup.
+
+=== "950DT Products"
+
+    Following the A3 procedure, load the runtime environment and select the metadata configuration on the chosen MetaService host, then start the service:
+
+    ```bash
+    source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+    export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf'
+    "$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    Keep the process running and ensure all P/D nodes can reach the configured MetaService address and ports. Reuse an existing healthy service. This step starts only MetaService, without per-node standalone MMC processes.
 
 #### 5.3.4 Start the Standalone MemCache Processes {#534-start-the-standalone-memcache-processes}
 
-Save the following as `<MEMCACHE_CONFIG_DIR>/memcache_standalone.py` on every P/D node:
+=== "A3 series"
 
-```python
-import time
+    Save the following as `<MEMCACHE_CONFIG_DIR>/memcache_standalone.py` on every P/D node:
 
-from memcache_hybrid import DistributedObjectStore
+    ```python
+    import time
+
+    from memcache_hybrid import DistributedObjectStore
 
 
-if __name__ == "__main__":
-    store = DistributedObjectStore()
-    result = store.init(0)
-    if result != 0:
-        print(f"Failed to initialize MemCache, result = {result}", flush=True)
-        raise SystemExit(1)
-    print("Successfully initialized memcache.", flush=True)
+    if __name__ == "__main__":
+        store = DistributedObjectStore()
+        result = store.init(0)
+        if result != 0:
+            print(f"Failed to initialize MemCache, result = {result}", flush=True)
+            raise SystemExit(1)
+        print("Successfully initialized memcache.", flush=True)
 
-    while True:
-        time.sleep(1)
-```
+        while True:
+            time.sleep(1)
+    ```
 
-After confirming that no existing provider uses the same resources, start **one** standalone provider per node in a separate shell:
+    After confirming that no existing provider uses the same resources, start **one** standalone provider per node in a separate shell:
 
-```bash
-source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf'
-"$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
-```
+    ```bash
+    source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+    export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf'
+    "$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
+    ```
 
-Wait for `Successfully initialized memcache.` on all eight nodes. Confirm that each process is still alive and that MetaService reports the expected registered DRAM capacity before starting the engines.
+    Wait for `Successfully initialized memcache.` on all eight nodes. Confirm that each process is still alive and that MetaService reports the expected registered DRAM capacity before starting the engines.
 
-The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly.
+    The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly.
+
+=== "950DT Products"
+
+    This deployment does not run the standalone-provider startup step. The supplied `scripts/run_local.sh` explicitly skips per-node standalone MMC, so there is no eight-provider readiness prerequisite. Once MetaService is ready, follow [Section 5.3.6](#536-start-the-engines-and-proxy) to start P/D engines through the existing vLLM launch method.
 
 #### 5.3.5 Create the Engine Templates {#535-create-the-engine-templates}
 
 === "A3 series"
 
-    Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as [Section 5.1.2](#512-start-the-engines-and-proxy). Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
+    Prefill sets its PP node rank and master address/port through script variables and starts directly with Bash. Decode retains the launcher's seven positional arguments. Use the pooled template for each role and consistent model paths on all nodes.
 
     Fill in the A3 pooled templates' KV ports, lookup identifiers, HCCL ports, and profiling directory for your environment. Reference values are `33100/33500` for `<PREFILL_KV_PORT>` / `<DECODE_KV_PORT>`, `33101/33501` for `<PREFILL_LOOKUP_RPC_PORT>` / `<DECODE_LOOKUP_RPC_PORT>`, and Prefill HCCL base port `45000` with range `45000-45511`. Avoid service-port conflicts on the same host and use a writable `<PROFILER_OUTPUT_DIR>`.
 
     The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
 
-    Prefill explicitly exposes all 16 logical NPU devices for TP4 × PCP4. Its fourth argument is the PP node rank; DP rank remains 0 on every Prefill node. The template adds `--headless` automatically on P1–P3. Decode uses the fourth argument as its DP rank. All nodes must source `runtime_env.sh` and select the client configuration before invoking vLLM.
+    Prefill sets its PP node rank and master address/port through script variables and starts directly with Bash. Decode retains the launcher's seven positional arguments. Use the pooled template for each role and consistent model paths on all nodes.
 
     === "Prefill"
 
@@ -1413,11 +1503,16 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         #!/usr/bin/env bash
         set -euo pipefail
 
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
+
         local_ip='<PREFILL_LOCAL_IP>'
         dp_rank=0
         PREFILL_DP_RPC_PORT='<PREFILL_DP_RPC_PORT>'
         worker_args=()
-        if [[ "$4" != 0 ]]; then
+        if [[ "$NODE_RANK" != 0 ]]; then
             worker_args+=(--headless)
         fi
         nic_name='<PREFILL_NIC_NAME>'
@@ -1448,21 +1543,21 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         export FLA_STABLE_DEBUG_DESC=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 --port "$2" \
+            --host 0.0.0.0 --port "$API_PORT" \
             --quantization ascend \
-            --tensor-parallel-size "$7" \
+            --tensor-parallel-size "4" \
             --nnodes 4 \
-            --node-rank "$4" \
-            --master-addr "$5" \
-            --master-port "$6" \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
             "${worker_args[@]}" \
             --prefill-context-parallel-size 4 \
             --pipeline-parallel-size 4 \
             --decode-context-parallel-size 1 \
-            --data-parallel-size "$3" \
+            --data-parallel-size "1" \
             --data-parallel-size-local 1 \
             --data-parallel-rank "$dp_rank" \
-            --data-parallel-address "$5" \
+            --data-parallel-address "$MASTER_ADDR" \
             --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
             --distributed-executor-backend mp \
             --enable-expert-parallel --seed 1024 \
@@ -1633,7 +1728,9 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 === "950DT Products"
 
-    The 950DT Products pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections [5.3.1](#531-prepare-the-mf-components)–[5.3.4](#534-start-the-standalone-memcache-processes), using a transport protocol and DRAM capacity appropriate for the actual 950DT Products environment.
+    The 950DT Products pooled templates use `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, and set `use_layerwise=false`. Retain the current node's configuration adjusted to available memory (reference value: `60GB`); no standalone provider is required. The templates inherit `MMC_LOCAL_CONFIG_PATH` from the launch environment instead of overriding it with the A3 client configuration.
+
+    After startup, inspect engine and worker logs to confirm that the current node configuration is loaded and check cache initialization and registration. Setting the variable in the launch shell alone does not establish that workers use the intended configuration.
 
     !!! note "Lookup Identifier Assignments"
 
@@ -1643,11 +1740,16 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     === "Prefill"
 
-        Save the Pooled Prefill template below as `run_dp_template.sh` on the corresponding nodes. Fill in the local IP, network interface, KV port, and target and draft model paths, and replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
         set -e
+
+        API_PORT="<PREFILL_API_PORT>"
+        NODE_RANK="<PREFILL_NODE_RANK>"
+        MASTER_ADDR="<PREFILL_MASTER_IP>"
+        MASTER_PORT="<PREFILL_MASTER_PORT>"
 
         unset ftp_proxy FTP_PROXY
         unset https_proxy HTTPS_PROXY
@@ -1659,15 +1761,11 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         ENGINE_ID="<PREFILL_ENGINE_ID>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-        node_rank="$4"
-        master_addr="$5"
-        master_port="$6"
         headless_args=()
-        if (( node_rank > 0 )); then
+        if (( NODE_RANK > 0 )); then
             headless_args=(--headless)
         fi
 
-        # TP1 x PCP8 uses all eight local devices; the launcher passes only TP devices in $1.
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export HCCL_IF_IP="$local_ip"
         export VLLM_HOST_IP="$local_ip"
@@ -1696,21 +1794,20 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
 
         LOOKUP_RPC_PORT=0
-        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        : "${MMC_LOCAL_CONFIG_PATH:?Load the node-specific pool environment before starting vLLM}"
         test -r "$MMC_LOCAL_CONFIG_PATH"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --tensor-parallel-size "$7" \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --tensor-parallel-size "1" \
             --prefill-context-parallel-size 8 \
             --nnodes 4 \
-            --node-rank "$node_rank" \
-            --master-addr "$master_addr" \
-            --master-port "$master_port" \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --master-port "$MASTER_PORT" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
@@ -1817,8 +1914,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         export VLLM_USE_V2_MODEL_RUNNER=1
 
         LOOKUP_RPC_PORT=$(($4 + 4))
-        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        : "${MMC_LOCAL_CONFIG_PATH:?Load the node-specific pool environment before starting vLLM}"
         test -r "$MMC_LOCAL_CONFIG_PATH"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
@@ -1894,31 +1990,47 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 === "A3 series"
 
-    After MetaService and all eight standalone providers are ready, deploy `launch_online_dp.py` from `<VLLM_ASCEND_SOURCE_DIR>/examples/external_online_dp/` and save the matching template as `run_dp_template.sh` in the same launch directory on every node. Run one launcher process per node:
+    Before starting pooled engines, ensure MetaService and all eight standalone providers are ready. Use the pooled templates in this section, which load `runtime_env.sh` and the client configuration. Keep A3 Prefill `<PREFILL_DP_RPC_PORT>` identical on all four P nodes and distinct from `MASTER_PORT`; Prefill DP rank remains `0`.
+
+    **Start Prefill (P0–P3)**
+
+    Save the matching Prefill template as `run_dp_template.sh` on each P node, fill in its variables, and run it directly without positional arguments. This deployment uses DP=1 and PP=4 on Prefill, with one PP stage per node.
+
+    This A3 deployment uses DP=1, PP=4, TP=4, and PCP=4 on Prefill, with 16 NPU devices per node.
 
     ```bash
-    python3 launch_online_dp.py \
-        --dp-size '<DP_SIZE>' \
-        --tp-size '<TP_SIZE>' \
-        --dp-size-local 1 \
-        --dp-rank-start '<LOCAL_RANK>' \
-        --dp-address '<PD_MASTER_IP>' \
-        --dp-rpc-port '<MASTER_OR_RPC_PORT>' \
-        --vllm-start-port '<API_PORT>'
+    bash run_dp_template.sh
     ```
 
-    | Placeholder | A3 Prefill | A3 Decode |
-    |---|---|---|
-    | `<DP_SIZE>` | `1` | `4` |
-    | `<TP_SIZE>` | `4` | `16` |
-    | `<LOCAL_RANK>` | PP node rank `0`–`3` for P0–P3 | DP rank `0`–`3` for D0–D3 |
-    | `<PD_MASTER_IP>` | P0 IP on all four Prefill nodes | D0 IP on all four Decode nodes |
-    | `<MASTER_OR_RPC_PORT>` | One shared Prefill master port, for example `41000` | One shared Decode DP RPC port, for example `16331` |
-    | `<API_PORT>` | P0 API port, for example `29088`; P1–P3 are headless | Local Decode API port, for example `29000` on each separate host |
+    | Prefill script variable | Configuration |
+    |---|---|
+    | `NODE_RANK` | Set to `0, 1, 2, 3` on P0–P3 respectively; this is the PP node rank. |
+    | `MASTER_ADDR` | Use the P0 IP on all four P nodes. |
+    | `MASTER_PORT` | Use the same Prefill master port on all four P nodes. |
+    | `API_PORT` | P0 API listening port; register the P0 IP and port with the Proxy. P1–P3 use `--headless` and do not expose an API service. |
 
-    Template arguments `$1`–`$7` are the local device list, API port, DP size, local rank, master IP, master/RPC port, and TP size. On Prefill, the launcher rank becomes `--node-rank`, and the fifth and sixth arguments become `--master-addr` and `--master-port`. `<PREFILL_DP_RPC_PORT>` is filled in separately in the template (reference value: `16341`); keep it identical on P0–P3 and distinct from the Prefill master port. The Prefill DP rank remains `0`.
+    The template automatically adds `--headless` on P1–P3. Start P0 before P1–P3, keeping model paths, layer partitioning, and parallelism settings consistent across all four P nodes.
 
-    Start P0 before P1–P3 and D0 before D1–D3. Use the actual D0 address on every Decode node, including D0; do not retain a host address from a different role assignment. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and unset it on Decode. The MooncakeConnectorV2 child of `MultiConnector` obtains the actual Prefill layer names through its handshake; neither role needs `prefill.pp_layer_partition` in its connector JSON.
+    **Start Decode (D0–D3)**
+
+    Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory to start one DP instance per node:
+
+    This guide uses the repository launcher that passes seven positional arguments. DCP is explicitly set in the Decode template: `16` for A3 and `8` for 950DT Products. Use a launcher that matches the template; do not substitute versions that pass parameters through `$8` or `AICLUSTERHUB_PCP_SIZE` / `AICLUSTERHUB_DCP_SIZE` without adapting the template.
+
+    ```bash
+    python launch_online_dp.py \
+        --dp-size 4 \
+        --tp-size 16 \
+        --dp-size-local 1 \
+        --dp-rank-start '<DECODE_DP_RANK>' \
+        --dp-address '<DECODE_MASTER_IP>' \
+        --dp-rpc-port '<DECODE_DP_RPC_PORT>' \
+        --vllm-start-port '<DECODE_API_PORT>'
+    ```
+
+    Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
+
+    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     The supplied lookup identifiers are `33101` on Prefill and `33501` on Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned MemCache registration rank. One instance per separate host can reuse its role's identifier. Give additional instances on the same host distinct identifiers and non-conflicting service ports.
 
@@ -1946,30 +2058,34 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 === "950DT Products"
 
-    Start MetaService, then the standalone MemCache processes on all nodes. Once the cache services are ready, source the runtime environment from [Section 5.3.1](#531-prepare-the-mf-components) in each engine's launch shell and select the engine client configuration `mmc-local.conf`:
+    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). Retain the existing P/D launch method: direct Bash for Prefill and the matching Python launcher for Decode, without standalone MemCache providers. Before launch, ensure the pool `env.sh` is loaded in the actual launch environment and `MMC_LOCAL_CONFIG_PATH` selects this node's `nodes/<NODE_NAME>/mmc-local.conf` with `dram.size` sized to the machine's available memory (reference value: `60GB`). Do not reset the variable in the engine template. Check engine and worker startup logs to verify that this configuration takes effect.
 
-    ```bash
-    source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
-    ```
-
-    Start the pooled P/D engines with the 950DT Products launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
+    Keep maximum length `172032` on both roles. Lookup identifiers are `0` on P0–P3 and `4, 5, 6, 7` on D0–D3. P1–P3 use `--headless`; register only P0 and the four Decode APIs with the Proxy.
 
 #### 5.3.7 Verify the Pool and Model Service {#537-verify-the-pool-and-model-service}
 
-Check the current provider PID and its current initialization log on every node. Query the configured MetaService, bypassing HTTP proxies:
+=== "A3 series"
 
-```bash
-curl --noproxy '*' -fsS --max-time 10 \
-    'http://<META_SERVICE_IP>:8099/metrics' \
-    | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
-```
+    The registered capacities below assume the reference configuration of 100 GiB per provider. After changing DRAM capacity, verify registration against the actual configuration rather than a fixed 800 GiB total.
 
-For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
 
-After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+    Check the current provider PID and its current initialization log on every node. Query the configured MetaService, bypassing HTTP proxies:
 
-Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
+    ```bash
+    curl --noproxy '*' -fsS --max-time 10 \
+        'http://<META_SERVICE_IP>:8099/metrics' \
+        | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
+    ```
+
+    For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
+
+    After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+
+    Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
+
+=== "950DT Products"
+
+    Do not apply the A3 eight-standalone-provider or 800 GiB registration criteria to 950DT Products. Inspect MetaService and actual engine/worker logs for the effective `MMC_LOCAL_CONFIG_PATH`, the matching node configuration adjusted to available capacity (reference value: `60GB`), cache initialization, and observed registered capacity. Do not infer registration from node count alone. Then validate request outputs and external-cache reuse through the Proxy, recording accuracy and performance separately.
 
 ## 6 Functional Verification {#6-functional-verification}
 
