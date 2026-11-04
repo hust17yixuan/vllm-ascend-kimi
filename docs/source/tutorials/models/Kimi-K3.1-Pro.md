@@ -460,7 +460,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     Both roles use `--max-model-len 140000` in the basic configuration. The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable Model Runner V2 and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode.
 
-    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `16384`, and a sequence limit of `64`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and MegaMoE disabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `768`.
+    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `16384`, and a sequence limit of `64`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and MegaMoE disabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
 
     Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All A5 templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
@@ -536,8 +536,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --master-port "$master_port" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -631,8 +631,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --data-parallel-rpc-port "$6" \
             --tensor-parallel-size "$7" \
             --decode-context-parallel-size 8 \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -807,7 +807,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
     | DP / TP / PP | `1 / 1 / 4` | `4 / 8 / 1` |
     | PCP / DCP | `8 / 1` | `1 / 8` |
     | VLLM_PP_LAYER_PARTITION | `24,24,24,21` | — |
-    | `--block-size` / `--cp-kv-cache-interleave-size` | `768 / 768` | `768 / 768` |
+    | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
     | `--max-model-len` | `140000` | `140000` |
     | `--max-num-batched-tokens` | `16384` | `768` |
     | `--max-num-seqs` | `64` | `64` |
@@ -1104,8 +1104,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --master-port "$master_port" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -1199,8 +1199,8 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --data-parallel-rpc-port "$6" \
             --tensor-parallel-size "$7" \
             --decode-context-parallel-size 8 \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -1734,8 +1734,8 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --master-port "$master_port" \
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -1852,8 +1852,8 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --data-parallel-rpc-port "$6" \
             --tensor-parallel-size "$7" \
             --decode-context-parallel-size 8 \
-            --block-size 768 \
-            --cp-kv-cache-interleave-size 768 \
+            --block-size 1536 \
+            --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
