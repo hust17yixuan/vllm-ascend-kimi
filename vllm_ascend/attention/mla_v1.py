@@ -450,9 +450,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
         chunk_alignment = AscendMLAMetadataBuilder.determine_chunk_alignment(vllm_config)
+        max_context_rows = vllm_config.scheduler_config.max_num_seqs
+        # PCP's DualChunkSwap can give each rank two fragments per request.
+        # Match the local-row capacity already reserved by the PCP input buffers.
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            max_context_rows *= 2
         return max(
             ascend_chunked_prefill_workspace_size(vllm_config),
-            vllm_config.scheduler_config.max_num_seqs * chunk_alignment,
+            max_context_rows * chunk_alignment,
         )
 
     @classmethod

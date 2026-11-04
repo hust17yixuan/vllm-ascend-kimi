@@ -528,6 +528,42 @@ def test_plain_mla_chunks_align_to_kernel_block_when_config_is_smaller(chunk_met
     assert metadata.chunk_seq_lens[:, 0].tolist() == [128, 128, 44]
 
 
+@pytest.mark.parametrize("pcp_size", [1, 2, 8])
+@pytest.mark.parametrize("block_size", [16, 128, 768, 1536])
+@pytest.mark.parametrize("max_num_seqs", [64, 128])
+def test_plain_mla_workspace_covers_local_prefill_fragments(pcp_size, block_size, max_num_seqs, chunk_metadata_on_cpu):
+    from vllm_ascend.attention.mla_v1 import AscendMLAMetadataBuilder
+
+    config = _chunk_config(block_size=block_size, pcp_size=pcp_size, dcp_size=1, max_num_seqs=max_num_seqs)
+    builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
+    builder.chunk_alignment = builder.determine_chunk_alignment(config)
+    builder.chunked_prefill_enabled = True
+    builder.chunked_prefill_workspace_size = builder.determine_chunked_prefill_workspace_size(config)
+    builder.chunked_prefill_workspace = torch.empty(0)
+    builder.device = torch.device("cpu")
+    builder.num_decodes = 0
+    # DualChunkSwap gives each rank up to two local rows per global request.
+    builder.num_prefills = max_num_seqs * (2 if pcp_size > 1 else 1)
+    builder.query_lens = torch.ones(builder.num_prefills, dtype=torch.int32)
+    histories = torch.full((builder.num_prefills,), 2 * builder.chunk_alignment + 17, dtype=torch.int32)
+    builder.seq_lens = histories + builder.query_lens
+    metadata = builder.build_chunked_metadata(0, SimpleNamespace(num_reqs=builder.num_prefills))
+
+    assert builder.chunked_prefill_workspace_size >= builder.num_prefills * builder.chunk_alignment
+    assert builder.max_context_chunk > 0
+    assert torch.all(metadata.starts % builder.chunk_alignment == 0)
+    assert max(metadata.seq_tot) <= builder.chunked_prefill_workspace_size
+    assert metadata.chunk_seq_lens.sum(dim=0).tolist() == histories.tolist()
+
+    histories[::2] = 0
+    builder.seq_lens = histories + builder.query_lens
+    metadata = builder.build_chunked_metadata(0, SimpleNamespace(num_reqs=builder.num_prefills))
+    assert metadata.chunk_seq_lens.sum(dim=0).tolist() == histories.tolist()
+
+    builder.seq_lens = builder.query_lens.clone()
+    assert builder.build_chunked_metadata(0, SimpleNamespace(num_reqs=builder.num_prefills)) is None
+
+
 def test_pcp_global_plan_keeps_local_fragment_mapping():
     import numpy as np
 
