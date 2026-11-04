@@ -40,14 +40,12 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 |---|---|---|---|
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See Section 5 for the topology and loading options. |
 | Kimi K3.1 Pro target model (A5)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See Section 5 for the topology and loading options. |
-| DSpark draft model (A3)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | Atlas 800I A3 | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
-| DSpark draft model (A5)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | 950DT products | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
 
-The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. For DSpark speculative decoding in PD separation or pooled PD deployment, select a draft checkpoint from the table above that matches both the platform and the target model.
+The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. For DSpark speculative decoding in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on A5. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the separately downloaded DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
+**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on A5. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -243,7 +241,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The A3 templates set `enable_flashcomm1` to `false` on Prefill and `true` on Decode; the values do not need to match across roles. This switch controls the generic MoE sequence-parallel path, whose effective behavior also depends on the topology and matching implementation. Kimi K3 also has model-specific sequence-parallel conditions. Check startup logs during deployment rather than inferring runtime behavior from the configured value alone.
 
-    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the A3 draft model listed in Section 3.1. Use the same draft checkpoint on both roles and the same directory path on every node.
+    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft model compatible with the A3 target model. Use the same draft checkpoint on both roles and the same directory path on every node.
 
     === "Prefill"
 
@@ -466,7 +464,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All A5 Decode templates configure MLAPO through `enable_mlapo=true` in `--additional-config`.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
+    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
 
@@ -832,7 +830,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the A3 draft model listed in Section 3.1 and add the role-specific options from Section 5.1. Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
+    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft model compatible with the A3 target model and add the role-specific options from Section 5.1. Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
 
     === "Prefill"
 
@@ -1035,7 +1033,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
+    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
 
@@ -1426,7 +1424,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as Section 5.1.2. Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
 
-    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the A3 draft checkpoint from Section 3.1.
+    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
 
     Prefill explicitly exposes all 16 logical NPU devices for TP4 × PCP4. Its fourth argument is the PP node rank; DP rank remains 0 on every Prefill node. The template adds `--headless` automatically on P1–P3. Decode uses the fourth argument as its DP rank. All nodes must source `runtime_env.sh` and select the client configuration before invoking vLLM.
 
@@ -1662,7 +1660,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
         The supplied Prefill launch command does not configure PP/PCP, but both connectors describe Prefill as `PP4 / PCP8 / DP1`. The source topology settings are retained. Reconcile the launch and connector topologies and confirm the lookup identifiers before deploying the pooled configuration. Both Prefill and Decode use maximum length `172032`.
 
-    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration) matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
+    The A5 templates already enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the A5 target model. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration) matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
     === "Prefill"
 
@@ -2059,4 +2057,4 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
-- **Q: How is DSpark enabled in PD separation?** A: Download the platform-specific DSpark draft checkpoint from Section 3.1 and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from Section 5.1, 5.2, or 5.3. Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
+- **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from Section 5.1, 5.2, or 5.3. Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
