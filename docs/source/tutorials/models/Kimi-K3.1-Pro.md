@@ -1260,7 +1260,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
 
-The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
+The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 100 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
 These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
@@ -1286,7 +1286,7 @@ Choose an absolute working directory, represented by `<MEMCACHE_CONFIG_DIR>`, on
 |---|---|
 | `runtime_env.sh` | Select the Python interpreter, add package libraries to `LD_LIBRARY_PATH`, and set `PYTHONHASHSEED=0` |
 | `mmc-meta.conf` | MetaService configuration; needed only on the MetaService host |
-| `mmc-local-standalone.conf` | Standalone provider configuration, with DRAM and optional SSD capacity |
+| `mmc-local-standalone.conf` | Standalone provider configuration, with DRAM capacity |
 | `mmc-local.conf` | Engine client configuration, with `dram.size=0GB` |
 | `memcache_standalone.py` | Start and keep the standalone provider running |
 
@@ -1308,7 +1308,7 @@ source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
 "$MEMC_PYTHON" -c 'import vllm, vllm_ascend, memcache_hybrid, memfabric_hybrid; print(vllm.__file__); print(vllm_ascend.__file__)'
 ```
 
-For A3, expose all 16 logical NPU devices to each node's container. For SSD caching, also expose the dedicated block device to the provider container, for example `--device=<SSD_BLOCK_DEVICE>` when creating the container. A container with a private PID namespace cannot show providers running in another container; check device ownership on the host before starting a replacement provider.
+For A3, expose all 16 logical NPU devices to each node's container.
 
 #### 5.3.2 Prepare the MemCache Configuration Files {#532-prepare-the-memcache-configuration-files}
 
@@ -1333,41 +1333,19 @@ ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
-Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine each node's available memory after reserving resources for the model and operating system. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` for the **standalone provider**, selecting one of the following configurations:
+Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine each node's available memory after reserving resources for the model and operating system. Create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` for the **standalone provider** on every node. The example below assumes at least 100 GiB of memory is available for the pool; adjust its DRAM capacity to the memory available on that node:
 
-=== "DRAM Only"
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_sdma
+ock.mmc.local_service.dram.size = 100GB
+ock.mmc.local_service.max.dram.size = 1024GB
+```
 
-    ```ini
-    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-    ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 100GB
-    ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = false
-    ```
-
-=== "DRAM and SSD"
-
-    ```ini
-    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-    ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 100GB
-    ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = true
-    ubsio.disk.path = <SSD_BLOCK_DEVICE>
-    ubsio.mem.size_in_gb = 50
-    ubsio.standalone.device_count = 1
-    ubsio.standalone.force_new_disk = false
-    ```
-
-`world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 100 GiB DRAM segments total `858993459200` bytes (800 GiB); the UBS IO memory pool (`ubsio.mem.size_in_gb=50`) is additional process memory and is not another registered DRAM segment.
-
-The SSD reference uses a dedicated 600 GiB loop-backed block device with direct I/O enabled. Replace `<SSD_BLOCK_DEVICE>` with the device actually provisioned for this provider. Check its binding on the host with `losetup <SSD_BLOCK_DEVICE>` and its visibility in the container with `test -b '<SSD_BLOCK_DEVICE>'`. A loop-device name may change after reboot. Keep the supplied `force_new_disk=false` setting; do not format the device, overwrite its backing file, or open it in a second provider. This setting alone does not establish restart recovery.
+`world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the eight P/D nodes. Its eight 100 GiB DRAM segments total `858993459200` bytes (800 GiB).
 
 The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For 950DT Products, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
@@ -1413,9 +1391,9 @@ export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf'
 "$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
 ```
 
-Wait for `Successfully initialized memcache.` on all eight nodes. For SSD providers, also check for `Init ubsio kv cache success` in the same process's current log. Confirm that each process is still alive and that MetaService reports the expected registered capacity before starting the engines.
+Wait for `Successfully initialized memcache.` on all eight nodes. Confirm that each process is still alive and that MetaService reports the expected registered DRAM capacity before starting the engines.
 
-The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly and open the same SSD from multiple processes.
+The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly.
 
 #### 5.3.5 Create the Engine Templates {#535-create-the-engine-templates}
 
@@ -1979,7 +1957,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 #### 5.3.7 Verify the Pool and Model Service {#537-verify-the-pool-and-model-service}
 
-Check the current provider PID and its current log on every node. With SSD enabled, both MemCache and UBS IO initialization must succeed. Query the configured MetaService, bypassing HTTP proxies:
+Check the current provider PID and its current initialization log on every node. Query the configured MetaService, bypassing HTTP proxies:
 
 ```bash
 curl --noproxy '*' -fsS --max-time 10 \
@@ -1987,7 +1965,7 @@ curl --noproxy '*' -fsS --max-time 10 \
     | grep -E '^memcache_(segment_capacity_bytes|total_capacity_bytes)'
 ```
 
-For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. SSD-enabled providers must also report nonzero SSD capacity consistent with their devices. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
+For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
 
 After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
 
