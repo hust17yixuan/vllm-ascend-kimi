@@ -193,6 +193,8 @@ Select an image for the deployment platform and host operating system, and start
 
 After starting the container, run `docker ps` in another terminal and confirm that the container specified by `--name` is listed with status `Up`. The commands above use `--rm`, which removes the container when it exits; if startup fails, inspect the output in the launch terminal first. To retain the exit status and logs, rerun without `--rm`, then inspect the container with `docker ps -a` and `docker logs <CONTAINER_NAME>`.
 
+The containers above use privileged mode, host networking, and writable host mounts, and are intended for a controlled deployment environment. Services listen on `0.0.0.0`, and the examples do not configure access authentication; restrict network access to Proxy, engine, and cache service ports. Save scripts, configuration, and logs that must persist in explicitly mounted directories. `--rm` removes files in the container writable layer but does not delete host files in bind-mounted directories.
+
 ### 4.2 Source Code Installation {#42-source-code-installation}
 
 If you do not use the Docker images above, you can build from source. Follow the [installation guide](../../getting_started/installation.md) to install vLLM-Ascend and prepare the same runtime environment on every deployment node.
@@ -540,7 +542,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -635,7 +636,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -1108,7 +1108,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -1203,7 +1202,6 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -1374,9 +1372,9 @@ The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environme
 Check for an existing MetaService before starting a new one. On the selected MetaService host, source the runtime environment and select the metadata configuration:
 
 ```bash
-source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf'
-test -r "$MMC_META_CONFIG_PATH"
+source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh' &&
+export MMC_META_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-meta.conf' &&
+test -r "$MMC_META_CONFIG_PATH" &&
 "$MEMC_PYTHON" -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
 ```
 
@@ -1407,9 +1405,9 @@ if __name__ == "__main__":
 After confirming that no existing provider uses the same resources, start **one** standalone provider per node in a separate shell:
 
 ```bash
-source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf'
-test -r "$MMC_LOCAL_CONFIG_PATH"
+source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh' &&
+export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf' &&
+test -r "$MMC_LOCAL_CONFIG_PATH" &&
 "$MEMC_PYTHON" -u '<MEMCACHE_CONFIG_DIR>/memcache_standalone.py'
 ```
 
@@ -1738,7 +1736,6 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -1856,7 +1853,6 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --block-size 1536 \
             --cp-kv-cache-interleave-size 1536 \
             --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
@@ -1996,6 +1992,8 @@ Validate model-side pool reuse, output correctness, and accuracy before recordin
 ## 6 Functional Verification {#6-functional-verification}
 
 ### 6.1 Text and Multimodal Requests {#61-text-and-multimodal-requests}
+
+The image requests in this guide use URLs or data URLs and do not require local file access. Add `--allowed-local-media-path` only when local images are required, and restrict it to a dedicated image directory instead of the root directory `/`.
 
 Once the P/D engines and Proxy are ready, replace `<PROXY_IP>` and `<PROXY_PORT>` with the actual service address and the port used to start the Proxy. Both the request's `model` field and `--served-model-name` are `kimi-k3.1-pro`.
 
