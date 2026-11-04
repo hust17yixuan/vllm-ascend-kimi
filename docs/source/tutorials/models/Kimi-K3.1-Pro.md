@@ -10,11 +10,9 @@ This guide covers the validated A3 and 950DT Products platforms. A2 and 950PR Pr
 
 ## 1 Introduction {#1-introduction}
 
-!!! note "Note"
+!!! warning "Experimental support"
 
-    The PD separation deployments in this guide demonstrate the basic workflow for running Prefill and Decode separately. They are example/reference designs and are not recommended for direct use in production.
-
-    For production deployment, refer to the [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) solution with vLLM-Ascend.
+    Kimi K3.1 Pro support in vLLM-Ascend `v0.30.0` is an initial experimental release. It is intended for evaluation and validation with the fixed deployment configurations in this guide. Supported scenarios, performance, and configuration interfaces may evolve in later releases; do not treat this guide as a production support commitment.
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
