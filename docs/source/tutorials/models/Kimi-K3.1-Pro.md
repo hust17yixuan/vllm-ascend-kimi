@@ -191,7 +191,7 @@ Select an image for the deployment platform and host operating system, and start
             -it "$IMAGE" bash
         ```
 
-After starting the container, run `docker ps` and confirm that the container specified by `--name` is listed with status `Up`. If it exits, run `docker ps -a` to inspect its status and `docker logs <CONTAINER_NAME>` to check the cause.
+After starting the container, run `docker ps` in another terminal and confirm that the container specified by `--name` is listed with status `Up`. The commands above use `--rm`, which removes the container when it exits; if startup fails, inspect the output in the launch terminal first. To retain the exit status and logs, rerun without `--rm`, then inspect the container with `docker ps -a` and `docker logs <CONTAINER_NAME>`.
 
 ### 4.2 Source Code Installation {#42-source-code-installation}
 
