@@ -1365,7 +1365,7 @@ These are supplied deployment references. Environment readiness does not establi
 
 === "950DT Products"
 
-    Use MF package versions compatible with 950DT Products. On the MetaService host, prepare `runtime_env.sh` as shown in the A3 tab and select a Python environment with the matching packages installed. Standalone-provider files and startup steps apply only to A3. Retain the pool `env.sh` configuration on P/D nodes and load it in the actual engine launch environment.
+    Use MF package versions compatible with 950DT Products. On the MetaService host, prepare `runtime_env.sh` as shown in the A3 tab and select a Python environment with the matching packages installed. Standalone-provider files and startup steps apply only to A3. Use the prepared model and MF runtime environment on P/D nodes; set each node configuration path explicitly in [Section 5.3.6](#536-start-the-engines-and-proxy).
 
 #### 5.3.2 Prepare the MemCache Configuration Files {#532-prepare-the-memcache-configuration-files}
 
@@ -1410,7 +1410,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the eight nodes, setting DRAM capacity as described in this section. The pool `env.sh` must point `MMC_LOCAL_CONFIG_PATH` to the current node configuration.
+    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the eight nodes, setting DRAM capacity as described in this section. At startup, set `MMC_LOCAL_CONFIG_PATH` to the absolute path of the local node configuration file, as shown in [Section 5.3.6](#536-start-the-engines-and-proxy).
 
     Set the MetaService address, transport protocol, and other fields to match the deployment environment.
 
@@ -1492,7 +1492,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 4 on Prefill and 16 on Decode; the Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
 
-    Prefill sets its PP node rank and master address/port through script variables and starts directly with Bash. Decode retains the launcher's seven positional arguments. Use the pooled template for each role and consistent model paths on all nodes.
+
 
     === "Prefill"
 
@@ -2055,7 +2055,13 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Start MetaService as described in [Section 5.3.3](#533-start-metaservice) and load the pool `env.sh` in each node's actual launch environment. Then follow [Section 5.1.2](#512-start-the-engines-and-proxy) to start P/D and the Proxy using the pooled templates: direct Bash for Prefill and the matching Python launcher for Decode.
+    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). In the prepared model and MF runtime environment on each P/D node, replace the path below with the absolute path of the local configuration prepared in [Section 5.3.2](#532-prepare-the-memcache-configuration-files) and run it in the actual launch shell:
+
+    ```bash
+    export MMC_LOCAL_CONFIG_PATH='<ABSOLUTE_NODE_CONFIG_PATH>/mmc-local.conf'
+    ```
+
+    In the same shell, follow [Section 5.1.2](#512-start-the-engines-and-proxy) to start P/D and the Proxy using the pooled templates: direct Bash for Prefill and the matching Python launcher for Decode. Child processes inherit the environment variable. If an existing environment script sets it, reuse that setting after verifying that it points to the local node configuration.
 
     Keep maximum length `172032` on both roles. Lookup identifiers are `0` on P0–P3 and `4, 5, 6, 7` on D0–D3. P1–P3 use `--headless`; register only P0 and the four Decode APIs with the Proxy.
 
@@ -2155,9 +2161,31 @@ Refer to the [AISBench performance evaluation guide](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark {#82-using-vllm-benchmark}
 
-Prepare the workload using `vllm bench serve --help` for the installed vLLM version, and send requests through the Proxy. Before running the benchmark, select and record the test data, concurrency, input and output lengths, cache state, and result directory. Use the same configuration for comparison runs and save the actual command.
+The following minimal random-text benchmark sends 16 requests through the Proxy with concurrency 1, 1024 input tokens, and 128 output tokens. Replace the service address with the actual Proxy endpoint, set `<LOCAL_MODEL_PATH>` to the platform checkpoint directory accessible to the benchmark client, and choose a writable results directory.
 
-Before comparing performance results obtained with different clients or DSpark configurations, check that the measurement methods and metric definitions are consistent.
+```bash
+vllm bench serve \
+    --base-url 'http://<PROXY_IP>:<PROXY_PORT>' \
+    --endpoint /v1/completions \
+    --model kimi-k3.1-pro \
+    --tokenizer '<LOCAL_MODEL_PATH>' \
+    --tokenizer-mode kimi_k3 \
+    --trust-remote-code \
+    --dataset-name random \
+    --random-input-len 1024 \
+    --random-output-len 128 \
+    --num-prompts 16 \
+    --max-concurrency 1 \
+    --request-rate inf \
+    --ignore-eos \
+    --seed 0 \
+    --save-result \
+    --result-dir '<BENCHMARK_RESULT_DIR>'
+```
+
+After a successful run, check that 16 requests succeeded and record request throughput (requests/s), output-token throughput (tokens/s), time to first token (TTFT, ms), and time per output token after the first (TPOT, ms). Result files are saved under `--result-dir`. This small workload verifies the benchmark procedure; adjust lengths, concurrency, and request count to represent the target workload.
+
+See the [vLLM Benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for more parameters, and check options using `vllm bench serve --help` from the installed version. Keep test data, concurrency, lengths, cache state, and metric definitions consistent when comparing results, and save the commands used.
 
 ## 9 Performance Tuning {#9-performance-tuning}
 
