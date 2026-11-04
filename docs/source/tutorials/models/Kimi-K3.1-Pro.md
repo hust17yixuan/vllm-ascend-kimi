@@ -38,8 +38,8 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
-| Kimi K3.1 Pro target model (A3)<br>`Eco-Tech/Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See Section 5 for the topology and loading options. |
-| Kimi K3.1 Pro target model (A5)<br>`Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See Section 5 for the topology and loading options. |
+| Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See Section 5 for the topology and loading options. |
+| Kimi K3.1 Pro target model (A5)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See Section 5 for the topology and loading options. |
 | DSpark draft model (A3)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | Atlas 800I A3 | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
 | DSpark draft model (A5)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | 950DT products | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
 
