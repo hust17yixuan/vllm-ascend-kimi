@@ -239,7 +239,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     DSpark3 is optional. Draft TP is 4 on Prefill and 16 on Decode and must match the target TP on each role; both roles use three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
-    MooncakeConnectorV2 exchanges actual layer metadata through its handshake and also uses the configured Prefill partition when selecting transfer layers. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and `"pp_layer_partition": "25,25,24,19"` in the connector's `prefill` configuration on both roles, including pooled deployment. Leave the environment variable unset on Decode.
+    MooncakeConnectorV2 exchanges actual layer metadata through its handshake and does not read `pp_layer_partition` from `kv_connector_extra_config`. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node for model layer partitioning; leave the environment variable unset on Decode. This applies to the basic, 1M, and pooled templates.
 
     The A3 templates set `enable_flashcomm1` to `false` on Prefill and `true` on Decode; the values do not need to match across roles. This switch controls the generic MoE sequence-parallel path, whose effective behavior also depends on the topology and matching implementation. Kimi K3 also has model-specific sequence-parallel conditions. Check startup logs during deployment rather than inferring runtime behavior from the configured value alone.
 
@@ -330,8 +330,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -436,8 +435,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -921,8 +919,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1019,8 +1016,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1529,8 +1525,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
                         "tp_size": 4,
                         "pp_size": 4,
                         "pcp_size": 4,
-                        "dcp_size": 1,
-                        "pp_layer_partition": "25,25,24,19"
+                        "dcp_size": 1
                       },
                       "decode": {
                         "dp_size": 4,
@@ -1635,8 +1630,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
                         "tp_size": 4,
                         "pp_size": 4,
                         "pcp_size": 4,
-                        "dcp_size": 1,
-                        "pp_layer_partition": "25,25,24,19"
+                        "dcp_size": 1
                       },
                       "decode": {
                         "dp_size": 4,
@@ -1925,7 +1919,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     Template arguments `$1`–`$7` are the local device list, API port, DP size, local rank, master IP, master/RPC port, and TP size. On Prefill, the launcher rank becomes `--node-rank`, and the fifth and sixth arguments become `--master-addr` and `--master-port`. `PREFILL_DP_RPC_PORT=16341` is configured separately in the template; keep it identical on P0–P3 and distinct from the Prefill master port. The Prefill DP rank remains `0`.
 
-    Start P0 before P1–P3 and D0 before D1–D3. Use the actual D0 address on every Decode node, including D0; do not retain a host address from a different role assignment. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and unset it on Decode. Both roles retain `prefill.pp_layer_partition=25,25,24,19` in the Mooncake connector configuration, matching the supplied commands. The connector uses this partition when selecting source layers, in addition to its layer-metadata handshake.
+    Start P0 before P1–P3 and D0 before D1–D3. Use the actual D0 address on every Decode node, including D0; do not retain a host address from a different role assignment. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node and unset it on Decode. The MooncakeConnectorV2 child of `MultiConnector` obtains the actual Prefill layer names through its handshake; neither role needs `prefill.pp_layer_partition` in its connector JSON.
 
     The supplied lookup identifiers are `33101` on Prefill and `33501` on Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned MemCache registration rank. One instance per separate host can reuse its role's identifier. Give additional instances on the same host distinct identifiers and non-conflicting service ports.
 
