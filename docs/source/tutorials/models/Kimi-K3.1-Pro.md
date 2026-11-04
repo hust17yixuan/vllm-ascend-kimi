@@ -6,7 +6,7 @@ render_macros: false
 
 This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
 
-This guide covers the validated A3 and 950DT Products platforms. A2 and 950PR Products are not currently supported.
+This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 and 950PR Products are not currently supported.
 
 ## 1 Introduction {#1-introduction}
 
@@ -16,9 +16,9 @@ This guide covers the validated A3 and 950DT Products platforms. A2 and 950PR Pr
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
-This guide provides eight-node 4P4D basic and 1M configurations for A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the A3 pooled reference and lists the remaining 950DT Products pooled deployment items.
+This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and lists the remaining 950DT Products pooled deployment items.
 
-This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Ascend A3 and 950DT Products.
+This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Atlas 800I A3 and 950DT Products.
 
 ## 2 Supported Features {#2-supported-features}
 
