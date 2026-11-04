@@ -47,7 +47,7 @@ The target checkpoint directory must contain the model configuration, tokenizer,
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target weights and record their absolute directory path. The commands use `<YOUR_MODEL_PATH>` for the target checkpoint and `<YOUR_DRAFT_MODEL_PATH>` for the DSpark draft checkpoint. DSpark3 is optional in the A3 basic and 1M templates and already enabled in the A3 pooled and A5 templates, which require both paths. Use the same paths on every node, preferably in a shared directory such as `/root/.cache/` configured as a shared mount, and mount those directories inside every container.
+**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on A5. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the separately downloaded DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -282,7 +282,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_PP_LAYER_PARTITION="25,25,24,19"
         export FLA_STABLE_DEBUG_DESC=0
 
-        vllm serve '<YOUR_MODEL_PATH>' \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
@@ -388,7 +388,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
 
-        vllm serve '<YOUR_MODEL_PATH>' \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
@@ -529,7 +529,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port "$2" \
             --data-parallel-size "$3" \
@@ -627,7 +627,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port "$2" \
             --data-parallel-size "$3" \
@@ -873,7 +873,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_PP_LAYER_PARTITION="25,25,24,19"
         export FLA_STABLE_DEBUG_DESC=0
 
-        vllm serve '<YOUR_MODEL_PATH>' \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
@@ -971,7 +971,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
 
-        vllm serve '<YOUR_MODEL_PATH>' \
+        vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 \
             --port "$2" \
             --quantization ascend \
@@ -1100,7 +1100,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port "$2" \
             --data-parallel-size "$3" \
@@ -1198,7 +1198,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
         export VLLM_USE_V2_MODEL_RUNNER=1
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port "$2" \
             --data-parallel-size "$3" \
@@ -1474,7 +1474,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export FLA_STABLE_DEBUG_DESC=0
 
-        exec vllm serve '<YOUR_MODEL_PATH>' \
+        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 --port "$2" \
             --quantization ascend \
             --tensor-parallel-size "$7" \
@@ -1587,7 +1587,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export FLA_STABLE_DEBUG_DESC=0
 
-        exec vllm serve '<YOUR_MODEL_PATH>' \
+        exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
             --host 0.0.0.0 --port "$2" \
             --quantization ascend \
             --tensor-parallel-size "$7" \
@@ -1715,7 +1715,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
           "$DRAFT_MODEL_PATH"
         )"
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
@@ -1826,7 +1826,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
           "$DRAFT_MODEL_PATH"
         )"
 
-        vllm serve "<YOUR_MODEL_PATH>" \
+        vllm serve "/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp" \
             --host 0.0.0.0 \
             --port $2 \
             --enable-auto-tool-choice \
