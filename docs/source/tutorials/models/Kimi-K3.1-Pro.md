@@ -2,9 +2,11 @@
 render_macros: false
 ---
 
-# Kimi K3.1 Pro
+# Kimi K3.1 Pro (Experimental)
 
 This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
+
+This guide covers the validated A3 and 950DT Products platforms. A2 and 950PR Products are not currently supported.
 
 ## 1 Introduction {#1-introduction}
 
@@ -16,19 +18,13 @@ This guide covers feature configuration, environment preparation, multi-node Pre
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
-This guide provides eight-node 4P4D basic and 1M configurations for A3 and A5. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the A3 pooled reference and lists the remaining A5 pooled deployment items.
+This guide provides eight-node 4P4D basic and 1M configurations for A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the A3 pooled reference and lists the remaining 950DT Products pooled deployment items.
 
-This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Ascend A3 and A5.
+This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Ascend A3 and 950DT Products.
 
 ## 2 Supported Features {#2-supported-features}
 
-!!! important "Important"
-
-    Kimi K3.1 Pro uses Model Runner V2. Set `VLLM_USE_V2_MODEL_RUNNER=1` on every node before starting the service.
-
-```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
-```
+Refer to [supported features](../../user_guide/support_matrix/supported_models.md#generative-models_1) for the model's supported feature matrix.
 
 Refer to the [feature guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
@@ -39,13 +35,13 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
-| Kimi K3.1 Pro target model (A5)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
+| Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
-**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on A5. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
+**Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on 950DT Products. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
 ### 3.2 Verify Multi-node Communication {#32-verify-multi-node-communication}
 
@@ -63,10 +59,8 @@ Select an image for the deployment platform and host operating system, and start
 
     === "Ubuntu"
 
-        <span style="color:#c00000;font-weight:700">[TODO: A3 / Ubuntu image URL; replace the IMAGE placeholder below]</span>
-
         ```bash
-        export IMAGE="<KIMI_K31_A3_UBUNTU_IMAGE>"
+        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a3"
         docker run --rm \
             --name kimi-k31 \
             --shm-size=1g \
@@ -103,10 +97,8 @@ Select an image for the deployment platform and host operating system, and start
 
     === "openEuler"
 
-        <span style="color:#c00000;font-weight:700">[TODO: A3 / openEuler image URL; replace the IMAGE placeholder below]</span>
-
         ```bash
-        export IMAGE="<KIMI_K31_A3_OPENEULER_IMAGE>"
+        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a3-openeuler"
         docker run --rm \
             --name kimi-k31 \
             --shm-size=1g \
@@ -141,16 +133,14 @@ Select an image for the deployment platform and host operating system, and start
             -it "$IMAGE" bash
         ```
 
-=== "Ascend A5 (Image Pending)"
+=== "950DT Products"
 
-    The K3.1 Pro image URLs for A5 are pending. The existing container templates are retained below; select an image that includes `kimi_k3` support and matching dependencies. See [Chapter 5](#5-online-service-deployment) for the service launch configurations.
+    Select the complete command for the host operating system and run it on every node. If the model directory is outside `/root/.cache/`, update the mount path accordingly.
 
     === "Ubuntu"
 
-        <span style="color:#c00000;font-weight:700">[TODO: A5 / Ubuntu image URL; replace the IMAGE placeholder below]</span>
-
         ```bash
-        export IMAGE="<KIMI_K31_A5_UBUNTU_IMAGE>"
+        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a5"
         docker run --rm \
             --name kimi-k31 \
             --shm-size=1g \
@@ -176,10 +166,8 @@ Select an image for the deployment platform and host operating system, and start
 
     === "openEuler"
 
-        <span style="color:#c00000;font-weight:700">[TODO: A5 / openEuler image URL; replace the IMAGE placeholder below]</span>
-
         ```bash
-        export IMAGE="<KIMI_K31_A5_OPENEULER_IMAGE>"
+        export IMAGE="quay.io/ascend/vllm-ascend:kimi-k3.1-pro-a5-openeuler"
         docker run --rm \
             --name kimi-k31 \
             --shm-size=1g \
@@ -213,7 +201,7 @@ Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and
 
 ## 5 Online Service Deployment {#5-online-service-deployment}
 
-This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights). The A3 and A5 basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending A5 configuration items are listed in [Section 5.3](#53-pooled-pd).
+This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights). The A3 and 950DT Products basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending 950DT Products configuration items are listed in [Section 5.3](#53-pooled-pd).
 
 If startup or a request fails, inspect the relevant engine and Proxy logs, then consult the [public FAQ](../../faqs.md) for environment, installation, and common parameter issues.
 
@@ -221,15 +209,24 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 ### 5.1 Basic Multi-node PD Separation Deployment {#51-pd-deployment}
 
-!!! note "DCP for Long Contexts"
-
-    **A3:** The basic configuration already enables DCP16 on Decode.
-
-    **A5:** The basic configuration already enables DCP8 on Decode.
-
-    See [Section 5.2](#52-long-context) for long-context and 1M deployment.
-
 #### 5.1.1 Create the Engine Templates {#511-create-the-engine-templates}
+
+**Key deployment parameters:**
+
+| Parameter | Description and tuning guidance |
+|---|---|
+| `--tensor-parallel-size` / `--data-parallel-size` / `--pipeline-parallel-size` | Control tensor, data and pipeline parallelism. Update node assignments, launcher arguments and the P/D connector topology together when changing these values. |
+| `--prefill-context-parallel-size` / `--decode-context-parallel-size` | Control Prefill and Decode context parallelism. Choose values for the device topology and long-sequence cache requirements, keeping TP, PP and connector settings consistent. |
+| `--max-model-len` | Limit the total input and output tokens per request. Check KV cache capacity before increasing this limit and reserve room for generated output. |
+| `--max-num-seqs` | Limit the number of sequences processed in a scheduling iteration. Increasing this value can improve concurrent throughput but also increase cache usage and request latency. |
+| `--max-num-batched-tokens` | Set the token budget per scheduling iteration. Tune it for input length and concurrency, comparing throughput, time to first token and time per output token. |
+| `--gpu-memory-utilization` | Set the fraction of device memory budgeted for the model executor. A larger budget can leave more space for KV cache; retain runtime headroom and check for out-of-memory errors. |
+| `--enable-prefix-caching` | Allow KV cache reuse for matching prefixes. Record cold or warm cache state when benchmarking to make results comparable. |
+| `--enforce-eager` / `--compilation-config` | Select eager or graph execution. The templates use eager Prefill and `FULL_DECODE_ONLY` Decode; recheck memory usage and performance after changing modes. |
+| `--kv-cache-dtype` / `--attention_config.indexer_kv_dtype` | Set the main attention KV cache and indexer K cache types. Keep a platform-supported combination and validate accuracy and cache capacity after changes. |
+| `--block-size` / `--cp-kv-cache-interleave-size` | Control KV cache block size and token interleaving granularity for context parallelism. Use the platform template values and check P/D cache layout and connector compatibility before changing them. |
+| `--speculative-config` | Configure the DSpark draft model and speculative token count. Draft TP must equal target-model TP for each role; evaluate gains using acceptance rate and end-to-end throughput. |
+| `--enable-expert-parallel` / `--additional-config` | Control expert parallelism and platform optimization options. Start from the template for each platform and role, then change and measure one option at a time. |
 
 === "Ascend A3"
 
@@ -458,17 +455,17 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
         ```
 
-=== "Ascend A5"
+=== "950DT Products"
 
-    A5 uses eight nodes in a 4P4D topology: DP1 / PP4 / PCP8 / TP1 on Prefill, with layer partition `24,24,24,21`, and DP4 / TP8 / DCP8 on Decode. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.
+    950DT Products use eight nodes in a 4P4D topology: DP1 / PP4 / PCP8 / TP1 on Prefill, with layer partition `24,24,24,21`, and DP4 / TP8 / DCP8 on Decode. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.
 
     Both roles use `--max-model-len 140000` in the basic configuration. The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable Model Runner V2 and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode.
 
     Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `16384`, and a sequence limit of `64`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and MegaMoE disabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
 
-    Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All A5 templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
+    Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
+    The 950DT Products basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in [Section 10](#10-faq).
 
@@ -763,7 +760,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     For 1M context, change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged. See [Section 5.2](#52-long-context).
 
-=== "Ascend A5"
+=== "950DT Products"
 
     Deploy `launch_online_dp.py` and save the appropriate template as `run_dp_template.sh` on every node. Template arguments `$1`–`$7` are the device list, API port, DP size, node rank, group master IP, master/RPC port, and TP size. Prefill uses TP1 × PCP8, so its template explicitly exposes all eight devices; Decode uses TP8 and the device list supplied by the launcher.
 
@@ -778,7 +775,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
         --vllm-start-port '<VLLM_START_PORT>'
     ```
 
-    | Placeholder | A5 Prefill | A5 Decode |
+    | Placeholder | 950DT Products Prefill | 950DT Products Decode |
     |---|---|---|
     | `<DP_SIZE>` | `1` | `4` |
     | `<TP_SIZE>` | `1` | `8` |
@@ -806,7 +803,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     **Key PD Settings**
 
-    | Setting | A5 Prefill | A5 Decode |
+    | Setting | 950DT Products Prefill | 950DT Products Decode |
     |---|---|---|
     | DP / TP / PP | `1 / 1 / 4` | `4 / 8 / 1` |
     | PCP / DCP | `8 / 1` | `1 / 8` |
@@ -1030,13 +1027,13 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
             }'
         ```
 
-=== "Ascend A5"
+=== "950DT Products"
 
-    A5 1M deployment uses the basic eight-node 4P4D topology: DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode. Set `--max-model-len 1048574` on both Prefill and Decode and retain the other basic settings.
+    950DT Products 1M deployment uses the basic eight-node 4P4D topology: DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode. Set `--max-model-len 1048574` on both Prefill and Decode and retain the other basic settings.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
+    The 950DT Products basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in [Section 10](#10-faq).
 
@@ -1253,15 +1250,15 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
     Check the logs for model length `1048576`, PCP4 / TP4 on Prefill, and DCP16 / TP16 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
-=== "Ascend A5"
+=== "950DT Products"
 
-    Use the role-specific templates in this section with the A5 launcher and Proxy commands in [Section 5.1.2](#512-start-the-engines-and-proxy). Check that both roles report maximum model length `1048574` and that Decode uses DCP8. Validate a short request first, then long requests through the Proxy, keeping total input and output tokens within the configured limit.
+    Use the role-specific templates in this section with the 950DT Products launcher and Proxy commands in [Section 5.1.2](#512-start-the-engines-and-proxy). Check that both roles report maximum model length `1048574` and that Decode uses DCP8. Validate a short request first, then long requests through the Proxy, keeping total input and output tokens within the configured limit.
 
 ### 5.3 Pooled PD Separation Deployment {#53-pooled-pd}
 
 This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
 
-The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The A5 engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); their lookup identifiers remain pending confirmation.
+The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); their lookup identifiers remain pending confirmation.
 
 These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
@@ -1370,7 +1367,7 @@ Use [mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/sm
 
 The SSD reference uses a dedicated 600 GiB loop-backed block device with direct I/O enabled. Replace `<SSD_BLOCK_DEVICE>` with the device actually provisioned for this provider. Check its binding on the host with `losetup <SSD_BLOCK_DEVICE>` and its visibility in the container with `test -b '<SSD_BLOCK_DEVICE>'`. A loop-device name may change after reboot. Keep the supplied `force_new_disk=false` setting; do not format the device, overwrite its backing file, or open it in a second provider. This setting alone does not establish restart recovery.
 
-The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For A5, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For 950DT Products, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
 #### 5.3.3 Start MetaService {#533-start-metaservice}
 
@@ -1656,15 +1653,15 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             }'
         ```
 
-=== "Ascend A5"
+=== "950DT Products"
 
-    The A5 pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections [5.3.1](#531-prepare-the-mf-components)–[5.3.4](#534-start-the-standalone-memcache-processes), using a transport protocol and DRAM capacity appropriate for the actual A5 environment.
+    The 950DT Products pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections [5.3.1](#531-prepare-the-mf-components)–[5.3.4](#534-start-the-standalone-memcache-processes), using a transport protocol and DRAM capacity appropriate for the actual 950DT Products environment.
 
     !!! important "Pending Confirmation"
 
-        The A5 pooled launch commands follow [Section 5.1.1](#511-create-the-engine-templates): DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. Lookup identifiers retain the original pooled values (`0` on Prefill and `$4 + 4` on Decode) and still require confirmation before deployment. They identify local IPC endpoints, not PP ranks or MemCache registration ranks.
+        The 950DT Products pooled launch commands follow [Section 5.1.1](#511-create-the-engine-templates): DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. Lookup identifiers retain the original pooled values (`0` on Prefill and `$4 + 4` on Decode) and still require confirmation before deployment. They identify local IPC endpoints, not PP ranks or MemCache registration ranks.
 
-    The A5 pooled templates enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the A5 target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates); only maximum length and pool configuration change. Configure optional reasoning and tool-call flags as described in [Section 5.1.1](#511-create-the-engine-templates), using `kimi_k3` parsers.
+    The 950DT Products pooled templates enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the 950DT Products target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates); only maximum length and pool configuration change. Configure optional reasoning and tool-call flags as described in [Section 5.1.1](#511-create-the-engine-templates), using `kimi_k3` parsers.
 
     === "Prefill"
 
@@ -1969,7 +1966,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     The pooled reference has different sequence limits, FlashComm/shared-expert settings, and allocator settings from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in [Section 5.1](#51-pd-deployment).
 
-=== "Ascend A5"
+=== "950DT Products"
 
     Start MetaService, then the standalone MemCache processes on all nodes. Once the cache services are ready, source the runtime environment from [Section 5.3.1](#531-prepare-the-mf-components) in each engine's launch shell and select the engine client configuration `mmc-local.conf`:
 
@@ -1978,7 +1975,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     ```
 
-    After confirming the lookup identifiers, start the pooled P/D engines with the A5 launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
+    After confirming the lookup identifiers, start the pooled P/D engines with the 950DT Products launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
 
 #### 5.3.7 Verify the Pool and Model Service {#537-verify-the-pool-and-model-service}
 
@@ -2080,7 +2077,7 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: Which multimodal inputs are supported by the current Kimi K3.1 Pro implementation?** A: This guide provides configuration and verification examples for image input. See [Section 6](#6-functional-verification).
 
-- **Q: Which server options are required for Kimi K3.1 Pro reasoning and tool calling?** A: Configure `--tokenizer-mode`, `--enable-auto-tool-choice`, `--reasoning-parser`, and `--tool-call-parser` together. Use `kimi_k3` for the tokenizer and parsers on both A3 and A5.
+- **Q: Which server options are required for Kimi K3.1 Pro reasoning and tool calling?** A: Configure `--tokenizer-mode`, `--enable-auto-tool-choice`, `--reasoning-parser`, and `--tool-call-parser` together. Use `kimi_k3` for the tokenizer and parsers on both A3 and 950DT Products.
 
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
