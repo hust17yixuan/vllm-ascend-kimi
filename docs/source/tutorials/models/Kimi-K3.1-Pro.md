@@ -2,9 +2,11 @@
 render_macros: false
 ---
 
-# Kimi K3.1 Pro Deployment Guide for Ascend
+# Kimi K3.1 Pro
 
-## 1 Introduction
+This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
+
+## 1 Introduction {#1-introduction}
 
 !!! note "Note"
 
@@ -14,13 +16,11 @@ render_macros: false
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
-This guide covers feature configuration, environment preparation, multi-node Prefill/Decode (PD) separation, functional verification, and accuracy and performance evaluation for Kimi K3.1 Pro. Deployment scenarios include basic PD separation, 1M long-context PD separation, and pooled PD separation.
-
-This guide provides eight-node 4P4D basic and 1M configurations for A3 and A5. Use the parallelism, cache types, and parsers specified by each platform's templates. Section 5.3 provides the A3 pooled reference and lists the remaining A5 pooled deployment items.
+This guide provides eight-node 4P4D basic and 1M configurations for A3 and A5. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the A3 pooled reference and lists the remaining A5 pooled deployment items.
 
 This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Ascend A3 and A5.
 
-## 2 Supported Features
+## 2 Supported Features {#2-supported-features}
 
 !!! important "Important"
 
@@ -32,28 +32,28 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 
 Refer to the [feature guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-## 3 Prerequisites
+## 3 Prerequisites {#3-prerequisites}
 
-### 3.1 Model Weights
+### 3.1 Model Weights {#31-model-weights}
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
-| Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See Section 5 for the topology and loading options. |
-| Kimi K3.1 Pro target model (A5)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See Section 5 for the topology and loading options. |
+| Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
+| Kimi K3.1 Pro target model (A5)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | PD separation:<br>8 950DT servers, with 8 devices per node. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 
-The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. For DSpark speculative decoding in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
+The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
 For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
 **Paths:** Download the target checkpoint for your platform from the table above. The commands below use example local directories: `/root/.cache/Kimi-K3.1-Pro-w4a8` on A3 and `/root/.cache/Kimi-K3.1-Pro-w4a8-mxfp` on A5. Download the complete checkpoint into the corresponding directory; if you use another directory, update the `vllm serve` path in every template for that platform. `<YOUR_DRAFT_MODEL_PATH>` still denotes the local directory of the compatible DSpark draft checkpoint. Use the same paths on every node and mount the weight directories inside every container. Weight directory names are independent of the API service name; keep `kimi-k3.1-pro` for both the served model name and the request `model` field.
 
-### 3.2 Verify Multi-node Communication
+### 3.2 Verify Multi-node Communication {#32-verify-multi-node-communication}
 
 Before multi-node deployment, follow the [multi-node communication verification guide](../../getting_started/installation.md#installation-multi-node) to check communication within and between nodes.
 
 ## 4 Installation {#4-installation}
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {#41-docker-image-installation}
 
 Select an image for the deployment platform and host operating system, and start a container on every node. Refer to the [installation guide](../../getting_started/installation.md) for additional container options.
 
@@ -143,7 +143,7 @@ Select an image for the deployment platform and host operating system, and start
 
 === "Ascend A5 (Image Pending)"
 
-    The K3.1 Pro image URLs for A5 are pending. The existing container templates are retained below; select an image that includes `kimi_k3` support and matching dependencies. See Chapter 5 for the service launch configurations.
+    The K3.1 Pro image URLs for A5 are pending. The existing container templates are retained below; select an image that includes `kimi_k3` support and matching dependencies. See [Chapter 5](#5-online-service-deployment) for the service launch configurations.
 
     === "Ubuntu"
 
@@ -203,9 +203,9 @@ Select an image for the deployment platform and host operating system, and start
             -it "$IMAGE" bash
         ```
 
-After starting the container, check its status with `docker ps`.
+After starting the container, run `docker ps` and confirm that the container specified by `--name` is listed with status `Up`. If it exits, run `docker ps -a` to inspect its status and `docker logs <CONTAINER_NAME>` to check the cause.
 
-### 4.2 Source Code Installation
+### 4.2 Source Code Installation {#42-source-code-installation}
 
 If you do not use the Docker images above, you can build from source. Follow the [installation guide](../../getting_started/installation.md) to install vLLM-Ascend and prepare the same runtime environment on every deployment node.
 
@@ -213,7 +213,11 @@ Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and
 
 ## 5 Online Service Deployment {#5-online-service-deployment}
 
-This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in Section 3.1. The A3 and A5 basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending A5 configuration items are listed in Section 5.3.
+This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights). The A3 and A5 basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending A5 configuration items are listed in [Section 5.3](#53-pooled-pd).
+
+If startup or a request fails, inspect the relevant engine and Proxy logs, then consult the [public FAQ](../../faqs.md) for environment, installation, and common parameter issues.
+
+MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2`. Use the setting specified in each deployment template.
 
 ### 5.1 Basic Multi-node PD Separation Deployment {#51-pd-deployment}
 
@@ -225,7 +229,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     See [Section 5.2](#52-long-context) for long-context and 1M deployment.
 
-#### 5.1.1 Create the Engine Templates
+#### 5.1.1 Create the Engine Templates {#511-create-the-engine-templates}
 
 === "Ascend A3"
 
@@ -466,7 +470,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
-    The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
+    The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in [Section 10](#10-faq).
 
     Fill in a unique `<PREFILL_ENGINE_ID>` or `<DECODE_ENGINE_ID>` for each engine. Use distinct node ranks for P0–P3; the template automatically adds `--headless` on P1–P3.
 
@@ -650,7 +654,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
           "kv_connector": "MooncakeConnectorV2",
@@ -673,7 +677,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
-#### 5.1.2 Start the Engines and Proxy
+#### 5.1.2 Start the Engines and Proxy {#512-start-the-engines-and-proxy}
 
 === "Ascend A3"
 
@@ -821,19 +825,19 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
 ### 5.2 Long-Context and 1M PD Separation Deployment {#52-long-context}
 
-#### 5.2.1 Create the Engine Templates
+#### 5.2.1 Create the Engine Templates {#521-create-the-engine-templates}
 
 === "Ascend A3"
 
-    A3 1M deployment uses the same eight-node 4P4D topology as Section 5.1: PP4 / PCP4 / TP4 on Prefill and DP4 / DCP16 / TP16 on Decode. The basic configuration already enables DCP16. Change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged.
+    A3 1M deployment uses the same eight-node 4P4D topology as [Section 5.1](#51-pd-deployment): PP4 / PCP4 / TP4 on Prefill and DP4 / DCP16 / TP16 on Decode. The basic configuration already enables DCP16. Change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft model compatible with the A3 target model and add the role-specific options from Section 5.1. Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
+    To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft model compatible with the A3 target model and add the role-specific options from [Section 5.1](#51-pd-deployment). Use the same draft checkpoint on both roles and the same directory path on every node. Complete Prefill and Decode templates and launch and verification instructions are provided below.
 
     === "Prefill"
 
-        Save the 1M Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1. Add `--headless` to the `vllm serve` command on P1–P3.
+        Save the 1M Prefill template below as `run_dp_template.sh` on each Prefill node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in [Section 5.1.1](#511-create-the-engine-templates). Add `--headless` to the `vllm serve` command on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -931,7 +935,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     === "Decode"
 
-        Save the 1M Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in Section 5.1.1.
+        Save the 1M Decode template below as `run_dp_template.sh` on each Decode node. Fill in the local IP, network interface, model path, KV port, and HCCL port settings as described in [Section 5.1.1](#511-create-the-engine-templates).
 
         ```bash
         #!/usr/bin/env bash
@@ -1034,7 +1038,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
-    The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
+    The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in [Section 10](#10-faq).
 
     Fill in a unique `<PREFILL_ENGINE_ID>` or `<DECODE_ENGINE_ID>` for each engine. Use distinct node ranks for P0–P3; the template automatically adds `--headless` on P1–P3.
 
@@ -1218,7 +1222,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
           "kv_connector": "MooncakeConnectorV2",
@@ -1241,29 +1245,29 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
-#### 5.2.2 Start and Verify the Service
+#### 5.2.2 Start and Verify the Service {#522-start-and-verify-the-service}
 
 === "Ascend A3"
 
-    Use the 1M templates above and the A3 launch commands in Section 5.1 to start the engines and Proxy.
+    Use the 1M templates above and the A3 launch commands in [Section 5.1](#51-pd-deployment) to start the engines and Proxy.
 
-    Check the logs for model length `1048576`, PCP4 / TP4 on Prefill, and DCP16 / TP16 on Decode. First check the service and complete a short request as described in Section 6, then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
+    Check the logs for model length `1048576`, PCP4 / TP4 on Prefill, and DCP16 / TP16 on Decode. First check the service and complete a short request as described in [Section 6](#6-functional-verification), then validate long requests through the Proxy. Total input and output tokens must remain within the configured limit. Record the actual lengths, concurrency, memory usage, and request completion status.
 
 === "Ascend A5"
 
-    Use the role-specific templates in this section with the A5 launcher and Proxy commands in Section 5.1.2. Check that both roles report maximum model length `1048574` and that Decode uses DCP8. Validate a short request first, then long requests through the Proxy, keeping total input and output tokens within the configured limit.
+    Use the role-specific templates in this section with the A5 launcher and Proxy commands in [Section 5.1.2](#512-start-the-engines-and-proxy). Check that both roles report maximum model length `1048574` and that Decode uses DCP8. Validate a short request first, then long requests through the Proxy, keeping total input and output tokens within the configured limit.
 
 ### 5.3 Pooled PD Separation Deployment {#53-pooled-pd}
 
 This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
 
-The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The A5 engine templates below follow Section 5.1.1; their lookup identifiers remain pending confirmation.
+The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The A5 engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); their lookup identifiers remain pending confirmation.
 
-These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in Section 5.3.7. The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
+These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
-#### 5.3.1 Prepare the MF Components
+#### 5.3.1 Prepare the MF Components {#531-prepare-the-mf-components}
 
-Use the model environment prepared in Section 4. The supplied A3 environment uses `memcache_hybrid==1.3.0` and `memfabric_hybrid==1.3.0`. Check the packages with the same Python environment used by vLLM:
+Use the model environment prepared in [Section 4](#4-installation). The supplied A3 environment uses `memcache_hybrid==1.3.0` and `memfabric_hybrid==1.3.0`. Check the packages with the same Python environment used by vLLM:
 
 ```bash
 python3 -m pip show memcache_hybrid memfabric_hybrid
@@ -1307,7 +1311,7 @@ source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
 
 For A3, expose all 16 logical NPU devices to each node's container. For SSD caching, also expose the dedicated block device to the provider container, for example `--device=<SSD_BLOCK_DEVICE>` when creating the container. A container with a private PID namespace cannot show providers running in another container; check device ownership on the host before starting a replacement provider.
 
-#### 5.3.2 Prepare the MemCache Configuration Files
+#### 5.3.2 Prepare the MemCache Configuration Files {#532-prepare-the-memcache-configuration-files}
 
 Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
 
@@ -1368,7 +1372,7 @@ The SSD reference uses a dedicated 600 GiB loop-backed block device with direct 
 
 The `device_sdma` protocol above is for the supplied A3 intra-SuperPod environment. For A5, select the transport matching the actual network, such as `device_urma` for UB or `device_uboe` for UBOE, and use the same protocol in the provider and client configurations. See the [MemCache configuration reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
-#### 5.3.3 Start MetaService
+#### 5.3.3 Start MetaService {#533-start-metaservice}
 
 Check for an existing MetaService before starting a new one. On the selected MetaService host, source the runtime environment and select the metadata configuration:
 
@@ -1381,7 +1385,7 @@ test -r "$MMC_META_CONFIG_PATH"
 
 Keep the process running. All P/D nodes must reach the configured MetaService on TCP ports `5000` and `6000`; query metrics on port `8099`. Update every configuration if the addresses or ports change. Reuse an existing healthy MetaService without restarting it as part of a single provider's startup.
 
-#### 5.3.4 Start the Standalone MemCache Processes
+#### 5.3.4 Start the Standalone MemCache Processes {#534-start-the-standalone-memcache-processes}
 
 Save the following as `<MEMCACHE_CONFIG_DIR>/memcache_standalone.py` on every P/D node:
 
@@ -1416,11 +1420,11 @@ Wait for `Successfully initialized memcache.` on all eight nodes. For SSD provid
 
 The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-local.conf`. Passing the provider configuration to engine workers can allocate DRAM repeatedly and open the same SSD from multiple processes.
 
-#### 5.3.5 Create the Engine Templates
+#### 5.3.5 Create the Engine Templates {#535-create-the-engine-templates}
 
 === "Ascend A3"
 
-    Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as Section 5.1.2. Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
+    Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as [Section 5.1.2](#512-start-the-engines-and-proxy). Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
 
     Fill in the A3 pooled templates' KV ports, lookup identifiers, HCCL ports, and profiling directory for your environment. Reference values are `33100/33500` for `<PREFILL_KV_PORT>` / `<DECODE_KV_PORT>`, `33101/33501` for `<PREFILL_LOOKUP_RPC_PORT>` / `<DECODE_LOOKUP_RPC_PORT>`, and Prefill HCCL base port `45000` with range `45000-45511`. Avoid service-port conflicts on the same host and use a writable `<PROFILER_OUTPUT_DIR>`.
 
@@ -1654,13 +1658,13 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 === "Ascend A5"
 
-    The A5 pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections 5.3.1–5.3.4, using a transport protocol and DRAM capacity appropriate for the actual A5 environment.
+    The A5 pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections [5.3.1](#531-prepare-the-mf-components)–[5.3.4](#534-start-the-standalone-memcache-processes), using a transport protocol and DRAM capacity appropriate for the actual A5 environment.
 
     !!! important "Pending Confirmation"
 
-        The A5 pooled launch commands follow Section 5.1.1: DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. Lookup identifiers retain the original pooled values (`0` on Prefill and `$4 + 4` on Decode) and still require confirmation before deployment. They identify local IPC endpoints, not PP ranks or MemCache registration ranks.
+        The A5 pooled launch commands follow [Section 5.1.1](#511-create-the-engine-templates): DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. Lookup identifiers retain the original pooled values (`0` on Prefill and `$4 + 4` on Decode) and still require confirmation before deployment. They identify local IPC endpoints, not PP ranks or MemCache registration ranks.
 
-    The A5 pooled templates enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the A5 target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Model, cache, quantization, and scheduling settings follow Section 5.1.1; only maximum length and pool configuration change. Configure optional reasoning and tool-call flags as described in Section 5.1.1, using `kimi_k3` parsers.
+    The A5 pooled templates enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the A5 target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates); only maximum length and pool configuration change. Configure optional reasoning and tool-call flags as described in [Section 5.1.1](#511-create-the-engine-templates), using `kimi_k3` parsers.
 
     === "Prefill"
 
@@ -1871,7 +1875,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
           "kv_connector": "MultiConnector",
@@ -1911,7 +1915,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
-#### 5.3.6 Start the Engines and Proxy
+#### 5.3.6 Start the Engines and Proxy {#536-start-the-engines-and-proxy}
 
 === "Ascend A3"
 
@@ -1943,7 +1947,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     The supplied lookup identifiers are `33101` on Prefill and `33501` on Decode, separate from the Mooncake KV ports `33100` and `33500`. `lookup_rpc_port` identifies the local pool scheduler/worker IPC endpoint; it is not the MetaService address, PP node rank, or an automatically assigned MemCache registration rank. One instance per separate host can reuse its role's identifier. Give additional instances on the same host distinct identifiers and non-conflicting service ports.
 
-    Once P0 and all four Decode APIs are ready, start the Proxy with the command in Section 5.1.2, registering only P0 as the prefiller and D0–D3 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
+    Once P0 and all four Decode APIs are ready, start the Proxy with the command in [Section 5.1.2](#512-start-the-engines-and-proxy), registering only P0 as the prefiller and D0–D3 as decoders. Use their actual API ports. Clients use the same `kimi-k3.1-pro` name through the Proxy.
 
     | Setting | A3 pooled Prefill | A3 pooled Decode |
     |---|---|---|
@@ -1963,20 +1967,20 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
     | Pool backend / layerwise | `memcache / false` | `memcache / false` |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    The pooled reference has different sequence limits, FlashComm/shared-expert settings, and allocator settings from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in Section 5.1.
+    The pooled reference has different sequence limits, FlashComm/shared-expert settings, and allocator settings from the basic A3 templates. Keep the pooled template's settings together rather than replacing only the connector in [Section 5.1](#51-pd-deployment).
 
 === "Ascend A5"
 
-    Start MetaService, then the standalone MemCache processes on all nodes. Once the cache services are ready, source the runtime environment from Section 5.3.1 in each engine's launch shell and select the engine client configuration `mmc-local.conf`:
+    Start MetaService, then the standalone MemCache processes on all nodes. Once the cache services are ready, source the runtime environment from [Section 5.3.1](#531-prepare-the-mf-components) in each engine's launch shell and select the engine client configuration `mmc-local.conf`:
 
     ```bash
     source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     ```
 
-    After confirming the lookup identifiers, start the pooled P/D engines with the A5 launcher arguments from Section 5.1.2: DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from Section 5.1.1.
+    After confirming the lookup identifiers, start the pooled P/D engines with the A5 launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
 
-#### 5.3.7 Verify the Pool and Model Service
+#### 5.3.7 Verify the Pool and Model Service {#537-verify-the-pool-and-model-service}
 
 Check the current provider PID and its current log on every node. With SSD enabled, both MemCache and UBS IO initialization must succeed. Query the configured MetaService, bypassing HTTP proxies:
 
@@ -1988,13 +1992,13 @@ curl --noproxy '*' -fsS --max-time 10 \
 
 For the eight-provider 100 GiB reference, expect eight DRAM segments of `107374182400` bytes and a total of `858993459200` bytes. SSD-enabled providers must also report nonzero SSD capacity consistent with their devices. MemCache registration ranks are dynamic; do not map a segment rank directly to a model P/D rank. MetaService metrics establish provider registration and capacity, not model-side cache hits.
 
-After the engines and Proxy are ready, send the text and multimodal requests in Section 6 using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
+After the engines and Proxy are ready, send the text and multimodal requests in [Section 6](#6-functional-verification) using `kimi-k3.1-pro`. Inspect the active engine configuration for `MultiConnector`, `backend=memcache`, `use_layerwise=false`, and the client `MMC_LOCAL_CONFIG_PATH`. Repeat a request with the same sufficiently long prefix and correlate the engine's external-cache lookup/load/save logs or metrics with the request and the returned output. Local prefix caching is also enabled; a faster repeated request alone does not prove a MemCache hit.
 
 Validate model-side pool reuse, output correctness, and accuracy before recording the deployment as accepted. Measure performance separately with the same runtime, topology, and cache state. Starting the provider or passing `bash -n` does not establish those results.
 
-## 6 Functional Verification
+## 6 Functional Verification {#6-functional-verification}
 
-### 6.1 Text and Multimodal Requests
+### 6.1 Text and Multimodal Requests {#61-text-and-multimodal-requests}
 
 Once the P/D engines and Proxy are ready, replace `<PROXY_IP>` and `<PROXY_PORT>` with the actual service address and the port used to start the Proxy. Both the request's `model` field and `--served-model-name` are `kimi-k3.1-pro`.
 
@@ -2038,46 +2042,46 @@ curl "http://<PROXY_IP>:<PROXY_PORT>/v1/chat/completions" \
 
 The request should return HTTP 200, with generated content in the response's `choices` field. For image requests, the response should match the image. If generation stops at the output token limit, adjust the output budget for the reasoning mode in use.
 
-## 7 Accuracy Evaluation
+## 7 Accuracy Evaluation {#7-accuracy-evaluation}
 
-### 7.1 Using AISBench
+### 7.1 Using AISBench {#71-using-aisbench}
 
 1. Refer to the [AISBench guide](../../developer_guide/evaluation/using_ais_bench.md) to prepare the environment and evaluation configuration.
 2. Run evaluation through the Proxy API and save the configuration, generated outputs, and evaluation report.
 3. When comparing results, keep the model and tokenizer revisions, chat template, sampling settings, output length, dataset, and evaluation-tool version fixed.
 
-## 8 Performance Evaluation
+## 8 Performance Evaluation {#8-performance-evaluation}
 
-### 8.1 Using AISBench
+### 8.1 Using AISBench {#81-using-aisbench}
 
 Refer to the [AISBench performance evaluation guide](../../developer_guide/evaluation/using_ais_bench.md#execute-performance-evaluation) to prepare the environment and test configuration.
 
-### 8.2 Using vLLM Benchmark
+### 8.2 Using vLLM Benchmark {#82-using-vllm-benchmark}
 
-Prepare the workload according to `vllm bench serve --help` for the vLLM version in use, and continue to send requests through the Proxy. Use the documented evaluation settings for the test data, concurrency, lengths, caching, and result paths.
+Prepare the workload using `vllm bench serve --help` for the installed vLLM version, and send requests through the Proxy. Before running the benchmark, select and record the test data, concurrency, input and output lengths, cache state, and result directory. Use the same configuration for comparison runs and save the actual command.
 
 Before comparing performance results obtained with different clients or DSpark configurations, check that the measurement methods and metric definitions are consistent.
 
-## 9 Performance Tuning
+## 9 Performance Tuning {#9-performance-tuning}
 
-### 9.1 Recommended Configurations
+### 9.1 Recommended Configurations {#91-recommended-configurations}
 
-The recommended configurations are those listed in [Chapter 5, Online Service Deployment](#5-online-service-deployment).
+Use the configurations in [Chapter 5, Online Service Deployment](#5-online-service-deployment) as the starting point for tuning. The optimal configuration depends on the workload and hardware environment.
 
-### 9.2 Tuning Guide
+### 9.2 Tuning Guide {#92-tuning-guide}
 
 Use the deployment settings above as a baseline. Adjust `max-model-len`, `max-num-seqs`, `max-num-batched-tokens`, and `gpu-memory-utilization` together for the target workload.
 
 Refer to the [performance tuning guide](../../developer_guide/performance_and_debug/optimization_and_tuning.md) and [feature matrix](../../user_guide/support_matrix/feature_matrix.md) for additional guidance.
 
-## 10 FAQ
+## 10 FAQ {#10-faq}
 
 For common environment, installation, and parameter questions, refer to the [public FAQ](../../faqs.md).
 
-- **Q: Which multimodal inputs are supported by the current Kimi K3.1 Pro implementation?** A: This guide provides configuration and verification examples for image input. See Section 6.
+- **Q: Which multimodal inputs are supported by the current Kimi K3.1 Pro implementation?** A: This guide provides configuration and verification examples for image input. See [Section 6](#6-functional-verification).
 
 - **Q: Which server options are required for Kimi K3.1 Pro reasoning and tool calling?** A: Configure `--tokenizer-mode`, `--enable-auto-tool-choice`, `--reasoning-parser`, and `--tool-call-parser` together. Use `kimi_k3` for the tokenizer and parsers on both A3 and A5.
 
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
-- **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from Section 5.1, 5.2, or 5.3. Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
+- **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from Section [5.1](#51-pd-deployment), [5.2](#52-long-context), or [5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
