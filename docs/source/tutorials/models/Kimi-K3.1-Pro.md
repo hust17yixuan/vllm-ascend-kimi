@@ -228,7 +228,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 | `--speculative-config` | Configure the DSpark draft model and speculative token count. Draft TP must equal target-model TP for each role; evaluate gains using acceptance rate and end-to-end throughput. |
 | `--enable-expert-parallel` / `--additional-config` | Control expert parallelism and platform optimization options. Start from the template for each platform and role, then change and measure one option at a time. |
 
-=== "Ascend A3"
+=== "A3 series"
 
     A3 uses eight nodes in a 4P4D deployment: **PP4 / PCP4 / TP4** on Prefill, with layer partition `25,25,24,19`, and **DP4 / DCP16 / TP16** on Decode. Only P0 exposes the Prefill API; each of the four Decode nodes exposes its own API.
 
@@ -676,7 +676,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 #### 5.1.2 Start the Engines and Proxy {#512-start-the-engines-and-proxy}
 
-=== "Ascend A3"
+=== "A3 series"
 
     Deploy `launch_online_dp.py` on every node and save the corresponding Prefill or Decode template as `run_dp_template.sh`. Replace the launch placeholders using the table below and run the command on the corresponding node.
 
@@ -824,7 +824,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 #### 5.2.1 Create the Engine Templates {#521-create-the-engine-templates}
 
-=== "Ascend A3"
+=== "A3 series"
 
     A3 1M deployment uses the same eight-node 4P4D topology as [Section 5.1](#51-pd-deployment): PP4 / PCP4 / TP4 on Prefill and DP4 / DCP16 / TP16 on Decode. The basic configuration already enables DCP16. Change only `--max-model-len` to `1048576` on both roles and keep all other settings unchanged.
 
@@ -1244,7 +1244,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 #### 5.2.2 Start and Verify the Service {#522-start-and-verify-the-service}
 
-=== "Ascend A3"
+=== "A3 series"
 
     Use the 1M templates above and the A3 launch commands in [Section 5.1](#51-pd-deployment) to start the engines and Proxy.
 
@@ -1419,7 +1419,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 #### 5.3.5 Create the Engine Templates {#535-create-the-engine-templates}
 
-=== "Ascend A3"
+=== "A3 series"
 
     Save the appropriate inline template as `run_dp_template.sh` on each node, using the same seven launcher arguments as [Section 5.1.2](#512-start-the-engines-and-proxy). Replace the model paths, local IP, NIC, and `<MEMCACHE_CONFIG_DIR>`. Both model paths must resolve consistently on every node. The served model name is `kimi-k3.1-pro` throughout this guide.
 
@@ -1914,7 +1914,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
 #### 5.3.6 Start the Engines and Proxy {#536-start-the-engines-and-proxy}
 
-=== "Ascend A3"
+=== "A3 series"
 
     After MetaService and all eight standalone providers are ready, deploy `launch_online_dp.py` from `<VLLM_ASCEND_SOURCE_DIR>/examples/external_online_dp/` and save the matching template as `run_dp_template.sh` in the same launch directory on every node. Run one launcher process per node:
 
