@@ -51,7 +51,9 @@ Before multi-node deployment, follow the [multi-node communication verification 
 
 Select an image for the deployment platform and host operating system, and start a container on every node. Refer to the [installation guide](../../getting_started/installation.md) for additional container options.
 
-=== "Ascend A3"
+=== "A3 series"
+
+    Kimi K3.1 Pro is validated on Atlas 800I A3 (64 GB × 16).
 
     Select the complete command for the host operating system and run it on every node. If the model directory is outside `/root/.cache/`, update the mount path accordingly.
 
