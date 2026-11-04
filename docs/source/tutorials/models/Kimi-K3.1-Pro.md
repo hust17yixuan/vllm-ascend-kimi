@@ -16,15 +16,11 @@ This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 a
 
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
-!!! warning "Experimental support"
-
-    Kimi K3.1 Pro support in vLLM-Ascend `v0.30.0` is an initial experimental release. It is intended for evaluation and validation with the fixed deployment configurations in this guide. Supported scenarios, performance, and configuration interfaces may evolve in later releases; do not treat this guide as a production support commitment.
-
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
 This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Atlas 800I A3 and 950DT Products.
+This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Atlas 800I A3 and 950DT Products. Kimi K3.1 Pro support in vLLM-Ascend `v0.30.0` is an initial experimental release. It is intended for evaluation and validation with the fixed deployment configurations in this guide. Supported scenarios, performance, and configuration interfaces may evolve in later releases; do not treat this guide as a production support commitment.
 
 ## 2 Supported Features {#2-supported-features}
 
