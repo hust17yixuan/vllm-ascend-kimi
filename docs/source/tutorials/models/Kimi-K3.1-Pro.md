@@ -690,6 +690,8 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 #### 5.1.2 Start the Engines and Proxy {#512-start-the-engines-and-proxy}
 
+The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/examples/external_online_dp/launch_online_dp.py) in the vLLM-Ascend repository. Place it in the same directory as the corresponding `run_dp_template.sh` on each Decode node.
+
 === "A3 series"
 
     **Start Prefill (P0–P3)**
