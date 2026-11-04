@@ -38,11 +38,14 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 
 | Weight Version | Hardware Requirements | Download Links | Notes |
 |---|---|---|---|
-| Kimi K3.1 Pro target model<br><span style="color:#c00000;font-weight:700">[TODO: Weight name and revision]</span> | PD separation:<br>A3: 8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16).<br>A5: 8 950DT servers, with 8 devices per node. | <span style="color:#c00000;font-weight:700">[TODO]</span> | Both original weights and quantized deployment are supported. The A3 templates in this guide use W4A8 weights with `--quantization ascend`. Obtain weights that match the selected configuration; see Section 5 for the topology and loading options. |
+| Kimi K3.1 Pro target model (A3)<br><span style="color:#c00000;font-weight:700">[TODO: Weight name and revision]</span> | PD separation:<br>8 Atlas 800I A3 servers, with 16 devices per node (64 GB × 16). | <span style="color:#c00000;font-weight:700">[TODO]</span> | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See Section 5 for the topology and loading options. |
+| Kimi K3.1 Pro target model (A5)<br><span style="color:#c00000;font-weight:700">[TODO: Weight name and revision]</span> | PD separation:<br>8 950DT servers, with 8 devices per node. | <span style="color:#c00000;font-weight:700">[TODO]</span> | Use the W4A8_MXFP quantized checkpoint for A5 with `--quantization ascend`. See Section 5 for the topology and loading options. |
 | DSpark draft model (A3)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | Atlas 800I A3 | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
 | DSpark draft model (A5)<br><span style="color:#c00000;font-weight:700">[TODO: Model name and revision]</span> | 950DT products | <span style="color:#c00000;font-weight:700">[TODO]</span> | Used for DSpark speculative decoding. Download a compatible draft model in addition to the target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. For DSpark speculative decoding in PD separation or pooled PD deployment, select a draft checkpoint from the table above that matches both the platform and the target model.
+
+For each role, `draft_tensor_parallel_size` must match the target model's `--tensor-parallel-size`; Prefill and Decode may use different TP sizes.
 
 **Paths:** Download the target weights and record their absolute directory path. The commands use `<YOUR_MODEL_PATH>` for the target checkpoint and `<YOUR_DRAFT_MODEL_PATH>` for the DSpark draft checkpoint. DSpark3 is optional on A3 and already enabled in the A5 templates, which require both paths. Use the same paths on every node, preferably in a shared directory such as `/root/.cache/` configured as a shared mount, and mount those directories inside every container.
 
@@ -234,7 +237,11 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     Leave `HCCL_OP_EXPANSION_MODE` unset on Prefill and set it to `AIV` on Decode. Both roles use `HCCL_BUFFSIZE=1024`. The main attention cache and indexer K cache use INT8, with a block size of `768`; Decode also uses an interleave size of `768`. The Prefill topology in the connector configuration on both roles is TP4 / PCP4 / PP4.
 
-    DSpark3 is optional. Draft TP is 4 on Prefill and 16 on Decode, with three speculative tokens on both roles. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
+    DSpark3 is optional. Draft TP is 4 on Prefill and 16 on Decode and must match the target TP on each role; both roles use three speculative tokens. Refer to the [Mooncake PD disaggregation guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
+
+    MooncakeConnectorV2 exchanges actual layer metadata through its handshake, so neither role needs `pp_layer_partition` in `kv_connector_extra_config`. Keep `VLLM_PP_LAYER_PARTITION=25,25,24,19` on every Prefill node; leave this environment variable unset on Decode.
+
+    The A3 templates set `enable_flashcomm1` to `false` on Prefill and `true` on Decode; the values do not need to match across roles. This switch controls the generic MoE sequence-parallel path, whose effective behavior also depends on the topology and matching implementation. Kimi K3 also has model-specific sequence-parallel conditions. Check startup logs during deployment rather than inferring runtime behavior from the configured value alone.
 
     To enable DSpark3, replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the A3 draft model listed in Section 3.1. Use the same draft checkpoint on both roles and the same directory path on every node.
 
@@ -323,8 +330,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -429,8 +435,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -457,9 +462,11 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     Both roles use `--max-model-len 140000` in the basic configuration. The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable Model Runner V2 and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode.
 
-    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `16384`, and a sequence limit of `64`, with FlashComm1 and shared-expert DP enabled and MegaMoE disabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `768`.
+    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `16384`, and a sequence limit of `64`, with `enable_flashcomm1=true`, `enable_shared_expert_dp=true`, and MegaMoE disabled. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `768`.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
+    Prefill retains `enable_flashcomm1=true` in this section. The current TP1 configuration does not meet the TP > 1 requirement for generic MoE sequence parallelism or shared-expert DP, so the configured values do not imply that these paths are active; check startup logs for the matching version. All A5 Decode templates configure MLAPO through `enable_mlapo=true` in `--additional-config`.
+
+    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
 
@@ -616,7 +623,6 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         )"
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_ASCEND_ENABLE_MLAPO=1
         export VLLM_USE_V2_MODEL_RUNNER=1
 
         vllm serve "<YOUR_MODEL_PATH>" \
@@ -913,8 +919,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1011,8 +1016,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
                   "tp_size": 4,
                   "pp_size": 4,
                   "pcp_size": 4,
-                  "dcp_size": 1,
-                  "pp_layer_partition": "25,25,24,19"
+                  "dcp_size": 1
                 },
                 "decode": {
                   "dp_size": 4,
@@ -1031,7 +1035,7 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
+    The A5 basic and 1M templates enable DSpark3 with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of the corresponding draft checkpoint from Section 3.1.
 
     The templates use `--tokenizer-mode kimi_k3`. For reasoning parsing and tool calling, also configure `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together as described in Section 10.
 
@@ -1188,7 +1192,6 @@ This section covers basic PD separation, 1M long-context PD separation, and pool
         )"
 
         export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_ASCEND_ENABLE_MLAPO=1
         export VLLM_USE_V2_MODEL_RUNNER=1
 
         vllm serve "<YOUR_MODEL_PATH>" \
@@ -1379,7 +1382,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
 
         The supplied Prefill launch command does not configure PP/PCP, but both connectors describe Prefill as `PP4 / PCP8 / DP1`. The source topology settings are retained. Reconcile the launch and connector topologies and confirm the lookup identifiers before deploying the pooled configuration. Both Prefill and Decode use maximum length `172032`.
 
-    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration), three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
+    The A5 templates already enable DSpark3. Fill in the corresponding draft checkpoint path from Section 3.1. Both roles use the same draft checkpoint, draft TP `$7` (8 in this configuration) matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. The A5 tokenizer, reasoning parser, and tool-call parser all use `kimi_k3`.
 
     === "Prefill"
 
@@ -1529,7 +1532,6 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
         export VLLM_USE_V2_MODEL_RUNNER=1
         export PYTHONHASHSEED=0
         export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
-        export VLLM_ASCEND_ENABLE_MLAPO=1
         unset VLLM_PP_LAYER_PARTITION
 
         SPECULATIVE_CONFIG="$(
@@ -1570,7 +1572,7 @@ Wait until all nodes print `Successfully initialized MemCache.` before starting 
             --mm-processor-cache-gb 0 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --enable-prefix-caching \
-            --additional-config '{"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config \
             '{
