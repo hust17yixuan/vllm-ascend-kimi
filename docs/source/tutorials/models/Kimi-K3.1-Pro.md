@@ -20,7 +20,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Atlas 800I A3 and 950DT Products. Kimi K3.1 Pro support in vLLM-Ascend `v0.30.0` is an initial experimental release. It is intended for evaluation and validation with the fixed deployment configurations in this guide. Supported scenarios, performance, and configuration interfaces may evolve in later releases; do not treat this guide as a production support commitment.
+This guide is based on **vLLM-Ascend 0.30.0**, which introduces experimental support for Kimi K3.1 Pro for evaluation and validation with the configurations provided here. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
 ## 2 Supported Features {#2-supported-features}
 
@@ -1307,7 +1307,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 ### 5.3 Pooled PD Separation Deployment {#53-pooled-pd}
 
-The pool startup flow is platform-specific. A3 uses a separate MetaService, eight standalone MemCache providers, and zero-capacity engine client configurations. 950DT Products starts MetaService using the same procedure as A3, without per-node standalone MMC processes, and retains the existing vLLM worker launch method. Its pool `env.sh` selects each node's `nodes/<NODE_NAME>/mmc-local.conf`. The reference `dram.size` is `1GB`; adjust it to each machine's available memory. Keep the configurations and startup flows separate.
+The pooling flow differs by platform: A3 uses a separate MetaService, eight standalone MemCache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
 The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
@@ -1371,9 +1371,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "A3 series"
 
-    The DRAM capacities below are reference values. Adjust `dram.size` and `max.dram.size` to each machine's available memory, reserving capacity for the model, operating system, and other processes. Keep `dram.size=0GB` for A3 engine clients, which do not allocate cache locally.
-
-
     Select one MetaService host, which may be separate from the eight model nodes. Create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` on that host. The supplied environment uses ports `5000`, `6000`, and `8099`:
 
     ```ini
@@ -1411,9 +1408,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Use the eight supplied node configurations at `nodes/<NODE_NAME>/mmc-local.conf`, with reference value `ock.mmc.local_service.dram.size=1GB`. Adjust it to each machine's available memory, reserving capacity for the model, operating system, and other processes. The pool `env.sh` must select the current node's configuration through `MMC_LOCAL_CONFIG_PATH`. Do not replace it with the A3 zero-capacity client configuration or add the A3 standalone-provider configuration.
+    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the eight nodes, setting DRAM capacity as described in this section. The pool `env.sh` must point `MMC_LOCAL_CONFIG_PATH` to the current node configuration.
 
-    `1GB` is a node configuration value; it does not establish total registered capacity, the number of initialization instances, or model-side cache hits. Retain the MetaService address, transport protocol, and other fields from the supplied node configurations and verify them at runtime.
+    Set the MetaService address, transport protocol, and other fields to match the deployment environment.
 
     Create the MetaService `mmc-meta.conf` using the A3 tab as a reference. Set addresses and ports for your environment and keep them consistent across all node configurations.
 
@@ -1481,7 +1478,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    This deployment does not run the standalone-provider startup step. The supplied `scripts/run_local.sh` explicitly skips per-node standalone MMC, so there is no eight-provider readiness prerequisite. Once MetaService is ready, follow [Section 5.3.6](#536-start-the-engines-and-proxy) to start P/D engines through the existing vLLM launch method.
+    Skip this step for 950DT Products. Once MetaService is ready, start the P/D engines as described in [Section 5.3.6](#536-start-the-engines-and-proxy).
 
 #### 5.3.5 Create the Engine Templates {#535-create-the-engine-templates}
 
@@ -1726,9 +1723,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    The 950DT Products pooled templates use `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, and set `use_layerwise=false`. Retain the current node's configuration adjusted to available memory (reference value: `1GB`); no standalone provider is required. The templates inherit `MMC_LOCAL_CONFIG_PATH` from the launch environment instead of overriding it with the A3 client configuration.
+    The 950DT Products pooled templates use `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, and set `use_layerwise=false`. They inherit `MMC_LOCAL_CONFIG_PATH` from the launch environment, preserving the node configuration path set in [Section 5.3.2](#532-prepare-the-memcache-configuration-files).
 
-    After startup, inspect engine and worker logs to confirm that the current node configuration is loaded and check cache initialization and registration. Setting the variable in the launch shell alone does not establish that workers use the intended configuration.
+    See [Section 5.3.7](#537-verify-the-pool-and-model-service) for configuration and cache verification after startup.
 
     !!! note "Lookup Identifier Assignments"
 
@@ -2056,7 +2053,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). Retain the existing P/D launch method: direct Bash for Prefill and the matching Python launcher for Decode, without standalone MemCache providers. Before launch, ensure the pool `env.sh` is loaded in the actual launch environment and `MMC_LOCAL_CONFIG_PATH` selects this node's `nodes/<NODE_NAME>/mmc-local.conf` with `dram.size` sized to the machine's available memory (reference value: `1GB`). Do not reset the variable in the engine template. Check engine and worker startup logs to verify that this configuration takes effect.
+    Start MetaService as described in [Section 5.3.3](#533-start-metaservice) and load the pool `env.sh` in each node's actual launch environment. Then follow [Section 5.1.2](#512-start-the-engines-and-proxy) to start P/D and the Proxy using the pooled templates: direct Bash for Prefill and the matching Python launcher for Decode.
 
     Keep maximum length `172032` on both roles. Lookup identifiers are `0` on P0–P3 and `4, 5, 6, 7` on D0–D3. P1–P3 use `--headless`; register only P0 and the four Decode APIs with the Proxy.
 
