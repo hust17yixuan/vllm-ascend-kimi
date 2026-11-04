@@ -16,7 +16,7 @@ This guide covers the validated Atlas 800I A3 and 950DT Products platforms. A2 a
 
 Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonshot AI as an evolution of Kimi K3. It retains the hybrid attention and Latent MoE architecture and introduces DSA sparse attention. The model supports visual understanding and a one-million-token context, combining language understanding, reasoning, and tool calling for coding, long-document processing, and multi-step agent tasks.
 
-This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and lists the remaining 950DT Products pooled deployment items.
+This guide provides eight-node 4P4D basic and 1M configurations for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
 This guide is based on **vLLM-Ascend 0.30.0**, the first version in which we support Kimi K3.1 Pro inference deployment on Atlas 800I A3 and 950DT Products.
 
@@ -203,7 +203,7 @@ Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and
 
 ## 5 Online Service Deployment {#5-online-service-deployment}
 
-This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights). The A3 and 950DT Products basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and pending 950DT Products configuration items are listed in [Section 5.3](#53-pooled-pd).
+This section covers basic PD separation, 1M long-context PD separation, and pooled PD separation. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights). The A3 and 950DT Products basic and 1M configurations follow their respective deployment scripts; the A3 pooled reference and 950DT Products pooled configurations are listed in [Section 5.3](#53-pooled-pd).
 
 If startup or a request fails, inspect the relevant engine and Proxy logs, then consult the [public FAQ](../../faqs.md) for environment, installation, and common parameter issues.
 
@@ -1260,7 +1260,7 @@ MegaMoE refers to the fused MoE computation path controlled by `enable_fused_mc2
 
 This deployment follows the K3 pooled-service workflow: start one MetaService, start one standalone MemCache provider on every P/D node, and then start the pooled engines and Proxy. `MultiConnector` combines `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool.
 
-The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); their lookup identifiers remain pending confirmation.
+The supplied A3 reference uses eight nodes with **DP1 / PP4 / PCP4 / TP4 / DCP1** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, DSpark3, and non-layerwise pool transfer (`use_layerwise=false`). The supplied environment uses a separate MetaService host, one 100 GiB DRAM provider per P/D node, and optional SSD caching. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
 
 These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). The A3 reference retains different P/D TP sizes; the equal-TP settings in the K3 templates are not a universal pooling requirement. Do not infer support for another cache layout from this reference.
 
@@ -1657,9 +1657,9 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
 
     The 950DT Products pooled templates use `MultiConnector`, combining `MooncakeConnectorV2` for P/D transfer with `AscendStoreConnector` for the MemCache pool, with `use_layerwise=false`. Prepare the shared services as described in Sections [5.3.1](#531-prepare-the-mf-components)–[5.3.4](#534-start-the-standalone-memcache-processes), using a transport protocol and DRAM capacity appropriate for the actual 950DT Products environment.
 
-    !!! important "Pending Confirmation"
+    !!! note "Lookup Identifier Assignments"
 
-        The 950DT Products pooled launch commands follow [Section 5.1.1](#511-create-the-engine-templates): DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. Lookup identifiers retain the original pooled values (`0` on Prefill and `$4 + 4` on Decode) and still require confirmation before deployment. They identify local IPC endpoints, not PP ranks or MemCache registration ranks.
+        The 950DT Products pooled launch commands follow [Section 5.1.1](#511-create-the-engine-templates): DP1 / PP4 / PCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology. Both roles use maximum length `172032`. All four PP4 Prefill nodes use `LOOKUP_RPC_PORT=0`. The four DP4 Decode nodes use `4/5/6/7` for DP ranks `0/1/2/3`, respectively, calculated as `$4 + 4` in the template. These lookup identifiers identify local IPC endpoints, not PP ranks or MemCache registration ranks.
 
     The 950DT Products pooled templates enable DSpark3. Fill in the local directory of a draft checkpoint compatible with the 950DT Products target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates); only maximum length and pool configuration change. Configure optional reasoning and tool-call flags as described in [Section 5.1.1](#511-create-the-engine-templates), using `kimi_k3` parsers.
 
@@ -1975,7 +1975,7 @@ The provider uses `mmc-local-standalone.conf`; each vLLM engine must use `mmc-lo
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     ```
 
-    After confirming the lookup identifiers, start the pooled P/D engines with the 950DT Products launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
+    Start the pooled P/D engines with the 950DT Products launcher arguments from [Section 5.1.2](#512-start-the-engines-and-proxy): DP/TP `1/1` on Prefill and `4/8` on Decode, with node ranks `0`–`3` in each group. The templates automatically add `--headless` on P1–P3 and load the MemCache client configuration. Register only P0 and the four Decode APIs with the Proxy. Keep maximum length `172032` on both roles; use the pooled templates here rather than the basic `140000` templates from [Section 5.1.1](#511-create-the-engine-templates).
 
 #### 5.3.7 Verify the Pool and Model Service {#537-verify-the-pool-and-model-service}
 
