@@ -235,6 +235,9 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             use_sparse=mla_modules.is_sparse,
+            # Upstream consumes use_sparse for backend selection; pass the
+            # layer marker separately to the Ascend implementation.
+            is_sparse=mla_modules.is_sparse,
             indexer=ascend_indexer,
             skip_topk=skip_topk,
             topk_indices_buffer=getattr(mla_modules, "topk_indices_buffer", None),
