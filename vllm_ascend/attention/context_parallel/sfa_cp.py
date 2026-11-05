@@ -44,8 +44,9 @@ from vllm_ascend.attention.utils import (
     enable_dcp,
     split_decodes_and_prefills,
 )
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import is_950, uses_native_int8_sparse_adaptor
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import AscendLinearScheme
@@ -963,10 +964,20 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
 #   metadata using the same stateless address helpers.
 # - The replicated view uses the same logical/kernel block size as BlockTable,
 #   including hybrid block splitting.
+# - A3 INT8 sharded-indexer decode with PCP=1 and no DSA-CP consumes the local
+#   DCPContext only. In this case the base builder can also use the local view,
+#   avoiding replicated metadata that no attention or indexer consumer reads.
 class AscendSFADCPMetadataBuilder(
     DCPMetadataBuilderMixin,
     AscendSFAMetadataBuilder,
 ):
+    _use_local_decode_metadata: bool = False
+    # V2 labels multi-token speculative decode as ChunkedPrefill. These states
+    # are only candidates: CPU request flags below must still prove pure decode.
+    _LOCAL_DECODE_STATES = frozenset(
+        {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding, AscendAttentionState.ChunkedPrefill}
+    )
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -986,6 +997,15 @@ class AscendSFADCPMetadataBuilder(
             supports_dcp_with_varlen,
         )
         self.dcp_enabled = enable_dcp()
+        self._use_local_decode_metadata = (
+            uses_native_int8_sparse_adaptor(get_current_hardware_profile())
+            and kv_cache_spec.dtype == torch.int8
+            and not getattr(kv_cache_spec, "cache_sparse_sfa_turboquant", False)
+            and not getattr(kv_cache_spec, "store_on_host", False)
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not enable_dsa_cp()
+            and enable_sfa_dcp_sharded_indexer(vllm_config)
+        )
         self.cp_kv_cache_interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         assert self.dcp_size > 1, "AscendSFADCPMetadataBuilder requires DCP world size > 1."
         if self.cp_kv_cache_interleave_size <= 0:
@@ -1161,6 +1181,33 @@ class AscendSFADCPMetadataBuilder(
         ).reshape(dcp_block_table.shape[0], -1)
         return valid_block_ids, remapped_block_table.to(torch.int32)
 
+    def _can_use_local_decode_metadata(self, common_attn_metadata: AscendCommonAttentionMetadata) -> bool:
+        if not self._use_local_decode_metadata or self.nope:
+            return False
+        if common_attn_metadata.attn_state not in self._LOCAL_DECODE_STATES:
+            return False
+        if common_attn_metadata.num_reqs == 0 or common_attn_metadata.num_actual_tokens == 0:
+            return False
+        max_query_len = common_attn_metadata.max_query_len
+        cp_metadata = common_attn_metadata.context_parallel_metadata
+        if cp_metadata is not None:
+            max_query_len = max(max_query_len, cp_metadata.max_query_len)
+        if not 0 < max_query_len <= self.decode_threshold:
+            return False
+        # Short prefill/recompute chunks can be classified as decodes. Require
+        # explicit CPU request flags rather than inferring decode from shape or
+        # synchronizing a device tensor in this host-side metadata hot path.
+        is_prefilling = common_attn_metadata.is_prefilling
+        if (
+            is_prefilling is None
+            or is_prefilling.device.type != "cpu"
+            or is_prefilling.dtype != torch.bool
+            or is_prefilling.ndim != 1
+            or is_prefilling.numel() < common_attn_metadata.num_reqs
+        ):
+            return False
+        return not is_prefilling[: common_attn_metadata.num_reqs].any().item()
+
     def _build_with_metadata_view(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -1173,17 +1220,27 @@ class AscendSFADCPMetadataBuilder(
         num_reqs = common_attn_metadata.num_reqs
         num_input_tokens = common_attn_metadata.num_input_tokens
         dcp_block_table = self._get_dcp_local_block_table(full_dcp_block_table, num_reqs)
-        block_table_replicated_view = self._build_block_table_replicated_view(
-            dcp_block_table,
-            common_attn_metadata.seq_lens,
+        use_local_decode_metadata = (
+            self._use_local_decode_metadata
+            and global_dcp_block_table is None
+            and global_dcp_num_blocks is None
+            and self._can_use_local_decode_metadata(common_attn_metadata)
         )
-        slot_mapping_replicated_view = self._build_slot_mapping_replicated_view(
-            common_attn_metadata,
-            block_table_replicated_view,
-        )
+        if use_local_decode_metadata:
+            block_table_view = dcp_block_table
+            slot_mapping_view = dcp_slot_mapping
+        else:
+            block_table_view = self._build_block_table_replicated_view(
+                dcp_block_table,
+                common_attn_metadata.seq_lens,
+            )
+            slot_mapping_view = self._build_slot_mapping_replicated_view(
+                common_attn_metadata,
+                block_table_view,
+            )
 
-        common_attn_metadata.slot_mapping = slot_mapping_replicated_view
-        common_attn_metadata.block_table_tensor = block_table_replicated_view
+        common_attn_metadata.slot_mapping = slot_mapping_view
+        common_attn_metadata.block_table_tensor = block_table_view
         try:
             metadata = build_metadata()
         finally:
@@ -1194,21 +1251,29 @@ class AscendSFADCPMetadataBuilder(
         dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
         if dcp_local_seq_lens is None:
             dcp_local_seq_lens = self._get_dcp_local_seq_lens(metadata.seq_lens)
-        local_seq_lens_src = dcp_local_seq_lens[:num_reqs].to(
-            device=self.device,
-            dtype=torch.int32,
-            non_blocking=True,
-        )
-        self.dcp_local_seq_lens_buf[:num_reqs].copy_(local_seq_lens_src, non_blocking=True)
         local_seq_lens = self.dcp_local_seq_lens_buf[:num_reqs]
-
-        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
-            common_attn_metadata,
-            decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=(
-                self.dcp_enabled and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
-            ),
-        )
+        if use_local_decode_metadata:
+            # copy_ converts into the persistent destination; do not allocate
+            # an intermediate device/dtype conversion on the A3 decode path.
+            local_seq_lens.copy_(dcp_local_seq_lens[:num_reqs], non_blocking=True)
+            # Eligibility already proved that every active request is decode.
+            # Avoid re-creating query-length/mask tensors to classify it again.
+            num_decodes, num_prefills = num_reqs, 0
+            num_decode_tokens = common_attn_metadata.num_actual_tokens
+        else:
+            local_seq_lens_src = dcp_local_seq_lens[:num_reqs].to(
+                device=self.device,
+                dtype=torch.int32,
+                non_blocking=True,
+            )
+            local_seq_lens.copy_(local_seq_lens_src, non_blocking=True)
+            num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=(
+                    self.dcp_enabled and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+                ),
+            )
         kv_gather_block_ids = None
         kv_gather_block_table = None
         if (num_prefills > 0 or metadata.pcp_has_global_prefill) and not enable_sfa_dcp_sharded_indexer(
