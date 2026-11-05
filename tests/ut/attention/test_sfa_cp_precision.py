@@ -60,6 +60,7 @@ def test_quantized_dcp_passes_packed_query_without_split(restore_perm, force_tma
         assert packed.data_ptr() == storage.data_ptr()
     assert packed.is_contiguous() == (force_tmajor or restore_perm is None)
     assert execute.call_args.kwargs["return_lse"] is True
+    assert execute.call_args.kwargs["block_table"] is context.block_table
 
 
 @pytest.fixture(autouse=True)
