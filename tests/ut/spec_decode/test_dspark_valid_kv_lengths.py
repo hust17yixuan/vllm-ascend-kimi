@@ -66,7 +66,10 @@ def test_non_mla_unchanged(architecture):
 
 
 @pytest.mark.parametrize("device_lengths", [False, True])
-def test_dcp_existing_delegate(device_lengths):
+def test_dcp_existing_delegate(monkeypatch, device_lengths):
+    from vllm_ascend.device.device_config import AscendDeviceType
+
+    monkeypatch.setattr(speculator_module, "get_ascend_device_type", lambda: AscendDeviceType.A5)
     spec = _spec([73], use_dcp=True)
     spec._draft_mla_uses_device_lengths = device_lengths
     expected = torch.tensor([73, 0], dtype=torch.int32)

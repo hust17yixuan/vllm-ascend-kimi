@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, all_mla_use_flashmla
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -261,21 +262,23 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             )
 
     def _prepare_draft_dcp_metadata_inputs(
-        self, num_reqs: int, num_reqs_padded: int, step: int
+        self, num_reqs: int, num_reqs_padded: int, step: int, *, prepared_inputs: bool = True
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
+        if (
+            self.attn_architecture == "MLA"
+            and not self._draft_mla_uses_device_lengths
+            and (not self.use_dcp or (prepared_inputs and get_ascend_device_type() == AscendDeviceType.A3))
+        ):
+            # FIA consumes valid KV lengths, including under A3 DCP. The
+            # target CPU upper bound still includes rejected tokens. Read
+            # the lengths produced with the draft positions after input
+            # preparation, before forward or graph replay. Zero padded rows.
+            # FIA's host-length interface requires one batched blocking copy.
+            seq_lens_cpu = torch.zeros(num_reqs_padded, dtype=torch.int32)
+            seq_lens_cpu[:num_reqs].copy_(self.input_buffers.seq_lens[:num_reqs])
+            return seq_lens_cpu, is_prefilling
         if not self.use_dcp:
-            if self.attn_architecture == "MLA" and not self._draft_mla_uses_device_lengths:
-                # FIA consumes a host list of *valid* KV lengths. The target's
-                # optimistic upper bound includes rejected/lookahead tokens;
-                # adding the draft width again exposes unwritten cache slots
-                # to the non-causal block. Read the lengths produced alongside
-                # the actual draft positions instead. One batched blocking
-                # transfer is required until FIA accepts device-side lengths;
-                # this runs before forward/graph replay, not inside capture.
-                seq_lens_cpu = torch.zeros(num_reqs_padded, dtype=torch.int32)
-                seq_lens_cpu[:num_reqs].copy_(self.input_buffers.seq_lens[:num_reqs])
-                return seq_lens_cpu, is_prefilling
             return None, is_prefilling
         assert self.dcp_manager is not None
         return self.dcp_manager.prepare_draft_dcp_metadata_inputs(
@@ -291,8 +294,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
+        # The inner _build_attn_metadata installs the prepared exact lengths.
+        # Keep the outer context on CPU bounds to avoid a duplicate D2H copy.
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
-            self.input_batch.num_reqs, num_reqs_padded, self.num_query_per_req
+            self.input_batch.num_reqs, num_reqs_padded, self.num_query_per_req, prepared_inputs=False
         )
         with (
             build_attn_metadata_wrapper(),
@@ -448,8 +453,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if self.use_dcp and self.attn_architecture in ("GQA", "MLA") and not (dummy_run and skip_attn_for_dummy_run):
             # DSpark drafts one block with a fixed step; zero unused request slots
             # before upstream selects the padded batch size and slices this view.
+            # The parent prepares draft positions below. Keep the outer upper
+            # bound until the inner metadata build can read the prepared inputs.
             seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
-                input_batch.num_reqs, self.max_num_reqs, self.num_query_per_req
+                input_batch.num_reqs, self.max_num_reqs, self.num_query_per_req, prepared_inputs=False
             )
         with (
             build_attn_metadata_wrapper(),
