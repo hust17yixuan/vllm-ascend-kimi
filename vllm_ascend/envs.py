@@ -36,6 +36,10 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # A3 W4A8 routed-expert SITU GMM1 fusion from custom_transformer.
+    # 0 (default): original split path; 1: use fusion when available.
+    # Non-sensitive. Requires the external operator package and rebuilt extension.
+    "VLLM_ASCEND_ENABLE_GMM_SITU_QUANT": lambda: _strict_binary_env("VLLM_ASCEND_ENABLE_GMM_SITU_QUANT"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

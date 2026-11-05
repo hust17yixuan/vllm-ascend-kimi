@@ -22,10 +22,13 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -34,11 +37,34 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPRESSED_TENSORS_METHOD,
     dispose_tensor,
+    enable_custom_op,
     maybe_trans_nz,
 )
 
 from ..base import AscendMoEScheme, QuantType
 from ..registry import register_scheme
+
+logger = init_logger(__name__)
+_GMM_SITU_QUANT_ALIGNMENT = 64
+_GMM_SITU_QUANT_MAX_N = 10240
+
+
+def _gmm_situ_quant_available() -> bool:
+    # Resolve once at scheme construction, outside compiled/captured forwards.
+    if not envs.VLLM_ASCEND_ENABLE_GMM_SITU_QUANT:
+        return False
+    if not get_current_hardware_profile().supports(HardwareCapability.GMM_SITU_QUANT_A8W4):
+        return False
+    enable_custom_op()
+    available = getattr(torch.ops._C_ascend, "grouped_matmul_situ_quant_a3_available", None)
+    op = getattr(torch.ops._C_ascend, "grouped_matmul_situ_quant_a3", None)
+    if available is None or op is None or not available():
+        logger.warning_once(
+            "A3 GMM-SiTU fusion is unavailable; using the original W4A8 SITU path. "
+            "Install custom_transformer before starting the process and rebuild vllm-ascend."
+        )
+        return False
+    return True
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -128,6 +154,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
+        self.use_gmm_situ_quant = _gmm_situ_quant_available()
         self.quant_method = vllm_config.quant_config.get_name()
         self.tp_size = (
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
@@ -453,6 +480,40 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
 
         if mlp_compute_input.activation == MoEActivation.SITU:
+            if (
+                self.use_gmm_situ_quant
+                and hidden_states.dtype == torch.int8
+                and pertoken_scale.dtype == torch.float32
+                and group_list is not None
+                and group_list_type in (0, 1)
+                and bias1 is not None
+                and len(w1) > 0
+                and len(w1) == len(w1_scale) == len(bias1)
+                # Use the common ND/NZ alignment contract of the supplied
+                # package; wider or unaligned projections retain the split path.
+                and hidden_states.shape[-1] % _GMM_SITU_QUANT_ALIGNMENT == 0
+                and 0 < w1_scale[0].shape[-1] <= _GMM_SITU_QUANT_MAX_N
+                and w1_scale[0].shape[-1] % _GMM_SITU_QUANT_ALIGNMENT == 0
+                and all(w.dtype == torch.int32 for w in w1)
+                and all(s.dtype == torch.int64 for s in w1_scale)
+                and all(b.dtype == torch.float32 for b in bias1)
+            ):
+                hidden_states, out_scale = torch.ops._C_ascend.grouped_matmul_situ_quant_a3(
+                    x=hidden_states,
+                    weight=w1,
+                    weight_scale=w1_scale,
+                    x_scale=pertoken_scale,
+                    group_list=group_list.to(torch.int64),
+                    # MSD compensation, not an ordinary additive bias.
+                    weight_assist_matrix=bias1,
+                    group_list_type=group_list_type,
+                    beta=1.0
+                    if mlp_compute_input.activation_situ_beta is None
+                    else mlp_compute_input.activation_situ_beta,
+                    linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
+                )
+                dispose_tensor(mlp_compute_input.hidden_states)
+                return hidden_states, out_scale
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with dynamic output quantization (Kimi K3 W4A8).
             # W4A8 only supports per-channel weights (is_per_channel_weight is

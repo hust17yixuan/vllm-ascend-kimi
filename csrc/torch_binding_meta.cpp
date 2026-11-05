@@ -183,6 +183,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weigh
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, output_scale, output_offset);
 }
 
+std::tuple<at::Tensor, at::Tensor> grouped_matmul_situ_quant_a3_meta(
+    const at::Tensor& x, const at::TensorList& weight, const at::TensorList& weight_scale,
+    const at::Tensor& x_scale, const at::Tensor& group_list,
+    const at::TensorList& weight_assist_matrix, int64_t group_list_type,
+    double beta, double linear_beta)
+{
+    TORCH_CHECK(!weight_scale.empty(), "weight_scale must not be empty");
+    auto m = x.sym_size(0);
+    auto n = weight_scale[0].sym_size(weight_scale[0].dim() - 1);
+    return {at::empty_symint({m, n / c10::SymInt(2)}, x.options().dtype(at::kChar)),
+            at::empty_symint({m}, x.options().dtype(at::kFloat))};
+}
+
 std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
     const at::Tensor & x,
     const at::TensorList &weight,
@@ -1857,6 +1870,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_weight_nz_tensor_list", &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_tensor_list_meta);
     // Grouped matmul swiglu quant v2
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
+    ops.impl("grouped_matmul_situ_quant_a3", &vllm_ascend::meta::grouped_matmul_situ_quant_a3_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     // Sparse flash attention

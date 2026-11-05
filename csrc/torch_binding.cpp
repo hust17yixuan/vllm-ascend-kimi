@@ -39,6 +39,7 @@
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/grouped_matmul_situ_quant_a3_torch_adpt.h"
 #include "moe/moe_gating_top_k/moe_gating_top_k_torch_adpt.h"
 #include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
@@ -2923,6 +2924,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                                  (Tensor output, Tensor output_scale)"
     );
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
+
+    ops.def("grouped_matmul_situ_quant_a3_available() -> bool", &vllm_ascend::situ_a3::Available);
+    ops.def(
+        "grouped_matmul_situ_quant_a3(Tensor x, Tensor[] weight, Tensor[] weight_scale, "
+        "Tensor x_scale, Tensor group_list, Tensor[] weight_assist_matrix, "
+        "int group_list_type=0, float beta=1.0, float linear_beta=0.0) -> (Tensor, Tensor)");
+    ops.impl("grouped_matmul_situ_quant_a3", torch::kPrivateUse1, &vllm_ascend::situ_a3::Run);
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(

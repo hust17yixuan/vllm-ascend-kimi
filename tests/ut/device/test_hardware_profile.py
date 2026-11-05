@@ -55,6 +55,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES | {HardwareCapability.NPU_TOP_K_TOP_P},
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
+        HardwareCapability.GMM_SITU_QUANT_A8W4,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
         HardwareCapability.DEQUANT_SITU_QUANT,
         HardwareCapability.CANN_MEGAMOE,

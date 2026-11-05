@@ -151,6 +151,8 @@ class HardwareCapability(Enum):
     RMS_NORM_DYNAMIC_QUANT = auto()
     # BF16 SiTU plus per-token INT8 quantization on the A3 dense-MLP path.
     DEQUANT_SITU_QUANT = auto()
+    # External custom_transformer INT8 x INT4 GMM + SiTU + INT8 quant ABI (A3).
+    GMM_SITU_QUANT_A8W4 = auto()
     # BF16 SiTU plus group-32 MXFP8 quantization on A5.
     SITU_MX_QUANT = auto()
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
@@ -280,6 +282,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.GMM_SITU_QUANT_A8W4,
     HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.DEQUANT_SITU_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,
