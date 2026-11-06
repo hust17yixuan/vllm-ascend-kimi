@@ -25,6 +25,12 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 
 ## How to use
 
+Kimi K3/K3.1 on Ascend 950 additionally supports
+`kimi_prefill_gemm_backend: "native" | "deepgemm"` (default `"native"`).
+The optional DeepGEMM backend targets eligible MXFP8 dense eager-prefill
+projections. See the [integration and validation guide](../../developer_guide/kimi_deepgemm.md)
+for installation, fallback rules, and the effect of ND weights on native decode.
+
 With either online mode or offline mode, users can use additional configuration. Take Qwen3 as an example:
 
 **Online mode**:

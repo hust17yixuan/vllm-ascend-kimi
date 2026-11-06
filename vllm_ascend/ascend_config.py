@@ -562,6 +562,7 @@ class AscendConfig:
     model_config = ConfigDict(extra="forbid")
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
+    kimi_prefill_gemm_backend: Literal["native", "deepgemm"] = "native"
     enable_cpu_binding: bool = True
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -677,6 +678,19 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.kimi_prefill_gemm_backend == "deepgemm":
+            architectures = getattr(vc.model_config, "architectures", None) or []
+            if not is_950() or not any(
+                architecture
+                in (
+                    "KimiK3ForCausalLM",
+                    "KimiLinearForCausalLM",
+                    "KimiK3ForConditionalGeneration",
+                    "KimiK31ForConditionalGeneration",
+                )
+                for architecture in architectures
+            ):
+                raise ValueError("kimi_prefill_gemm_backend=deepgemm requires a Kimi K3/K3.1 model on Ascend 950")
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None

@@ -115,6 +115,27 @@ class TestRlConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_kimi_prefill_gemm_backend_values(self):
+        kwargs = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
+        self.assertEqual(AscendConfig(**kwargs).kimi_prefill_gemm_backend, "native")
+        self.assertEqual(
+            AscendConfig(**kwargs, kimi_prefill_gemm_backend="deepgemm").kimi_prefill_gemm_backend, "deepgemm"
+        )
+        with self.assertRaises(ValueError):
+            AscendConfig(**kwargs, kimi_prefill_gemm_backend="auto")
+
+    def test_kimi_prefill_gemm_rejects_unsupported_platform_or_model(self):
+        for a5, architectures in ((False, ["KimiK31ForConditionalGeneration"]), (True, ["Qwen3ForCausalLM"])):
+            config = AscendConfig(
+                sparse_kv_offload_config=SimpleNamespace(enabled=False), kimi_prefill_gemm_backend="deepgemm"
+            )
+            vc = SimpleNamespace(model_config=SimpleNamespace(architectures=architectures))
+            with (
+                patch("vllm_ascend.ascend_config.is_950", return_value=a5),
+                self.assertRaisesRegex(ValueError, "requires a Kimi"),
+            ):
+                config.derive_and_validate(vc)
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):
