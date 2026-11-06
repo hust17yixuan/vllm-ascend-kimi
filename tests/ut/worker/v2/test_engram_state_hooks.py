@@ -273,6 +273,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
             raise RuntimeError("lookup")
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager._sfa_graph_updates_enabled = False
     manager.update_stream = Mock()
     metadata = Mock()
     manager.model_runner = SimpleNamespace(

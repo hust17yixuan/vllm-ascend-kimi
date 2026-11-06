@@ -938,9 +938,18 @@ class AscendSFAImpl(MLAAttentionImpl):
         vllm_config=None,
         speculative_config=None,
         draft_attn_metadatas=None,
+        graph_inputs=None,
     ):
-        # sfa does not need to update graph params
-        pass
+        # MRv2 target FULL replay supplies the bindings for its complete batch
+        # descriptor and calls this BEFORE graph.replay on the replay stream.
+        # Refresh both SFA and indexer external inputs at captured addresses;
+        # reissuing the functional QSFA op would allocate different outputs.
+        # Other runners retain their existing persistent-input protocol.
+        if graph_inputs is not None:
+            if draft_attn_metadatas is not None:
+                raise RuntimeError("Target SFA graph inputs cannot update draft graphs")
+            with torch.npu.stream(update_stream):
+                graph_inputs.refresh(forward_context.attn_metadata)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         # kv_b_proj is absorbed into W_UK/W_UV below and then disposed, so it never runs a
