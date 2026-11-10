@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torch import nn
 
 from tests.ut.model_executor.warmup.helpers import (
     make_mock_vllm_config,
@@ -37,6 +38,7 @@ def _make_worker(*, enable_jit_warmup=True, speculative_config=None):
             jit_warmup_registry=registry,
             drafter=None,
             input_batch=None,
+            get_model=lambda: nn.Module(),
         ),
     )
     return worker, registry
@@ -48,6 +50,19 @@ def test_skips_without_triton():
     registry.warmup = MagicMock()
     kw.kernel_warmup(worker)
     registry.warmup.assert_not_called()
+
+
+@patch.object(kw, "HAS_TRITON", False)
+def test_native_pixel_warmup_runs_before_capture_without_triton():
+    from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
+
+    worker, registry = _make_worker()
+    module = KimiPixelNormLut(torch.zeros((256, 3)), dtype=torch.bfloat16, device=torch.device("cpu"))
+    model = nn.Sequential(module)
+    worker.model_runner.get_model = lambda: model
+    with patch.object(module, "warmup") as warmup:
+        kw.kernel_warmup(worker)
+        warmup.assert_called_once()
 
 
 @patch.object(kw, "HAS_TRITON", True)

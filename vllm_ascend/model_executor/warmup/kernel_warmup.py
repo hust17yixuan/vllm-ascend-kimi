@@ -184,12 +184,21 @@ def _prune_unlaunchable_registrations(registry) -> int:
 def kernel_warmup(worker: NPUWorker) -> None:
     """Expand JIT warmup registrations and compile every kernel/key pair
     before ACL graph capture."""
-    if not HAS_TRITON:
-        return
-
     kernel_config = getattr(worker.vllm_config, "kernel_config", None)
     enable_jit_warmup = getattr(kernel_config, "enable_jit_warmup", True)
     if not enable_jit_warmup:
+        return
+
+    # Native pixel LUT kernels are built with the extension, not JIT compiled.
+    # Use the same pre-capture phase to initialize constants and launch each
+    # fixed dispatch branch once; new image shapes never trigger compilation.
+    from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
+
+    for module in worker.model_runner.get_model().modules():
+        if isinstance(module, KimiPixelNormLut):
+            module.warmup()
+
+    if not HAS_TRITON:
         return
 
     logger.info("JIT kernel warmup starting.")
