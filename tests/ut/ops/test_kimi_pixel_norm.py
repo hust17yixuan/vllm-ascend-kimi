@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
+from vllm.model_executor.models.utils import StageMissingLayer
 
 from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut, build_kimi_pixel_norm
 
@@ -41,3 +43,9 @@ def test_rejects_invalid_reference(reference):
 def test_disabled_device_normalization_does_not_construct_table_or_require_operator():
     config = SimpleNamespace(multimodal_config=SimpleNamespace(mm_device_do_normalize=False))
     assert build_kimi_pixel_norm(config, None) is None
+
+
+def test_language_only_or_later_pp_stage_does_not_access_missing_tower():
+    config = SimpleNamespace(multimodal_config=SimpleNamespace(mm_device_do_normalize=True))
+    skipped_tower = StageMissingLayer("image_tower", nn.Identity())
+    assert build_kimi_pixel_norm(config, skipped_tower) is None

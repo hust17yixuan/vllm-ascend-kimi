@@ -1481,7 +1481,7 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
 
             # Build from the exact CPU lookup table after the projection's final
             # device/dtype is known. The disabled path retains IdentityInputNorm.
-            input_norm = build_kimi_pixel_norm(model_config, self.vision_tower.patch_embed.proj)
+            input_norm = build_kimi_pixel_norm(model_config, self.vision_tower)
             if input_norm is not None:
                 self.vision_tower.patch_embed.input_norm = input_norm
 

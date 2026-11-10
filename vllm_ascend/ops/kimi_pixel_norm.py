@@ -4,6 +4,7 @@
 
 import torch
 from torch import nn
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.transformers_utils.processor import get_processor_config
 from vllm.transformers_utils.processors.kimi_k25_vision_fused import KimiK25FusedVisionProcessor
 
@@ -63,8 +64,8 @@ class KimiPixelNormLut(nn.Module):
         torch.npu.synchronize(self.lut.device)
 
 
-def build_kimi_pixel_norm(model_config, projection: nn.Module) -> KimiPixelNormLut | None:
-    if not model_config.multimodal_config.mm_device_do_normalize:
+def build_kimi_pixel_norm(model_config, vision_tower: nn.Module) -> KimiPixelNormLut | None:
+    if not model_config.multimodal_config.mm_device_do_normalize or isinstance(vision_tower, StageMissingLayer):
         return None
     if not hasattr(torch.ops._C_ascend, "kimi_pixel_norm_lut"):
         raise RuntimeError("Kimi device normalization requires the A2/A3 pixel LUT operator; rebuild vllm-ascend")
@@ -76,6 +77,7 @@ def build_kimi_pixel_norm(model_config, projection: nn.Module) -> KimiPixelNormL
     if media_config["patch_size"] != 14:
         raise ValueError("Kimi pixel LUT currently requires 14x14 RGB patches")
     processor = KimiK25FusedVisionProcessor(media_proc_cfg=media_config)
+    projection = vision_tower.patch_embed.proj
     return KimiPixelNormLut(
         torch.from_numpy(processor.normalize_lut), dtype=projection.weight.dtype, device=projection.weight.device
     )
