@@ -184,12 +184,12 @@ def _prune_unlaunchable_registrations(registry) -> int:
 def kernel_warmup(worker: NPUWorker) -> None:
     """Expand JIT warmup registrations and compile every kernel/key pair
     before ACL graph capture."""
-    if not HAS_TRITON:
-        return
-
     kernel_config = getattr(worker.vllm_config, "kernel_config", None)
     enable_jit_warmup = getattr(kernel_config, "enable_jit_warmup", True)
     if not enable_jit_warmup:
+        return
+
+    if not HAS_TRITON:
         return
 
     logger.info("JIT kernel warmup starting.")
@@ -199,8 +199,12 @@ def kernel_warmup(worker: NPUWorker) -> None:
     # Cache-dependent keys are unavailable during model construction. Bindings
     # are final here, before registry compilation and graph capture.
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
 
     with registry.activate():
+        for module in worker.model_runner.get_model().modules():
+            if isinstance(module, KimiPixelNormLut):
+                module.register_warmup()
         for layer in worker.vllm_config.compilation_config.static_forward_context.values():
             indexer = getattr(getattr(layer, "impl", None), "indexer", None)
             if isinstance(indexer, AscendSFAIndexerBackend):
