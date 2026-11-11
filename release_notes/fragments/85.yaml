@@ -1,6 +1,6 @@
 pr: 85
 entries:
   - category: performance
-    text: Added native lookup-based Kimi pixel normalization with bitwise CPU-reference alignment and pre-capture warmup. Image preprocessing on A3 can transfer uint8 pixels instead of normalized FP32 pixels without per-shape kernel compilation.
-    model: Kimi-K3.1-Pro
-    hardware: [A3]
+    text: Added Triton pixel lookup normalization for Kimi-K3/K3.1 on A3 and A5, preserving CPU-reference output bits while transferring uint8 patches. Fixed RGB mean/std of 0.5 and BF16/FP16 outputs are supported; finite dtype/tile variants compile through the shared JIT warmup registry before graph capture.
+    model: Kimi-K3/K3.1
+    hardware: [A3, A5]

@@ -52,17 +52,22 @@ def test_skips_without_triton():
     registry.warmup.assert_not_called()
 
 
-@patch.object(kw, "HAS_TRITON", False)
-def test_native_pixel_warmup_runs_before_capture_without_triton():
+@patch.object(kw, "HAS_TRITON", True)
+def test_pixel_kernel_registration_precedes_registry_compilation():
     from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
+    from vllm_ascend.ops.triton.kimi_pixel_norm import _KIMI_PIXEL_NORM_KERNEL
 
     worker, registry = _make_worker()
     module = KimiPixelNormLut(torch.zeros((256, 3)), dtype=torch.bfloat16, device=torch.device("cpu"))
     model = nn.Sequential(module)
     worker.model_runner.get_model = lambda: model
-    with patch.object(module, "warmup") as warmup:
+    registry.warmup = MagicMock(side_effect=lambda: _KIMI_PIXEL_NORM_KERNEL in registry._registrations or pytest.fail())
+    with patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0):
         kw.kernel_warmup(worker)
-        warmup.assert_called_once()
+    keys = _KIMI_PIXEL_NORM_KERNEL.get_warmup_keys(module.lut.dtype)
+    assert {key.block for key in keys} == {1024, 4096, 8192}
+    assert all(key.dtype == torch.bfloat16 for key in keys)
+    registry.warmup.assert_called_once()
 
 
 @patch.object(kw, "HAS_TRITON", True)

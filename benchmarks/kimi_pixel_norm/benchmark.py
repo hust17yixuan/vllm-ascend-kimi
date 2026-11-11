@@ -19,7 +19,10 @@ def init_worker(device, ready_dir, decode, model, dataset):
     import torch_npu  # noqa: F401
     import vllm_ascend.vllm_ascend_C  # noqa: F401
     from PIL import Image
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
     from vllm.transformers_utils.processors.kimi_k25_vision_fused import KimiK25FusedVisionProcessor
+
+    from vllm_ascend.ops.triton.kimi_pixel_norm import _KIMI_PIXEL_NORM_KERNEL
 
     TORCH = torch
     DECODE = decode
@@ -34,6 +37,10 @@ def init_worker(device, ready_dir, decode, model, dataset):
         reference = reference[:, 0].contiguous()
     LUT = reference.to(torch.bfloat16).npu()
     VECTOR_CORES = int(torch.npu.get_device_properties(device).vector_core_num)
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        _KIMI_PIXEL_NORM_KERNEL.register_warmup(torch.bfloat16)
+    registry.warmup()
     ROWS = json.loads(Path("manifest.json").read_text())["rows"]
     MEDIA = {}
     if not decode:
@@ -77,7 +84,7 @@ def run_one(index, mode, submitted):
     if mode == "cpu":
         y = x.to(TORCH.bfloat16)
     else:
-        y = TORCH.ops._C_ascend.kimi_pixel_norm_lut(x, LUT, VECTOR_CORES)
+        y = TORCH.ops.vllm.kimi_pixel_norm_lut(x, LUT, VECTOR_CORES)
     TORCH.npu.synchronize()
     finished = time.perf_counter()
     return {

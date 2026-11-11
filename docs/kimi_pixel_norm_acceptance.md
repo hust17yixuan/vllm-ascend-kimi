@@ -1,72 +1,67 @@
-# Kimi device 像素归一化验收
+# Kimi Triton pixel normalization acceptance
 
-## 固定基线
+## Supported contract
 
-- vLLM-Ascend：`e20c8a885ef0b195125a7346c9fe710c6e4a9dc6`；vLLM：`24420b7a341af37a9bc3186e6fc6062512e0aa58`。
-- 模型：Kimi-K3.1-Pro-W4A8，视觉入口 BF16，patch `[P,3,14,14]`。
-- CPU reference：部署中的 `KimiK25FusedVisionProcessor`，包括 Numba patchify 与查表的融合循环，不用临时 NumPy 实现替代性能基线。
-- 数据：MMMU/MMMU_Pro，`standard (10 options)`，test 1730 题、2015 图；revision `0d7426df4ccb3d8704a992fe6850abee7c262127`，fingerprint `f99ce0f97a27c93f`。
-- 输出/原始 profile：`D:/Kimi-K3.1/kimi-pixel-norm-20261110/`。
-- NPU 测试：80.5.17.121 的独立实验目录；运行前记录实际设备占用。其他进程活动造成干扰时，该轮不能作为正式验收结果。
+- Kimi-K3/K3.1 only: the integration checks `model_type` and the registered conditional-generation architecture. Other models do not install this normalization module.
+- Patch14, RGB mean/std `[0.5, 0.5, 0.5]`, contiguous uint8 `[P,588]` or `[P,3,14,14]` input. These preprocessing settings are checked at construction.
+- One shared `[256]` lookup table; BF16/FP16 output matching patch projection. Unequal RGB tables and FP32 output are rejected. No persistent FP32 recovery table is retained.
+- The CPU processor's original FP32 arithmetic order builds the temporary reference. The module retains only the two supported 16-bit recovery tables, outside checkpoint state.
+- Empty inputs, tail tiles, device moves, table restoration after loading and supported dtype moves preserve the same reference bits. Missing vision towers on language-only/later PP stages skip construction.
 
-## 正确性硬门槛
+## Implementation and JIT warmup
 
-1. 256 像素值 × RGB 的全部表项逐位一致；分别验证 BF16、FP16、FP32。
-2. 使用不同通道系数，覆盖 padding、尾块、跨 patch/图片边界、空输入和非法参数。
-3. 1730 题全部图片通过 CPU/device 两条真实预处理链，进入 patch projection 的 shape、dtype、整数视图逐位相同，mismatch 必须为 0。
-4. 验证设备迁移、dtype 迁移、非持久 buffer、图捕获与 replay；不能在加载 checkpoint 时覆盖查找表，不能把 BF16 表恢复为 FP32 原表。
-5. 模型接入开启时只做一次归一化，关闭时保持 CPU 路径；全量像素一致性不能冒充已完成整网准确率测试。
+`vllm_ascend/ops/triton/kimi_pixel_norm.py` provides the vector kernel. Per-core loops use at most the device's actual Vector core count. The fixed tile choices are 1024, 4096 and 8192 elements, with the existing dispatch boundaries at 196608 and 2408448 elements. There is no generic RGB or FP32 dispatch.
 
-## 性能硬门槛
+`count` is a runtime scalar with `do_not_specialize`. The compile key contains the actual table/output dtype and tile size. `KimiPixelNormKernel` derives from `AscendTritonJitKernel` and reuses the production launch constructor. The runner calls the module's `register_warmup()` inside `jit_warmup_registry.activate()`, then the existing `registry.warmup()` compiles metadata-only `TritonWarmupTensor` inputs before graph capture. Warmup does not execute dummy pixel payloads or create a second compiler/cache framework.
 
-预先固定并发 C=1（低）、16（中）、128（超高）。并发指同时在途的图片请求，不能用一个大 tensor 的 batch size 冒充并发。使用相同样本顺序、CPU worker/thread 预算和设备，先预热两个分支，排除 JIT 编译。
+A5's tested compiler rejects the direct uint8-index shared-table Gather layout. The exact uint8-to-FP16-to-int32 bridge preserves all 256 input values and works on both tested architectures. This intermediate conversion does not add an FP32 output mode.
 
-主要比较区间为已解码 RGB 图片进入真实 processor 到 NPU 上的 BF16 patch tensor 就绪，包含 resize/pad/patchify、归一化、必要 CPU dtype 转换和 H2D；同时单列从压缩图片解码开始的总耗时，避免只展示有利局部。
+## Correctness and compile gates
 
-- 每档完整回放1730题，至少3对交替 A/B 顺序的测量；保留逐请求开始/结束时间和错误。
-- 三档分别满足：吞吐提升至少5%，p50/p95时延降低至少5%，p99不劣化，0错误/OOM；不能用三档平均值掩盖某一档退化。
-- 报告成对重复的分布/置信区间；改善小于波动时判为未证实，不宣称通过。
-- 同时给出按真实 patch 数分位数和多图请求分组的结果；超高并发包括排队时间。
-- 单算子报告纯设备时间、host launch、H2D 分项；计时用 graph/profiler 排除 Python 发射空隙，正常调用耗时另报。带 profiler 的运行不能直接混入吞吐验收。
-- 整网 TTFT/吞吐是另一级验证。图片流水线通过不能表述成完整语言模型服务在三档并发通过；整网测试必须保持生成长度、调度、缓存、采样参数一致。
+1. Exhaust all 256 pixel values for both supported output dtypes; include empty input, patch/tile tails, both shape thresholds and the largest dataset shape.
+2. Reject invalid layout, dtype, model architecture and normalization configuration explicitly.
+3. Check device/dtype lifecycle, nonpersistent tables, one dynamic Torch compile graph and ACL graph capture/replay.
+4. In a fresh Triton cache, compile through the actual registry, then prohibit further JIT compilation while running unseen patch counts and capture/replay. Test A3 and A5 separately.
+5. Replay all 1730 MMMU_Pro requests / 2015 original images at the BF16 projection-input boundary and require bitwise mismatch=0. This is not a stochastic full-model answer-accuracy test.
 
-## 硬件效率证据
+## Performance boundaries
 
-- 本算子是查表搬运，浮点 FLOPs 为0，MFU不适合作为主验收指标；不为制造高MFU而增加无用计算。
-- 报告 kernel duration、有效字节/秒、MTE2/MTE3和Vector时间比例、UB/外存带宽、核心负载与流水重叠；区分采集值和估算值。
-- BF16逻辑最少流量为每元素读1B、写2B，另有各核查表加载。有效带宽按明确分母计算，不能和双向物理HBM带宽混用。
-- 用相同设备、shape、dtype的copy/cast对照建立可达下限；大shape目标达到该对照有效带宽的70%以上，小shape主要看是否接近启动下限。
-- MTE2忙碌率高不自动代表高效；需要结合带宽和持续时间判断是有效搬运还是等待/重复读取。
-- 新kernel只发一次调用，不生成全量int64索引中间tensor；必要时以更高效的片上查表实现替换原型。
+The CPU baseline is the deployed `KimiK25FusedVisionProcessor` Numba fused patch-write/LUT path. Compare decoded RGB through actual resize/pad/patchify, pinning, H2D, BF16 output readiness and synchronization. Do not replace the CPU baseline with a temporary NumPy implementation or compare its whole service time against a device-only kernel time.
 
-## 判定
+The current single-operator validation uses C=1, one consumer, four Numba threads, three alternating AB/BA pairs and the same 1730-request order on each host. Save every request's patch count, image count and phase times. Report total throughput, p50/p95/p99, per-shape groups and each paired round. Kernel timing is separate: five rounds, nine graph-event samples per round, 20 launches per sample, with preallocated input/output.
 
-上述为实验前的验收标准，不是现有成绩。任何一档不通过就继续定位；若受当前CPU融合实现或启动下限限制，应明确报告未通过，不能改计时边界或删掉慢shape后宣布达标。
+The historical broader gate remains throughput +5%, p50/p95 -5%, nonregressing p99 and zero errors for each of C=1/16/128, with paired uncertainty reported. The new Triton revision has not rerun C=16/128 or the decode-inclusive/full-model tests; historical Ascend C results do not satisfy these gates for it.
 
-## 2026-11-10 实测结论
+A3 uses a free card on 80.5.17.121; A5 uses card7 on 141.61.52.179, sharing the existing service at the user's request. All microbenchmark rounds must be retained. Shared-card observations are not dedicated-card bandwidth limits, and the two hosts' CPU results cannot establish a pure hardware speed ratio.
 
-最终以仓库 `ascendc_library` Release 构建的库为准；直接 bisheng 编译的原型结果另存，不混入最终成绩。代码交付基线为 `00f38bc48`，对应的模型构造、原生绑定和 warmup 文件与上述性能基线相同。
+## Reproduction and evidence
 
-1730题、2015图、2,735,879,328个RGB标量元素（含padding）在BF16 projection入口逐位一致。原生核同时通过BF16/FP16/FP32、不同通道表、尾块、空输入和图回放测试。相关测试总计100项通过，包括language-only及PP后续stage的缺失视觉塔处理。
+Run the affected CPU and NPU tests with matching vLLM and Triton-Ascend:
 
-| 并发 | 预处理吞吐提升 | P95降低 | 包含解码后的吞吐提升 |
-| --- | ---: | ---: | ---: |
-| 1 | 16.10% | 15.29% | 7.52% |
-| 16 | 23.67% | 20.50% | 7.95% |
-| 128 | 24.30% | 19.00% | 7.11% |
+```bash
+pytest -q tests/ut/ops/test_kimi_pixel_norm.py \
+  tests/ut/model_executor/warmup/test_kernel_warmup.py \
+  tests/e2e/nightly/single_node/ops/test_kimi_pixel_norm.py \
+  tests/ut/models/test_kimi_k3_adapter.py
+```
 
-三档主验收均通过。包含解码的附加严格验收未全通过：C=1有一轮P50只改善4.28%，且三轮P95比值的t95区间跨过1；C=128有一轮P95只改善4.75%。所有实测轮次的吞吐与各分位时延仍优于CPU，但不能据此宣布附加严格门槛全部通过。
+For a cold-cache compile proof, run only `test_registry_warmup_covers_runtime_shapes_without_new_compilation` in a fresh `TRITON_CACHE_DIR`. The test registers three keys, calls the shared registry, then makes `JITFunction.compile` fail if execution or graph replay tries to compile again.
 
-| patches | profiler task时间 | Vector | MTE2 | MTE3 |
-| --- | ---: | ---: | ---: | ---: |
-| 36 | 3.40 us | 8.38% | 13.89% | 6.26% |
-| 1152 | 8.62 us | 36.27% | 18.55% | 11.05% |
-| 33488 | 61.12 us | 93.07% | 22.14% | 15.91% |
+The real-image replay command and dataset contract are in [the benchmark guide](../benchmarks/kimi_pixel_norm/README.md). Artifact root: `D:/Kimi-K3.1/kimi-pixel-norm-20261110/triton-20261111/`; readable report: `D:/Kimi-K3.1/kimi-pixel-norm-20261110/RESULTS.txt`. Data revision `0d7426df4ccb3d8704a992fe6850abee7c262127`, fingerprint `f99ce0f97a27c93f`.
 
-小shape主要受启动和Scalar开销限制，大shape主要受向量索引/Gather限制。大shape未达同设备copy/cast的70%带宽目标：对照约15.21 us、lookup约60.26 us，比值约25.25%。因此只能判定当前实现取得了真实CPU路径收益，不能宣称已达到设备带宽上限或最优实现。
+## Historical baseline
 
-MFU不作为本查表算子的质量结论。此CANN版本的ArithmeticUtilization还出现了超出有效范围的FP32 ratio，原始数据保留，该字段排除。上述PipeUtilization字段有效；它们可以重叠，不能相加解释为时间占比总和。
+The 2026-11-10 Ascend C measurements belong to commit `1e25febac5d1`, with runtime baseline Ascend `e20c8a885` / vLLM `24420b7a` and review base `00f38bc48`. That implementation supported a broader dtype/channel contract. Its C=1/16/128 preprocessing throughput gains were 16.10%/23.67%/24.30%; its largest lookup achieved only about 25.25% of the copy/cast control's effective bandwidth. These are retained as historical comparisons, not transferred to the Triton implementation. Full-model generation and bandwidth-optimality remain unproven.
 
-算子随扩展预编译，固定六个原生二进制覆盖动态patch数；接入现有JIT-warmup阶段做常量恢复和分支预热。运行时编译调用为0，四种代表shape共用一张Torch compile图。第二次聚焦Torch适配层构建命中Ninja缓存。
+## 2026-11-11 Triton measurements
 
-当前仍未做完整模型生成吞吐/TTFT验收。完整仓库CI受部分工具环境依赖限制；本次代码以私仓Draft PR交付，不把上述单机图片流水线结果当作整网服务成绩。
+C=1, three alternating pairs, 1730 requests per run, one consumer and four Numba threads. Throughput uses total requests / total time; percentiles pool all three runs.
+
+| Hardware | CPU req/s | Triton req/s | Gain | CPU p50 ms | Triton p50 ms | CPU p95 ms | Triton p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A3 | 153.40 | 180.83 | +17.88% | 3.0179 | 2.6721 | 22.4698 | 18.5726 |
+| A5 | 119.55 | 146.20 | +22.30% | 4.5807 | 4.0044 | 25.9540 | 20.5006 |
+
+A3: 101 related tests passed. A5: 16 direct UT/E2E cases passed. Each device separately passed the two cold-cache registry-only compile-proof cases. All 2,735,879,328 BF16 projection-input elements matched on each host.
+
+A3 small-shape service median regressed 3.91%; A5 small-shape improvement was 1.01%. The paired p50 device/CPU t95 intervals cross parity on both hosts (A3 [0.7825, 1.0141], A5 [0.7532, 1.0179]). These results do not establish all performance gates. A5 kernel timing is shared-card observation with visible variation; all rounds are retained.

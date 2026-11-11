@@ -189,15 +189,6 @@ def kernel_warmup(worker: NPUWorker) -> None:
     if not enable_jit_warmup:
         return
 
-    # Native pixel LUT kernels are built with the extension, not JIT compiled.
-    # Use the same pre-capture phase to initialize constants and launch each
-    # fixed dispatch branch once; new image shapes never trigger compilation.
-    from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
-
-    for module in worker.model_runner.get_model().modules():
-        if isinstance(module, KimiPixelNormLut):
-            module.warmup()
-
     if not HAS_TRITON:
         return
 
@@ -208,8 +199,12 @@ def kernel_warmup(worker: NPUWorker) -> None:
     # Cache-dependent keys are unavailable during model construction. Bindings
     # are final here, before registry compilation and graph capture.
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
 
     with registry.activate():
+        for module in worker.model_runner.get_model().modules():
+            if isinstance(module, KimiPixelNormLut):
+                module.register_warmup()
         for layer in worker.vllm_config.compilation_config.static_forward_context.values():
             indexer = getattr(getattr(layer, "impl", None), "indexer", None)
             if isinstance(indexer, AscendSFAIndexerBackend):

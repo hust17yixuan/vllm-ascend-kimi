@@ -35,7 +35,6 @@
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
-#include "kernels/kimi_pixel_norm_torch_adpt.h"
 #endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
@@ -2889,9 +2888,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel custom ops
-    ops.def("kimi_pixel_norm_lut(Tensor pixels, Tensor lut, int vector_cores) -> Tensor");
-    ops.impl("kimi_pixel_norm_lut", torch::kPrivateUse1, &vllm_ascend::kimi_pixel_norm_lut);
-    ops.impl("kimi_pixel_norm_lut", torch::kMeta, &vllm_ascend::kimi_pixel_norm_lut_meta);
     ops.def("bgmv_shrink(Tensor! x, Tensor! weight, Tensor! indices, Tensor! y, float scale) -> ()");
     ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
 

@@ -1,12 +1,15 @@
 # Kimi pixel normalization replay
 
 This benchmark compares the deployed CPU fused patch-write/lookup processor with
-uint8 preprocessing, pinned H2D, and the native LUT operator. The end point is the
+uint8 preprocessing, pinned H2D, and the Triton LUT operator on A3/A5. The end point is the
 BF16 input to patch projection. It does not benchmark the vision transformer,
 language-model generation, HTTP handling, or TTFT.
 
-Build/install the operator extension first. Runtime warmup does not compile native
-kernels. Run from an environment containing the matching vLLM fused processor.
+Use the matching vLLM fused processor and Triton-Ascend environment. The LUT kernel
+does not need a native extension rebuild. Before measurement the shared JIT
+warmup registry compiles its three tile keys for the actual BF16 output dtype.
+The model integration supports Kimi-K3/K3.1, patch14 and RGB mean/std of 0.5;
+BF16/FP16 outputs are supported. FP32 and unequal-channel tables are rejected.
 
 ## Dataset contract
 
@@ -50,8 +53,10 @@ consumers or a tensor with batch dimension 128. The benchmark alternates AB/BA
 order and stores every sample's timestamps, sizes, worker PID and phase times.
 
 CPU and device paths warm both Numba signatures and the largest real input before
-measurement. Kernel parameters are runtime sizes and do not create per-shape
-binaries. Collect hardware counters separately from throughput measurements.
+measurement. Element count is a runtime scalar with `do_not_specialize`; new
+patch counts reuse the finite dtype/tile variants. Collect hardware counters
+separately from throughput measurements. Preserve all rounds on a shared card
+and report interference rather than selecting only the fastest measurements.
 
 See [the acceptance protocol](../../docs/kimi_pixel_norm_acceptance.md) for gates,
 precision checks, and the distinction between image-pipeline and full-model results.
