@@ -92,10 +92,16 @@ def runtime(monkeypatch):
     metadata_nodes = [
         n
         for n in cache_tree.body
-        if isinstance(n, ast.Assign)
-        or isinstance(n, ast.FunctionDef) and n.name == "supports_indexer_quant_cache_int8"
+        if isinstance(n, ast.Assign) or isinstance(n, ast.FunctionDef) and n.name == "supports_indexer_quant_cache_int8"
     ]
     exec(compile(ast.Module(body=metadata_nodes, type_ignores=[]), "cache_metadata.py", "exec"), scope)
+    helpers = ast.parse((ROOT / "vllm_ascend/attention/context_parallel/sfa_dcp_utils.py").read_text())
+    helpers.body = [
+        node
+        for node in helpers.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"as_byte_view", "_index_select_kv_blocks"}
+    ]
+    exec(compile(helpers, "sfa_dcp_utils.py", "exec"), scope)
     tree = ast.parse((ROOT / "vllm_ascend/attention/indexer.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSFAIndexerBackend")
     stream_nodes = [
@@ -185,6 +191,8 @@ def inputs():
     x = torch.randn(4, 128, dtype=torch.bfloat16)
     q = torch.randn(4, 256, dtype=torch.bfloat16)
     metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        kv_gather_block_ids=None,
         cos=torch.empty(0),
         sin=torch.empty(0),
         slot_mapping=torch.tensor([1, 5, -1, 11]),
@@ -304,6 +312,68 @@ def test_shared_topk_layer_only_updates_k(runtime, overlap):
     model.wk_weights_proj.assert_called_once()
     model._fused_k_cache.assert_called_once()
     assert "enter:q" not in runtime.events
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("local_queries", [0, 4])
+@pytest.mark.parametrize("shared_topk", [False, True])
+def test_full_history_read_preserves_sharded_writes_and_empty_senders(runtime, paired, local_queries, shared_topk):
+    model, _ = runtime.make(overlap=True, paired=paired)
+    model._sharded_dcp = True
+    model.use_torch_npu_lightning_indexer = False
+    model._get_local_qli_inputs = Mock(side_effect=AssertionError("full history must not use owner-local lengths"))
+    x, q, metadata = inputs()
+    metadata.topk_selector = None
+    metadata.num_actual_tokens = local_queries
+    metadata.kv_gather_block_ids = torch.tensor([2, 0], dtype=torch.int32)
+    metadata.block_table = torch.tensor([[0, 2, 1, 3]], dtype=torch.int32)
+    original_cache = model.k_cache.kv_cache
+    calls = []
+
+    def gather(blocks, group):
+        assert runtime.events[-1] == "cache_write"
+        slot = len(calls)
+        cache = original_cache[slot]
+        source = cache.view(torch.uint8) if slot == 0 else cache
+        expected = source.index_select(0, metadata.kv_gather_block_ids)
+        torch.testing.assert_close(blocks, expected, rtol=0, atol=0)
+        result = torch.empty((4, *blocks.shape[1:]), dtype=blocks.dtype)
+
+        def wait():
+            # A real asynchronous gather is not readable until joined.
+            result.copy_(torch.cat((blocks, blocks.flip(0))))
+
+        handle = SimpleNamespace(wait=Mock(side_effect=wait))
+        calls.append((result, handle))
+        return result, handle
+
+    def select(*args):
+        cache = args[4]
+        assert all(handle.wait.call_count == 1 for _, handle in calls)
+        for slot, tensor in enumerate(cache):
+            expected = calls[slot][0].view(original_cache[slot].dtype)
+            torch.testing.assert_close(tensor.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+        assert args[7] is metadata
+        assert args[9] is metadata.actual_seq_lengths_key
+        return torch.tensor([[[0, 7, 8, 15]]], dtype=torch.int32)
+
+    selector = Mock(side_effect=select)
+    runtime.scope.update(
+        all_gather_async=gather,
+        get_dcp_group=lambda: object(),
+        DeviceOperator=SimpleNamespace(indexer_select_post_process=selector),
+    )
+    result = model(x, q, x, metadata, compute_topk=not shared_topk)
+    model.write_cache.assert_called_once()
+    assert model.k_cache.kv_cache is original_cache
+    assert len(calls) == (0 if shared_topk else 2)
+    if local_queries and not shared_topk:
+        selector.assert_called_once()
+        assert result.tolist() == [[[0, 7, 8, 15]]]
+    else:
+        assert result is None
+        selector.assert_not_called()
+        model.wq_b.assert_not_called()
 
 
 @pytest.mark.parametrize(
