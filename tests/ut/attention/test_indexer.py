@@ -68,9 +68,13 @@ def _make_builder(
     dcp_size: int = 1,
     dsa_cp: bool = False,
     num_speculative_tokens: int | None = None,
+    sharded_dcp: bool = False,
+    block_size: int = 128,
+    max_model_len: int = 512,
+    interleave: int = 128,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
-        block_size=128,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=160,
         dtype=torch.uint8,
@@ -80,13 +84,13 @@ def _make_builder(
     vllm_config.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(index_topk=2048),
         hf_config=SimpleNamespace(),
-        # DCP fixtures below provide two 128-token columns per rank.
-        max_model_len=512,
+        max_model_len=max_model_len,
     )
     vllm_config.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
         tensor_parallel_size=4,
+        cp_kv_cache_interleave_size=interleave,
     )
     vllm_config.scheduler_config = SimpleNamespace(
         max_num_seqs=4,
@@ -101,6 +105,11 @@ def _make_builder(
             return_value=_KERNEL_BLOCK_SIZE,
         ),
         patch("vllm_ascend.attention.indexer.enable_dsa_cp", return_value=dsa_cp),
+        patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=sharded_dcp),
+        patch(
+            "vllm_ascend.attention.indexer.get_dcp_group",
+            return_value=SimpleNamespace(ranks=[0, 4, 1, 5, 2, 6, 3, 7] if dcp_size == 8 else list(range(dcp_size))),
+        ),
     ):
         return AscendSFAIndexerMetadataBuilder(
             kv_cache_spec,
@@ -531,6 +540,57 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
         metadata.slot_mapping,
         torch.tensor([2816, 2560, 2688, -1], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("world", [2, 8])
+@pytest.mark.parametrize("local_tokens", [0, 8])
+@pytest.mark.parametrize("draft", [False, True])
+@patch("vllm_ascend.attention.indexer.get_ascend_config")
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
+    mock_cos_sin, mock_get_ascend_config, world, local_tokens, draft
+):
+    mock_cos_sin.return_value = (torch.zeros(8, 1, 1, 8), torch.zeros(8, 1, 1, 8))
+    builder = _make_builder(
+        pcp_size=2, dcp_size=world, sharded_dcp=True, block_size=768, max_model_len=14000, interleave=768
+    )
+    global_table = torch.tensor(
+        [
+            list(range(6)) + [999] * 6,
+            list(range(6)) + list(range(6, 12)),
+            list(range(6)) + [998] * 6,
+            list(range(6)) + list(range(18, 24)),
+        ],
+        dtype=torch.int32,
+    )
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_reqs=4, is_prefilling_np=torch.ones(4, dtype=torch.bool)),
+        global_block_tables=(global_table,),
+        global_block_table_num_blocks=torch.tensor([[6, 12, 6, 12]], dtype=torch.int32),
+    )
+    common = _make_common_metadata()
+    common.num_reqs = 8  # Two PCP segments per request, exceeding decode capacity.
+    common.num_actual_tokens, common.num_input_tokens = local_tokens, 8
+    common.block_table_tensor = global_table[[3, 1, 0, 2, 2, 0, 1, 3]]
+    common.query_start_loc = common.query_start_loc_cpu = torch.arange(9, dtype=torch.int32)
+    common.seq_lens = torch.arange(101, 109, dtype=torch.int32)
+    common.positions = common.seq_lens - 1
+    common.slot_mapping = torch.full((16,), -1, dtype=torch.int64)
+    common.is_prefilling = torch.ones(8, dtype=torch.bool)
+    common.max_query_len = 1
+    kwargs = dict(pcp_context=context, pcp_cache_group_idx=0)
+    with builder.defer_device_metadata():
+        metadata = (
+            builder.build_for_drafting(common, draft_index=0, **kwargs) if draft else builder.build(0, common, **kwargs)
+        )
+    assert metadata.kv_gather_block_ids.tolist() == list(range(12)) + list(range(18, 24))
+    assert metadata.slot_mapping is common.slot_mapping
+    assert metadata.actual_seq_lengths_key is metadata.seq_lens
+    assert metadata.block_table.shape == (8, 12 * world)
+    assert metadata.local_visible_lengths is None
+    assert metadata.qli_metadata is None and metadata.qli_metadata_group_id is None
+    assert builder.take_device_metadata_tasks() == ()
+    assert builder._sharded_seq_buffers == {}
 
 
 @pytest.mark.parametrize("with_dependency", [False, True])
