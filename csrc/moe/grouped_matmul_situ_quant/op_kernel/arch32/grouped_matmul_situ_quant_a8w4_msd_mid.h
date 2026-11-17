@@ -82,7 +82,18 @@ public:
                                 const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN);
     __aicore__ inline void Process(WorkSpaceSplitConfig& workspaceSplitConfig, int64_t workspaceSplitLoopIdx);
 
+    __aicore__ inline void ProcessSingleExpertToken(uint32_t expert, uint16_t packPairDone, uint16_t allPackDone);
+
 private:
+    __aicore__ inline void WaitForPackedRows(uint16_t packPairDone, uint16_t allPackDone)
+    {
+        CrossCoreWaitFlag(packPairDone);
+        if (allPackDone != 0) {
+            CrossCoreSetFlag<0, PIPE_FIX>(allPackDone);
+            CrossCoreWaitFlag(allPackDone);
+        }
+    }
+
     __aicore__ inline void MMCompute(uint32_t groupIdx, MNConfig& mnConfig, WorkSpaceSplitConfig& workspaceSplitConfig);
     __aicore__ inline void SetMNConfig(const int32_t splitValue, MNConfig& mnConfig);
     __aicore__ inline void UpdateMnConfig(MNConfig& mnConfig);
@@ -181,7 +192,8 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& 
         mnConfig.k = gmmSituQuantBaseParams->K; // tilingData
         mnConfig.n = gmmSituQuantBaseParams->N; // tilingData
         mnConfig.blockDimN = Ceil(mnConfig.n, mnConfig.singleN);
-        int32_t prevSplitValue = workspaceSplitLoopIdx * workspaceSplitConfig.notLastTaskSize;
+        int32_t prevSplitValue = workspaceSplitConfig.leftMatrixStartIndex;
+        const int64_t splitEnd = prevSplitValue + workspaceSplitConfig.notLastTaskSize;
         int32_t totalTmp = 0;
         if (gmmSituQuantBaseParams->groupListType == 1) {
             for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
@@ -198,9 +210,7 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& 
                 totalTmp += static_cast<int32_t>(groupListGM.GetValue(groupIdx));
                 currSplitValue = totalTmp;
             }
-            currSplitValue = currSplitValue > (workspaceSplitLoopIdx + 1) * gmmSituQuantBaseParams->mLimit ?
-                                 (workspaceSplitLoopIdx + 1) * gmmSituQuantBaseParams->mLimit :
-                                 currSplitValue;
+            currSplitValue = currSplitValue > splitEnd ? splitEnd : currSplitValue;
 
             int32_t splitValue = (currSplitValue - prevSplitValue) * 2; // 2: int8 has been split in 2 int4
             // 自算补偿矩阵时，每个非空专家块在有效行之后再占一行：A 里是全 -8 的 int4 行，
@@ -226,6 +236,44 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& 
                 curBlock += gmmSituQuantBaseParams->coreNum;
             }
             preCount = curCount % gmmSituQuantBaseParams->coreNum;
+        }
+    }
+}
+
+template <typename mmType>
+__aicore__ inline void GMMA8W4MidProcess<mmType>::ProcessSingleExpertToken(
+    uint32_t expert, uint16_t packPairDone, uint16_t allPackDone)
+{
+    if ASCEND_IS_AIC {
+        const uint32_t k = gmmSituQuantBaseParams->K;
+        const uint32_t n = gmmSituQuantBaseParams->N;
+        const uint32_t tileN = gmmSituQuantBaseParams->baseN;
+        const uint32_t tiles = Ceil(n, tileN);
+        if (coreIdx >= tiles) {
+            WaitForPackedRows(packPairDone, allPackDone);
+            return;
+        }
+
+        GlobalTensor<int4b_t> packedInput = xGM1;
+        if (allPackDone == 0) {
+            packedInput = xGM1[DOUBLE_ROW * static_cast<uint64_t>(coreIdx) * k];
+        }
+        const uint64_t scaleOffset = static_cast<uint64_t>(expert) * n;
+        mm.SetOrgShape(DOUBLE_ROW, n, k);
+        bool packedInputReady = false;
+        for (uint32_t tile = coreIdx; tile < tiles; tile += gmmSituQuantBaseParams->coreNum) {
+            const uint32_t column = tile * tileN;
+            const uint32_t columns = n - column < tileN ? n - column : tileN;
+            mm.SetSingleShape(DOUBLE_ROW, columns, k);
+            mm.SetTensorA(packedInput);
+            mm.SetTensorB(weightGM[(scaleOffset + column) * k]);
+            mm.SetQuantVector(weightScaleGM[scaleOffset + column]);
+            if (!packedInputReady) {
+                WaitForPackedRows(packPairDone, allPackDone);
+                packedInputReady = true;
+            }
+            mm.Iterate();
+            mm.GetTensorC(mmOutGM1[column], 0);
         }
     }
 }

@@ -47,6 +47,9 @@ private:
     // 后处理GMMA8W4PostProcess类
     GMMA8W4PostProcess postProcess;
     GlobalTensor<int64_t> groupListGM;
+    __aicore__ inline int64_t GetSplitRowsLimit(int64_t liveRows);
+    __aicore__ inline bool CanUseSingleRowDecode() const;
+    __aicore__ inline void ProcessSingleRowDecode();
     __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig& workspaceSplitConfig);
 
     __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig& workspaceSplitConfig,
@@ -72,8 +75,28 @@ public:
     {
         return workspaceSplitConfig.M;
     }
+    __aicore__ inline bool FitsWideTile(int64_t defaultBaseM, int64_t wideBaseM);
     __aicore__ inline void Process();
+    __aicore__ inline void ProcessDecode();
+    __aicore__ inline void ProcessSingleToken();
 };
+
+template <class mmType>
+__aicore__ inline bool GMMSituQuantPipelineSchedule<mmType>::FitsWideTile(int64_t defaultBaseM, int64_t wideBaseM)
+{
+    int64_t previous = 0;
+    for (uint32_t i = 0; i < gmmSituQuant->groupListLen; ++i) {
+        const int64_t entry = groupListGM.GetValue(i);
+        const int64_t rows = gmmSituQuantBaseParams->groupListType == 0 ? entry - previous : entry;
+        previous = entry;
+        const int64_t msdRows = DOUBLE_ROW * rows + gmmSituQuantBaseParams->assistRowsPerExpert;
+        // An extra M tile rereads that expert's weights.
+        if (rows > 0 && Ceil(msdRows, wideBaseM) > Ceil(msdRows, defaultBaseM)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 template <class mmType>
 __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::Init(GM_ADDR x, GM_ADDR weight, GM_ADDR weightScale,
@@ -90,12 +113,108 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::Init(GM_ADDR x, GM_
     gmAddrParams.yGM = y;
     gmAddrParams.yScaleGM = yScale;
     gmAddrParams.workSpaceGM = workspace;
-    gmAddrParams.workSpaceOffset1 = gmmSituQuantBaseParams->workSpaceOffset1 / 2;
+    const bool useTwoSlots = gmmSituQuantBaseParams->M > gmmSituQuantBaseParams->mLimit;
+    gmAddrParams.workSpaceOffset1 = useTwoSlots ? gmmSituQuantBaseParams->workSpaceOffset1 / 2 : 0;
     gmAddrParams.workSpaceOffset2 = gmmSituQuantBaseParams->workSpaceOffset1;
     gmAddrParams.workSpaceOffset3 =
-        gmmSituQuantBaseParams->workSpaceOffset1 + gmmSituQuantBaseParams->workSpaceOffset2 / 2;
+        gmAddrParams.workSpaceOffset2 + (useTwoSlots ? gmmSituQuantBaseParams->workSpaceOffset2 / 2 : 0);
     groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM);
     InitWorkSpaceSplitConfig(workspaceSplitConfig);
+}
+
+template <class mmType>
+__aicore__ inline bool GMMSituQuantPipelineSchedule<mmType>::CanUseSingleRowDecode() const
+{
+    constexpr int64_t MAX_DECODE_ROWS = 16;
+    return workspaceSplitConfig.loopCount == 1 && workspaceSplitConfig.M <= MAX_DECODE_ROWS &&
+           workspaceSplitConfig.M <= 2 * gmmSituQuantBaseParams->coreNum;
+}
+
+template <class mmType>
+__aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessSingleRowDecode()
+{
+    // The one workspace band starts at zero and covers all expert weights.
+    workspaceSplitConfig.rightMatrixExpertEndIndex = gmmSituQuant->groupListLen - 1;
+    workspaceSplitConfig.notLastTaskSize = workspaceSplitConfig.M;
+    workspaceSplitConfig.isLastLoop = true;
+    preProcess.PackDecodeRow(workspaceSplitConfig.M, pipe);
+    if ASCEND_IS_AIV {
+        pipe->Reset();
+    }
+    SyncAll<false>();
+    // Compensation and token scale are independent of the Cube result.
+    VecConfig row;
+    float inputScale = 0;
+    postProcess.PrepareDecodeRow(row, inputScale, workspaceSplitConfig, pipe);
+    midProcess.Process(workspaceSplitConfig, 0);
+    SyncAll<false>();
+    postProcess.FinishDecodeRow(row, inputScale, workspaceSplitConfig);
+    if ASCEND_IS_AIV {
+        pipe->Destroy();
+    }
+}
+
+template <class mmType>
+__aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessSingleToken()
+{
+    constexpr uint16_t PACK_PAIR_DONE = 5;
+    constexpr uint16_t ALL_PACK_DONE = 6;
+    constexpr uint16_t ALL_MATMUL_DONE = 7;
+    constexpr uint16_t MATMUL_PAIR_DONE = 8;
+    constexpr uint16_t LOCAL_PACK_ONLY = 0;
+
+    workspaceSplitConfig.rightMatrixExpertEndIndex = gmmSituQuant->groupListLen - 1;
+    workspaceSplitConfig.notLastTaskSize = workspaceSplitConfig.M;
+    workspaceSplitConfig.isLastLoop = true;
+    preProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
+    midProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
+    postProcess.Init(gmAddrParams, gmmSituQuantBaseParams, gmmSituQuant);
+
+    // A private row fits in the existing workspace when each Cube group has a slot.
+    const bool useLocalPack = gmmSituQuantBaseParams->mLimit >= gmmSituQuantBaseParams->coreNum;
+    if ASCEND_IS_AIV {
+        if (useLocalPack) {
+            if (GetSubBlockIdx() == 0) {
+                preProcess.PackDecodeRow(1, pipe, GetBlockIdx() / GetSubBlockNum());
+            }
+        } else {
+            preProcess.PackDecodeRow(1, pipe);
+        }
+        CrossCoreSetFlag<2, PIPE_MTE3>(PACK_PAIR_DONE);
+        pipe->Reset();
+
+        VecConfig row;
+        float inputScale = 0;
+        postProcess.PrepareDecodeRow(row, inputScale, workspaceSplitConfig, pipe);
+        CrossCoreWaitFlag(MATMUL_PAIR_DONE);
+        postProcess.FinishDecodeRow(row, inputScale, workspaceSplitConfig);
+        pipe->Destroy();
+    }
+
+    if ASCEND_IS_AIC {
+        uint32_t expert = 0;
+        while (expert + 1 < gmmSituQuant->groupListLen && groupListGM.GetValue(expert) <= 0) {
+            ++expert;
+        }
+        midProcess.ProcessSingleExpertToken(expert, PACK_PAIR_DONE,
+                                      useLocalPack ? LOCAL_PACK_ONLY : ALL_PACK_DONE);
+        CrossCoreSetFlag<0, PIPE_FIX>(ALL_MATMUL_DONE);
+        CrossCoreWaitFlag(ALL_MATMUL_DONE);
+        CrossCoreSetFlag<2, PIPE_MTE3>(MATMUL_PAIR_DONE);
+    }
+}
+
+template <class mmType>
+__aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessDecode()
+{
+    if (!CanUseSingleRowDecode()) {
+        Process();
+        return;
+    }
+    preProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
+    midProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
+    postProcess.Init(gmAddrParams, gmmSituQuantBaseParams, gmmSituQuant);
+    ProcessSingleRowDecode();
 }
 
 template <class mmType>
@@ -159,6 +278,49 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::Process()
 }
 
 template <class mmType>
+__aicore__ inline int64_t GMMSituQuantPipelineSchedule<mmType>::GetSplitRowsLimit(int64_t liveRows)
+{
+    const int64_t slotRows = gmmSituQuantBaseParams->mLimit;
+    if constexpr (mmType::BT::format == CubeFormat::NZ) {
+        constexpr int64_t HIDDEN_SIZE = 7168;
+        constexpr uint32_t LOCAL_EXPERTS = 14;
+        constexpr int64_t MIN_PIPELINE_ROWS = 600;
+        constexpr int64_t MAX_PIPELINE_ROWS = 937;
+        if (gmmSituQuantBaseParams->K != HIDDEN_SIZE || gmmSituQuantBaseParams->N != HIDDEN_SIZE ||
+            gmmSituQuant->groupListLen != LOCAL_EXPERTS || gmmSituQuantBaseParams->quantGroupNum != 1 ||
+            gmmSituQuantBaseParams->M <= slotRows || liveRows < MIN_PIPELINE_ROWS || liveRows > MAX_PIPELINE_ROWS) {
+            return slotRows;
+        }
+
+        // Start postprocessing while Cube computes the second band. A shorter final band reduces the exposed
+        // Vector tail, and an expert boundary avoids reloading that expert's weights across the two bands.
+        const int64_t target = Ceil(liveRows * 4, 5L);
+        const int64_t minFirstRows = Ceil(liveRows * 2, 3L);
+        const int64_t minLastRows = Ceil(liveRows, 8L);
+        int64_t bestRows = slotRows;
+        int64_t bestDistance = liveRows;
+        int64_t cumulative = 0;
+        const bool prefixGroups = gmmSituQuantBaseParams->groupListType == 0;
+        for (uint32_t expert = 0; expert < gmmSituQuant->groupListLen; ++expert) {
+            const int64_t entry = groupListGM.GetValue(expert);
+            const int64_t end = prefixGroups ? entry : cumulative + entry;
+            if (end > cumulative && end >= minFirstRows && end <= slotRows && liveRows - end >= minLastRows) {
+                const int64_t distance = end > target ? end - target : target - end;
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestRows = end;
+                }
+            }
+            cumulative = end;
+        }
+        if (cumulative == liveRows) {
+            return bestRows;
+        }
+    }
+    return slotRows;
+}
+
+template <class mmType>
 __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(
     WorkSpaceSplitConfig& workspaceSplitConfig)
 {
@@ -180,10 +342,11 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::InitWorkSpaceSplitC
     if (unlikely(workspaceSplitConfig.M > gmmSituQuantBaseParams->M)) {
         workspaceSplitConfig.M = gmmSituQuantBaseParams->M;
     }
-    workspaceSplitConfig.loopCount = Ceil(workspaceSplitConfig.M, gmmSituQuantBaseParams->mLimit);
-    workspaceSplitConfig.notLastTaskSize = gmmSituQuantBaseParams->mLimit;
+    const int64_t splitRows = GetSplitRowsLimit(workspaceSplitConfig.M);
+    workspaceSplitConfig.loopCount = Ceil(workspaceSplitConfig.M, splitRows);
+    workspaceSplitConfig.notLastTaskSize = splitRows;
     workspaceSplitConfig.lastLoopTaskSize =
-        workspaceSplitConfig.M - (workspaceSplitConfig.loopCount - 1) * gmmSituQuantBaseParams->mLimit;
+        workspaceSplitConfig.M - (workspaceSplitConfig.loopCount - 1) * splitRows;
     workspaceSplitConfig.leftMatrixStartIndex = 0;
     workspaceSplitConfig.rightMatrixExpertStartIndex = 0;
     workspaceSplitConfig.rightMatrixExpertNextStartIndex = 0;
@@ -196,7 +359,8 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::UpdateWorkSpaceSpli
 {
     if (workspaceSplitLoopIdx < 0)
         return;
-    workspaceSplitConfig.leftMatrixStartIndex = workspaceSplitLoopIdx * gmmSituQuantBaseParams->mLimit;
+    const int64_t splitRows = workspaceSplitConfig.notLastTaskSize;
+    workspaceSplitConfig.leftMatrixStartIndex = workspaceSplitLoopIdx * splitRows;
     workspaceSplitConfig.rightMatrixExpertStartIndex = workspaceSplitConfig.rightMatrixExpertNextStartIndex;
     workspaceSplitConfig.rightMatrixExpertEndIndex = workspaceSplitConfig.rightMatrixExpertStartIndex;
     // 计算右专家矩阵的终止索引(rightMatrixExpertEndIndex) 和下一次的起始索引(rightMatrixExpertNextStartIndex)
@@ -235,14 +399,13 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::UpdateWorkSpaceSpli
             }
             nextTaskNum = nextTaskNumTmp - workspaceSplitConfig.leftMatrixStartIndex;
         }
-        if (curTaskNum > gmmSituQuantBaseParams->mLimit) {
+        if (curTaskNum > splitRows) {
             workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex;
             break;
-        } else if (curTaskNum == gmmSituQuantBaseParams->mLimit &&
-                   nextTaskNum > gmmSituQuantBaseParams->mLimit) {
+        } else if (curTaskNum == splitRows && nextTaskNum > splitRows) {
             workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex + 1;
             break;
-        } else if (nextTaskNum > gmmSituQuantBaseParams->mLimit) {
+        } else if (nextTaskNum > splitRows) {
             workspaceSplitConfig.rightMatrixExpertEndIndex++;
             workspaceSplitConfig.rightMatrixExpertNextStartIndex = workspaceSplitConfig.rightMatrixExpertEndIndex;
             break;

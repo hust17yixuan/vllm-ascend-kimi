@@ -32,6 +32,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
     COMPRESSED_TENSORS_METHOD,
     dispose_tensor,
@@ -40,6 +41,8 @@ from vllm_ascend.utils import (
 
 from ..base import AscendMoEScheme, QuantType
 from ..registry import register_scheme
+
+ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -464,22 +467,25 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     ):
         """GMM1 + SiTU + per-token 量化的融合入口（A8W4 MSD，ND / NZ 两种权重排布）。
 
-        权重、scale、补偿矩阵按「堆叠单张量」还是「逐专家列表」自动选 aclnn 形态：逐专家
-        元素的维数是 2（ND ``[K, N/8]``）/ 4（NZ ``[N/64, K/16, 16, 8]``），堆叠形态各多
-        一个 E 维。补偿矩阵直接复用加载时算好的 ``w13_scale_bias``（``8*Σw``），不重算。
+        ND/NZ 入口由 NPU 存储格式决定，堆叠和逐专家列表由权重维数区分。
+        补偿矩阵直接复用加载时算好的 ``w13_scale_bias``（``8*Σw``）。
 
         返回 ``(y, y_scale)``：``y`` 是 int8 ``[M, N/2]``，``y_scale`` 是 fp32 ``[M]``。
         """
         weights = weight if isinstance(weight, (list, tuple)) else [weight]
         scales = weight_scale if isinstance(weight_scale, (list, tuple)) else [weight_scale]
         assists = weight_assist_matrix if isinstance(weight_assist_matrix, (list, tuple)) else [weight_assist_matrix]
-        nz = weights[0].dim() in (4, 5)
+        weight_dim = weights[0].dim()
+        if weight_dim not in (2, 3):
+            raise ValueError(f"SiTU fusion expects 2-D per-expert or 3-D stacked weights, got {weight_dim}-D")
+        weight_format = int(torch_npu.get_npu_format(weights[0]))
+        nz = weight_format in (ACL_FORMAT_FRACTAL_NZ, ACL_FORMAT_FRACTAL_NZ_C0_16)
         op = (
             torch.ops._C_ascend.grouped_matmul_situ_quant_weight_nz
             if nz
             else torch.ops._C_ascend.grouped_matmul_situ_quant
         )
-        if weights[0].dim() in (3, 5):
+        if weight_dim == 3:
             # 堆叠形态：E 维在张量自身，走单张量入口；逐专家形态才走 .list 入口。
             weights, scales, assists = weights[0], scales[0], assists[0]
         else:

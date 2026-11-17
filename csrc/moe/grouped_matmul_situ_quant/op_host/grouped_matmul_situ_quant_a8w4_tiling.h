@@ -89,6 +89,8 @@ TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTilingData);
 // 备选分块（baseM/baseN 互换）的 Matmul tiling。kernel 按 live 行数在两者之间二选一，
 // 见 A8W4_BASEM_NZ_ALT 处的注释；不用备选时这里填与 mmTilingData 相同的内容。
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTilingDataAlt);
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTilingDataWide);
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTilingDataSingleToken);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(GroupedMatmulSituQuant, GMMSituQuantTilingData)
 
@@ -160,6 +162,8 @@ constexpr int64_t DOUBLE_ROW = 2;
 constexpr int64_t PERCHANNEL_WSCALE_DIM_LIMIT = 2;
 constexpr int64_t PERGROUP_WSCALE_DIM_LIMIT = 3;
 constexpr int64_t A8W4_MSD_TILING_KEY_MODE = 2;
+constexpr int64_t A8W4_MSD_DECODE_TILING_KEY = 3;
+constexpr int64_t A8W4_MSD_SINGLE_TOKEN_TILING_KEY = 4;
 constexpr int64_t COMMON_TILING_KEY_MODE = 0;
 // A8W4 的 Cube 分块。baseM * baseN 必须 <= 32768：L0C 只有 128KB，结果块按 fp32 存放，
 // 256x256 会让 MatmulApiTiling::GetTiling 直接失败。两者乘积保持不变，只在这条约束下换形状。
@@ -202,6 +206,20 @@ constexpr int64_t A8W4_BASEM_NZ_ALT = 128;
 constexpr int64_t A8W4_BASEN_NZ_ALT = 256;
 // 每专家平均行数 <= 该值时走备选分块；0 表示不启用（ND 档恒为 0）。
 constexpr int64_t A8W4_ALT_ROWS_PER_EXPERT_LIMIT = 32;
+constexpr int64_t A8W4_WIDE_TILE_KN = 7168;
+constexpr int64_t A8W4_WIDE_TILE_EXPERTS = 14;
+constexpr int64_t A8W4_BASEM_NZ_WIDE = 160;
+constexpr int64_t A8W4_BASEN_NZ_WIDE = 192;
+constexpr int64_t A8W4_SINGLE_TOKEN_MAX_CAPACITY = 7168;
+constexpr int64_t A8W4_SINGLE_TOKEN_BASE_M = 64;
+constexpr int64_t A8W4_SINGLE_TOKEN_BASE_N = 384;
+constexpr int64_t A8W4_SINGLE_TOKEN_BASE_K = 128;
+constexpr int64_t A8W4_SINGLE_TOKEN_K_STEPS = 8;
+constexpr int64_t A8W4_KIMI_ROUTED_K = 3584;
+constexpr int64_t A8W4_KIMI_ROUTED_N = 6144;
+constexpr int64_t A8W4_WIDE_TILE_EP32_EXPERTS = 28;
+constexpr int64_t A8W4_KIMI_EP128_EXPERTS = 7;
+constexpr int64_t A8W4_KIMI_EP128_WORKSPACE_ROWS = 640;
 constexpr int64_t SIZE_OF_HALF_2 = 2;
 
 // SiTU 属性默认值。与 dequant_situ_quant 的调用约定保持一致：

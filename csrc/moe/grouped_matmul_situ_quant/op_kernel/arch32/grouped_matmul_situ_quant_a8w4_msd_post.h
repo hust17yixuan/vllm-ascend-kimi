@@ -33,6 +33,8 @@ public:
                                 const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN,
                                 const GMMSituQuant* __restrict gmmSwigluIN);
 
+    __aicore__ inline void PrepareDecodeRow(VecConfig& row, float& inputScale, WorkSpaceSplitConfig& config, TPipe* pipe);
+    __aicore__ inline void FinishDecodeRow(VecConfig& row, float inputScale, WorkSpaceSplitConfig& config);
     __aicore__ inline void Process(WorkSpaceSplitConfig& workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                    TPipe* pipe);
 
@@ -249,9 +251,9 @@ __aicore__ inline void GMMA8W4PostProcess::Quant(uint32_t loopIdx, VecConfig& ve
     float quantScale = reduceResLocal.GetValue(0) / QUANT_SCALE_INT8;
     LocalTensor<float> quantScaleLocal = quantScaleOutQueue.DeQue<float>();
     quantScaleLocal.SetValue(loopIdx, quantScale);
-    quantScale = 1 / quantScale;
+    const float inverseScale = quantScale > 0.0f ? 1.0f / quantScale : 0.0f;
     GmmsqSetWaitFlag<HardEvent::S_V>();
-    Muls(_inMMLocal[preOffset], _inMMLocal[preOffset], quantScale, halfTokenLen);
+    Muls(_inMMLocal[preOffset], _inMMLocal[preOffset], inverseScale, halfTokenLen);
     PipeBarrier<PIPE_V>();
     LocalTensor<int8_t> quantLocal = quantOutQueue.DeQue<int8_t>();
     int32_t dstTempOffset = static_cast<int32_t>(preOffset / BISECT);
@@ -502,6 +504,51 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
         }
         GmmsqSetWaitFlag<HardEvent::MTE2_V>();
         weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
+    }
+}
+
+__aicore__ inline void GMMA8W4PostProcess::PrepareDecodeRow(
+    VecConfig& row, float& inputScale, WorkSpaceSplitConfig& config, TPipe* pipe)
+{
+    if ASCEND_IS_AIV {
+        if (blockIdx >= config.M) {
+            return;
+        }
+        UpdateVecConfig(blockIdx, row, config, 0, pipe);
+        row.innerLoopNum = 1;
+        inputScale = perTokenScaleGM.GetValue(row.startIdx);
+        mmOutQueue.EnQue(mmOutQueue.AllocTensor<half>());
+        quantScaleOutQueue.EnQue(quantScaleOutQueue.AllocTensor<float>());
+        quantOutQueue.EnQue(quantOutQueue.AllocTensor<int8_t>());
+        weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixInQueue.AllocTensor<float>());
+        PreLoadAuxiliaryMatrix(row);
+    }
+}
+
+__aicore__ inline void GMMA8W4PostProcess::FinishDecodeRow(VecConfig& row, float inputScale, WorkSpaceSplitConfig& config)
+{
+    if ASCEND_IS_AIV {
+        if (blockIdx >= config.M) {
+            return;
+        }
+        customDataCopyIn(0, mmOutGM1, row, config);
+        MergeAuxiliaryMatrix(0, row);
+        LocalTensor<float> mmLocal = mmOutQueue.DeQue<float>();
+        Muls(mmLocal, mmLocal, inputScale, gmmSituQuant->tokenLen);
+        PipeBarrier<PIPE_V>();
+        Situ(0, row);
+        Quant(0, row);
+        GmmsqSetWaitFlag<HardEvent::V_MTE3>();
+        customDataCopyOut(row, config);
+
+        auto aux = weightAuxiliaryMatrixInQueue.DeQue<float>();
+        auto mm = mmOutQueue.DeQue<half>();
+        auto scale = quantScaleOutQueue.DeQue<float>();
+        auto output = quantOutQueue.DeQue<int8_t>();
+        weightAuxiliaryMatrixInQueue.FreeTensor(aux);
+        mmOutQueue.FreeTensor(mm);
+        quantScaleOutQueue.FreeTensor(scale);
+        quantOutQueue.FreeTensor(output);
     }
 }
 

@@ -3,7 +3,7 @@
 """A2/A3 融合 GMM1+SiTU+量化入口的 CPU 路由测试。
 
 用 AST 把 ``AscendW4A8DynamicFusedMoEMethod._fused_gmm1_situ_quant`` 抠出来，放进只带
-``torch.ops`` 桩的 scope 里执行，断言它选中的是哪个 aclnn 入口、传进去的形态是否合规。
+``torch.ops`` 和 NPU 存储格式查询桩的 scope 里执行，断言 aclnn 入口和输入形态。
 不校验设备侧数学，也不需要 NPU / torch_npu：
 
     pytest tests/ut/quantization/methods/w4a8/test_w4a8_situ_route.py \
@@ -25,6 +25,9 @@ METHOD = "_fused_gmm1_situ_quant"
 
 ND_ENTRY = "grouped_matmul_situ_quant"
 NZ_ENTRY = "grouped_matmul_situ_quant_weight_nz"
+ND_FORMAT = 2
+NZ_FORMAT = 29
+NZ_C0_16_FORMAT = 50
 
 
 def _load_method(fake_torch):
@@ -32,7 +35,12 @@ def _load_method(fake_torch):
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == CLASS)
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == METHOD)
     method.decorator_list = []
-    scope = {"torch": fake_torch}
+    scope = {
+        "torch": fake_torch,
+        "torch_npu": SimpleNamespace(get_npu_format=lambda weight: getattr(weight, "npu_format", ND_FORMAT)),
+        "ACL_FORMAT_FRACTAL_NZ": NZ_FORMAT,
+        "ACL_FORMAT_FRACTAL_NZ_C0_16": NZ_C0_16_FORMAT,
+    }
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     module = ast.Module(body=[future, method], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), W4A8, "exec"), scope)
@@ -90,8 +98,10 @@ def test_stacked_nd_uses_plain_entry(entry):
     assert kwargs["linear_beta"] == 0.5
 
 
-def test_stacked_nz_uses_plain_nz_entry(entry):
-    weight = torch.zeros(2, 1, 4, 16, 8, dtype=torch.int32)  # [E, N/64, K/16, 16, 8]
+@pytest.mark.parametrize("npu_format", [NZ_FORMAT, NZ_C0_16_FORMAT])
+def test_stacked_nz_uses_plain_nz_entry(entry, npu_format):
+    weight = torch.zeros(2, 32, 8, dtype=torch.int32)  # NZ retains the logical [E, K, N/8] shape.
+    weight.npu_format = npu_format
     scale = torch.zeros(2, 64)
     assist = torch.zeros(2, 64)
 
@@ -138,7 +148,8 @@ def test_single_expert_nd_gets_expert_dim(entry):
 
 
 def test_single_expert_nz_gets_expert_dim(entry):
-    weight = [torch.zeros(1, 4, 16, 8, dtype=torch.int32)]
+    weight = [torch.zeros(32, 8, dtype=torch.int32)]
+    weight[0].npu_format = NZ_FORMAT
     scale = [torch.zeros(64)]
     assist = [torch.zeros(64)]
 
@@ -147,5 +158,16 @@ def test_single_expert_nz_gets_expert_dim(entry):
     entry.nz.list.assert_called_once()
     entry.nd.list.assert_not_called()
     kwargs = entry.nz.list.call_args.kwargs
-    assert kwargs["weight"][0].dim() == 5
-    assert kwargs["weight"][0].shape == (1, 1, 4, 16, 8)
+    assert kwargs["weight"][0].shape == (1, 32, 8)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 16, 8), (2, 1, 4, 16, 8)])
+def test_physical_nz_like_nd_shape_is_rejected(entry, shape):
+    weight = torch.zeros(shape, dtype=torch.int32)
+    scale = torch.zeros(64)
+    assist = torch.zeros(64)
+
+    with pytest.raises(ValueError, match="2-D per-expert or 3-D stacked weights"):
+        _invoke(entry.call, weight, scale, assist)
+
+    assert all(not op.called for op in (entry.nd, entry.nd.list, entry.nz, entry.nz.list))
