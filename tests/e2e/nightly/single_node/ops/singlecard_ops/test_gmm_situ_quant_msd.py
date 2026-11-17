@@ -277,6 +277,9 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
                 [0] * 13 + [1],
                 [0] * 14,
                 [0, 4, 0, 12] + [0] * 10,
+                [0] * 13 + [16],
+                [8] + [0] * 13,
+                [0] * 5 + [9] + [0] * 8,
                 [1] + [0] * 13,
             ],
             True,
@@ -288,6 +291,11 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
             64,
             [
                 [0, 0, 0, 1] + [0] * 10,
+                [16] + [0] * 13,
+                [0] * 13 + [15],
+                [0] * 13 + [17],
+                [0] * 13 + [32],
+                [0, 33] + [0] * 12,
                 [9] * 13 + [11],
                 [0] * 14,
                 [0] * 13 + [1],
@@ -330,6 +338,55 @@ def test_gmm_situ_quant_msd_graph_expert_boundaries(
         graph.replay()
         torch.npu.synchronize()
         _check(output, _reference(x_reference, x_scale, layer, counts, external_assist), capacity)
+
+
+@pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "counts"])
+def test_gmm_situ_mlp_graph_matches_existing_fusion(group_list_type):
+    experts, width, up_width, capacity = 7, 3584, 6144, 648
+    up = _layer(experts, width, up_width, True, 604, reference_k=64, stacked=True)
+    down = _layer(experts, up_width // 2, width, True, 605, reference_k=64, stacked=True)
+
+    def compensation(weights):
+        return torch.stack([8 * weight.sum(0) * scale for weight, scale in zip(weights[2], weights[3])]).npu()
+
+    up_compensation, down_compensation = compensation(up), compensation(down)
+    rng = torch.Generator().manual_seed(606)
+    x = torch.randint(-127, 128, (capacity, width), dtype=torch.int8, generator=rng).npu()
+    x_scale = (torch.rand(capacity, generator=rng) * 0.02 + 0.001).npu()
+    routes = [[16] + [0] * 6, [0] * 7, [0] * 6 + [1], [0, 3, 0, 8, 0, 5, 0], [93] * 6 + [83]]
+    groups = _groups(routes[0], torch.int64, group_list_type).npu()
+    op = torch.ops._C_ascend.grouped_matmul_situ_quant_mlp
+
+    def fused():
+        return op(
+            x, x_scale, groups, up[0], up[1], up_compensation, down[0], down[1].unsqueeze(1),
+            down_compensation, group_list_type, BETA, LINEAR_BETA,
+        )
+
+    fused()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = fused()
+    for counts in routes:
+        groups.copy_(_groups(counts, torch.int64, group_list_type))
+        graph.replay()
+        rows = sum(counts)
+        if rows:
+            q, scale = _call(x, x_scale, up, groups, group_list_type, True, up_compensation)
+            reference = torch_npu.npu_grouped_matmul(
+                x=[q],
+                weight=[down[0]],
+                scale=[down[1].unsqueeze(1)],
+                bias=[down_compensation],
+                per_token_scale=[scale],
+                split_item=2,
+                group_type=0,
+                group_list=_groups(counts, torch.int64, 1).npu(),
+                group_list_type=1,
+                output_dtype=torch.bfloat16,
+            )[0]
+            torch.testing.assert_close(output[:rows].cpu(), reference[:rows].cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("nz", [False, True])

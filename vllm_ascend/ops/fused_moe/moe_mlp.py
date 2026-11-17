@@ -19,6 +19,7 @@ import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -44,6 +45,12 @@ def apply_moe_mlp(
                 mlp_compute_input=mlp_compute_input,
                 quant_method=quant_method,
             )
+
+    fused_mlp = getattr(quant_method, "try_apply_fused_mlp", None)
+    if fused_mlp is not None and not get_ascend_config().multistream_overlap_shared_expert:
+        fused_output = fused_mlp(mlp_compute_input)
+        if fused_output is not None:
+            return fused_output, torch.npu.current_stream().record_event()
 
     if quant_method.supports_fused_activation(mlp_compute_input.activation):
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)

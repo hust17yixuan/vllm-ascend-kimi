@@ -79,10 +79,27 @@ public:
         : mm(matmul)
     {}
     __aicore__ inline void Init(const GMAddrParams gmAddrParams,
-                                const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN);
+                                const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN
+#ifdef GMM_SITU_QUANT_MLP
+                                , bool raw = false
+#endif
+                                );
+#ifdef GMM_SITU_QUANT_MLP
+    __aicore__ inline void SetPrepackedInput(GM_ADDR x, bool secondSlot = false)
+    {
+        if ASCEND_IS_AIC {
+            if (secondSlot) {
+                xGM2.SetGlobalBuffer((__gm__ int4b_t*)x);
+            } else {
+                xGM1.SetGlobalBuffer((__gm__ int4b_t*)x);
+            }
+        }
+    }
+#endif
     __aicore__ inline void Process(WorkSpaceSplitConfig& workspaceSplitConfig, int64_t workspaceSplitLoopIdx);
 
-    __aicore__ inline void ProcessSingleExpertToken(uint32_t expert, uint16_t packPairDone, uint16_t allPackDone);
+    __aicore__ inline void ProcessSingleExpertToken(uint32_t expert, uint16_t packPairDone, uint16_t allPackDone,
+                                                   uint32_t liveRows = 1);
 
 private:
     __aicore__ inline void WaitForPackedRows(uint16_t packPairDone, uint16_t allPackDone)
@@ -126,7 +143,11 @@ private:
 
 template <typename mmType>
 __aicore__ inline void GMMA8W4MidProcess<mmType>::Init(
-    const GMAddrParams gmAddrParams, const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN)
+    const GMAddrParams gmAddrParams, const GMMSituQuantBaseParams* __restrict gmmSituQuantBaseParamsIN
+#ifdef GMM_SITU_QUANT_MLP
+    , bool raw
+#endif
+    )
 {
     if ASCEND_IS_AIC {
         gmmSituQuantBaseParams = gmmSituQuantBaseParamsIN;
@@ -134,8 +155,15 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Init(
         xGM1.SetGlobalBuffer((__gm__ int4b_t*)gmAddrParams.workSpaceGM); // 从前处理中获得的结果
         xGM2.SetGlobalBuffer(
             (__gm__ int4b_t*)((__gm__ int8_t*)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset1));
+#ifdef GMM_SITU_QUANT_MLP
+        weightGM.SetGlobalBuffer(raw ? (__gm__ int4b_t*)gmAddrParams.weightGM
+                                     : GetTensorAddr<int4b_t>(0, gmAddrParams.weightGM));
+        weightScaleGM.SetGlobalBuffer(raw ? (__gm__ uint64_t*)gmAddrParams.weightScaleGM
+                                          : GetTensorAddr<uint64_t>(0, gmAddrParams.weightScaleGM));
+#else
         weightGM.SetGlobalBuffer(GetTensorAddr<int4b_t>(0, gmAddrParams.weightGM));
         weightScaleGM.SetGlobalBuffer(GetTensorAddr<uint64_t>(0, gmAddrParams.weightScaleGM));
+#endif
         groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM);
         mmOutGM1.SetGlobalBuffer(
             (__gm__ half*)((__gm__ int8_t*)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset2));
@@ -242,7 +270,7 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::Process(WorkSpaceSplitConfig& 
 
 template <typename mmType>
 __aicore__ inline void GMMA8W4MidProcess<mmType>::ProcessSingleExpertToken(
-    uint32_t expert, uint16_t packPairDone, uint16_t allPackDone)
+    uint32_t expert, uint16_t packPairDone, uint16_t allPackDone, uint32_t liveRows)
 {
     if ASCEND_IS_AIC {
         const uint32_t k = gmmSituQuantBaseParams->K;
@@ -259,12 +287,13 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::ProcessSingleExpertToken(
             packedInput = xGM1[DOUBLE_ROW * static_cast<uint64_t>(coreIdx) * k];
         }
         const uint64_t scaleOffset = static_cast<uint64_t>(expert) * n;
-        mm.SetOrgShape(DOUBLE_ROW, n, k);
+        const uint32_t packedRows = DOUBLE_ROW * liveRows;
+        mm.SetOrgShape(packedRows, n, k);
         bool packedInputReady = false;
         for (uint32_t tile = coreIdx; tile < tiles; tile += gmmSituQuantBaseParams->coreNum) {
             const uint32_t column = tile * tileN;
             const uint32_t columns = n - column < tileN ? n - column : tileN;
-            mm.SetSingleShape(DOUBLE_ROW, columns, k);
+            mm.SetSingleShape(packedRows, columns, k);
             mm.SetTensorA(packedInput);
             mm.SetTensorB(weightGM[(scaleOffset + column) * k]);
             mm.SetQuantVector(weightScaleGM[scaleOffset + column]);
