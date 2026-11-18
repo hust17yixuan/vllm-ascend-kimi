@@ -15,6 +15,11 @@ add_ops_compile_options(
     OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations
 )
 
+add_ops_tiling_keys(
+    OP_NAME GroupedMatmulSituQuantMlp
+    TILING_KEYS 0 1
+)
+
 if(NOT BUILD_OPS_RTY_KERNEL)
     add_modules_sources(OPTYPE grouped_matmul_situ_quant_mlp ACLNNTYPE aclnn)
 endif()

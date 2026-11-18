@@ -24,6 +24,7 @@ constexpr int64_t EXPERT_SLOT_ROWS = 640;
 constexpr int64_t CUBE_OUTPUT_BYTES_PER_ROW = 4;
 constexpr int64_t SYSTEM_WORKSPACE_BYTES = 16 * 1024 * 1024;
 constexpr uint64_t MLP_TILING_KEY = 0;
+constexpr uint64_t MLP_COMPACT_DECODE_TILING_KEY = 1;
 
 struct CubeTile {
     int64_t m;
@@ -196,18 +197,31 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     const int64_t cBytes = slots * slotRows * upWidth * CUBE_OUTPUT_BYTES_PER_ROW;
     const int64_t packedBytes = capacity * activationWidth;
     const int64_t scaleBytes = capacity * sizeof(float);
+    const CubeTile singleTokenTile{
+        A8W4_SINGLE_TOKEN_BASE_M,
+        report ? A8W4_SINGLE_TOKEN_BASE_N : A8W4_KIMI_SINGLE_TOKEN_BASE_N,
+        A8W4_SINGLE_TOKEN_BASE_K,
+        A8W4_SINGLE_TOKEN_K_STEPS
+    };
 
     GroupedMatmulSituQuantMlpTilingData data;
     if (!BuildCube(platform, data.upDefault, {256, 128, 256, 4}, capacity, width, upWidth) ||
         !BuildCube(platform, data.upDecode, {128, 256, 256, 4}, capacity, width, upWidth) ||
-        !BuildCube(platform, data.upSingleToken, {64, 384, 128, 8}, capacity, width, upWidth) ||
+        !BuildCube(platform, data.upSingleToken, singleTokenTile, capacity, width, upWidth) ||
         !BuildCube(platform, data.downCube, report ? CubeTile{64, 384, 128, 8} : CubeTile{128, 256, 256, 4},
-                   capacity, activationWidth, width)) {
+                   capacity, activationWidth, width) ||
+        !BuildCube(platform, data.downSingleToken, singleTokenTile, capacity, activationWidth, width) ||
+        !BuildCube(platform, data.downPrefill, {256, 128, 256, 4}, capacity, activationWidth, width)) {
         return ge::GRAPH_FAILED;
     }
     FillParams(data.upParams, cores, experts, capacity, width, upWidth, slotRows, *groupType, aBytes, cBytes);
-    FillParams(data.downParams, cores, experts, capacity, activationWidth, width, slotRows,
-               *groupType, aBytes, cBytes);
+    // Down projection reads the packed activation outside this scratch region.
+    // Its partial results can reuse both the upstream input and partial buffers.
+    const int64_t downPartialBytes = aBytes + cBytes;
+    const int64_t downSlotRows = std::min(capacity, downPartialBytes / slots /
+        (width * CUBE_OUTPUT_BYTES_PER_ROW));
+    FillParams(data.downParams, cores, experts, capacity, activationWidth, width, downSlotRows,
+               *groupType, 0, downPartialBytes);
     data.upVector.set_tokenLen(upWidth);
     data.upVector.set_groupListLen(experts);
     data.upVector.set_maxProcessRowNum(upRows);
@@ -216,7 +230,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     data.upVector.set_activateLeft(1);
     data.downVector.set_tokenLen(width);
     data.downVector.set_groupListLen(experts);
-    data.downVector.set_maxProcessRowNum(std::min(upRows, downRows));
+    data.downVector.set_maxProcessRowNum(downRows);
 
     auto* workspace = context->GetWorkspaceSizes(1);
     auto* raw = context->GetRawTilingData();
@@ -226,7 +240,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     workspace[0] = SYSTEM_WORKSPACE_BYTES + aBytes + cBytes + packedBytes + scaleBytes;
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    context->SetTilingKey(MLP_TILING_KEY);
+    context->SetTilingKey(routed && slots == 1 ? MLP_COMPACT_DECODE_TILING_KEY : MLP_TILING_KEY);
     context->SetBlockDim(cores);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;

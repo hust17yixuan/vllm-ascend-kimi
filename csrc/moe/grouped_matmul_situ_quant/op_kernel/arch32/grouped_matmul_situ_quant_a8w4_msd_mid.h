@@ -350,7 +350,18 @@ __aicore__ inline void GMMA8W4MidProcess<mmType>::MMCompute(uint32_t groupIdx, M
                 weightSlice = weightGM[weightOffset + loopK * quantGroupSize * gmmSituQuantBaseParams->N];
             }
         }
-        if (mnConfig.blockDimM == 1) {
+        bool bypassWeightCache = mnConfig.blockDimM == 1;
+#ifdef GMM_SITU_QUANT_MLP
+        constexpr uint32_t ROUTED_EXPERTS = 7;
+        constexpr int64_t ROUTED_UP_WIDTH = 6144;
+        constexpr int64_t SINGLE_ROW_DECODE_LIMIT = 16;
+        constexpr int64_t ROUTED_CACHE_ROW_LIMIT = 128;
+        if (gmmSituQuantBaseParams->groupNum == ROUTED_EXPERTS && gmmSituQuantBaseParams->N == ROUTED_UP_WIDTH &&
+            workspaceSplitConfig.M > SINGLE_ROW_DECODE_LIMIT && workspaceSplitConfig.M <= ROUTED_CACHE_ROW_LIMIT) {
+            bypassWeightCache = false;
+        }
+#endif
+        if (bypassWeightCache) {
             weightSlice.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
         mm.SetTensorB(weightSlice);

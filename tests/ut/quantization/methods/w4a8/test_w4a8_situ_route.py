@@ -178,11 +178,14 @@ def test_physical_nz_like_nd_shape_is_rejected(entry, shape):
     "expert_list,lora,weight_format,experts,width,up_width,capacity",
     [
         (False, None, 29, 7, 3584, 6144, 2048),
+        (False, None, 29, 7, 3584, 6144, 7168),
         (False, None, 29, 14, 7168, 7168, 128),
         (True, None, 29, 7, 3584, 6144, 16),
         (False, object(), 29, 7, 3584, 6144, 16),
         (False, None, 2, 7, 3584, 6144, 16),
         (False, None, 29, 7, 3584, 6144, 2049),
+        (False, None, 29, 7, 3584, 6144, 7169),
+        (False, None, 29, 7, 3584, 6144, 32768),
         (False, None, 29, 14, 7168, 7168, 129),
     ],
 )
@@ -199,7 +202,7 @@ def test_fused_mlp_uses_stacked_nz_weights(expert_list, lora, weight_format, exp
         "try_apply_fused_mlp",
         MoEActivation=SimpleNamespace(SITU="situ"),
         SITU_MLP_SHAPES={(7, 3584): 6144, (14, 7168): 7168},
-        SITU_MLP_CAPACITY_LIMITS={7: 2048, 14: 128},
+        SITU_MLP_CAPACITY_LIMITS={7: 7168, 14: 128},
         dispose_tensor=dispose,
     )
     x = torch.empty((capacity, width), dtype=torch.int8, device="meta")
@@ -234,7 +237,7 @@ def test_fused_mlp_uses_stacked_nz_weights(expert_list, lora, weight_format, exp
         _quant_hidden_states=Mock(return_value=(x, x_scale)),
     )
     result = method(scheme, inputs)
-    capacity_limit = 2048 if experts == 7 else 128
+    capacity_limit = 7168 if experts == 7 else 128
     if expert_list or lora is not None or weight_format != NZ_FORMAT or capacity > capacity_limit:
         assert result is None
         op.assert_not_called()

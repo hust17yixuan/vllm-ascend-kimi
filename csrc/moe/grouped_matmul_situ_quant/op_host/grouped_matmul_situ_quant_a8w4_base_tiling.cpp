@@ -558,11 +558,14 @@ ge::graphStatus GroupedMatmulSituQuantBaseTiling::DoOpTiling()
         tilingData_.mmTilingDataWide.set_baseM(0);
     }
 
-    // On the report shape, 384 columns cover N=7168 in 19 tiles on a 20-Cube grid.
-    const bool singleTokenProfile = isA8W4MSD_ && isNz_ && matchesSquareProfile && isSingleTensor_ == 1 &&
+    // Both profiles fit their N tiles in one wave on a 20-Cube grid.
+    const bool matchesEp128Profile = matchesKimiRoutedWidth && groupNum_ == A8W4_KIMI_EP128_EXPERTS;
+    const bool singleTokenProfile = isA8W4MSD_ && isNz_ && (matchesSquareProfile || matchesEp128Profile) &&
+        isSingleTensor_ == 1 &&
         quantGroupNum_ == 1 && assistRowsPerExpert_ == 0 && m_ <= A8W4_SINGLE_TOKEN_MAX_CAPACITY;
+    const int64_t singleTokenBaseN = matchesSquareProfile ? A8W4_SINGLE_TOKEN_BASE_N : A8W4_KIMI_SINGLE_TOKEN_BASE_N;
     if (!singleTokenProfile ||
-        !genMmTiling(tilingData_.mmTilingDataSingleToken, A8W4_SINGLE_TOKEN_BASE_M, A8W4_SINGLE_TOKEN_BASE_N,
+        !genMmTiling(tilingData_.mmTilingDataSingleToken, A8W4_SINGLE_TOKEN_BASE_M, singleTokenBaseN,
                      A8W4_SINGLE_TOKEN_BASE_K, A8W4_SINGLE_TOKEN_K_STEPS)) {
         tilingData_.mmTilingDataSingleToken.set_baseM(0);
     }

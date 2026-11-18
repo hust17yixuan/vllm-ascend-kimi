@@ -146,7 +146,7 @@ def _call(x, x_scale, layer, group_list, group_list_type, nz=False, weight_assis
 
 def _groups(counts, dtype, group_list_type):
     groups = torch.tensor(counts, dtype=dtype)
-    return groups.cumsum(0) if group_list_type == 0 else groups
+    return groups.cumsum(0, dtype=dtype) if group_list_type == 0 else groups
 
 
 @pytest.mark.parametrize("capacity", [0, 8])
@@ -201,9 +201,8 @@ def test_gmm_situ_quant_msd_eager(nz, experts, k, n, group_list_type):
     _check(output, _reference(x, x_scale, layer, counts), capacity)
 
 
-@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
 @pytest.mark.parametrize("group_list_type", [0, 1])
-def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
+def test_gmm_situ_quant_msd_graph_dynamic_groups(group_list_type):
     # Distinct shapes, expert counts and layouts share one capture. Each call
     # must retain its own scratch storage and device-side routing metadata.
     cases = []
@@ -212,7 +211,7 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
         x = torch.randint(-32, 32, (8, k), generator=generator, dtype=torch.int8)
         x_scale = torch.rand(8, generator=generator) * 0.01 + 0.001
         layer = _layer(experts, k, n, nz, 201 + index)
-        groups = _groups([1] * experts, dtype, group_list_type).npu()
+        groups = _groups([1] * experts, torch.int64, group_list_type).npu()
         cases.append((x, x_scale, layer, x.npu(), x_scale.npu(), groups, nz))
     for _, _, layer, x_device, scale_device, groups, nz in cases:
         _call(x_device, scale_device, layer, groups, group_list_type, nz)
@@ -222,7 +221,7 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
         outputs = [_call(xd, sd, layer, groups, group_list_type, nz) for _, _, layer, xd, sd, groups, nz in cases]
     for routes in [([3, 0], [0, 2, 3]), ([0, 4], [2, 0, 1]), ([0, 0], [0, 0, 0]), ([1, 2], [1, 2, 1])]:
         for case, counts in zip(cases, routes):
-            case[-2].copy_(_groups(counts, dtype, group_list_type))
+            case[-2].copy_(_groups(counts, torch.int64, group_list_type))
         graph.replay()
         torch.npu.synchronize()
         for output, (x, x_scale, layer, *_), counts in zip(outputs, cases, routes):
@@ -230,11 +229,24 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
 
 
 @pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "counts"])
+def test_gmm_situ_quant_msd_requires_int64_groups(group_list_type):
+    layer = _layer(2, 320, 768, False, 201)
+    x = torch.ones((2, 320), dtype=torch.int8, device="npu")
+    x_scale = torch.ones(2, dtype=torch.float32, device="npu")
+    groups = _groups([1, 1], torch.int32, group_list_type).npu()
+    with pytest.raises(RuntimeError, match="groupList must be int64"):
+        _call(x, x_scale, layer, groups, group_list_type)
+
+
+@pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "counts"])
 @pytest.mark.parametrize(
     "k,n,capacity,reference_k,routes,external_assist",
     [
         (
-            7168, 7168, 1024, 256,
+            7168,
+            7168,
+            1024,
+            256,
             [
                 [67] * 11 + [66] * 3,  # 935 rows and an eligible expert boundary.
                 [70] * 12 + [0, 97],  # 937 rows and a zero-sized expert.
@@ -244,7 +256,10 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
             False,
         ),
         (
-            3584, 6144, 1280, 64,
+            3584,
+            6144,
+            1280,
+            64,
             [
                 [0, 43, 113, 0, 149, 160, 175],  # Exactly fills one 640-row slot.
                 [641] + [0] * 6,  # One expert spans both slots.
@@ -253,6 +268,40 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
                 [0] * 7,
             ],
             False,
+        ),
+        (
+            3584,
+            6144,
+            7168,
+            64,
+            [
+                [0, 0, 0, 1, 0, 0, 0],
+                [0] * 7,
+                [0] * 6 + [16],
+                [2, 2, 2, 2, 2, 3, 3],
+                [32] + [0] * 6,
+                [0, 33] + [0] * 5,
+                [171, 171, 170] + [0] * 4,
+                [91] * 6 + [94],
+                [0] * 6 + [641],
+                [0] * 7,
+                [1] + [0] * 6,
+            ],
+            True,
+        ),
+        (
+            3584,
+            6144,
+            16,
+            64,
+            [
+                [0] * 6 + [1],
+                [0] * 7,
+                [16] + [0] * 6,
+                [0, 3, 0, 8, 0, 5, 0],
+                [0] * 6 + [16],
+            ],
+            True,
         ),
         (
             3584,
@@ -306,6 +355,8 @@ def test_gmm_situ_quant_msd_graph_dynamic_groups(dtype, group_list_type):
     ids=[
         "e14-boundary",
         "e7-compact-workspace",
+        "e7-wide-decode-external-assist",
+        "e7-tiny-decode-external-assist",
         "e7-decode-external-assist",
         "e14-single-token-shared-pack",
         "e14-single-token-local-pack",
@@ -341,8 +392,9 @@ def test_gmm_situ_quant_msd_graph_expert_boundaries(
 
 
 @pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "counts"])
-def test_gmm_situ_mlp_graph_matches_existing_fusion(group_list_type):
-    experts, width, up_width, capacity = 7, 3584, 6144, 648
+@pytest.mark.parametrize("capacity", [16, 640, 641, 2048, 7168])
+def test_gmm_situ_mlp_graph_matches_existing_fusion(group_list_type, capacity):
+    experts, width, up_width = 7, 3584, 6144
     up = _layer(experts, width, up_width, True, 604, reference_k=64, stacked=True)
     down = _layer(experts, up_width // 2, width, True, 605, reference_k=64, stacked=True)
 
@@ -353,14 +405,38 @@ def test_gmm_situ_mlp_graph_matches_existing_fusion(group_list_type):
     rng = torch.Generator().manual_seed(606)
     x = torch.randint(-127, 128, (capacity, width), dtype=torch.int8, generator=rng).npu()
     x_scale = (torch.rand(capacity, generator=rng) * 0.02 + 0.001).npu()
-    routes = [[16] + [0] * 6, [0] * 7, [0] * 6 + [1], [0, 3, 0, 8, 0, 5, 0], [93] * 6 + [83]]
+    routes = [[16] + [0] * 6, [0] * 7, [0] * 6 + [1], [0, 3, 0, 8, 0, 5, 0]]
+    routes.extend([[0] * 6 + [2], [0, 0, 8, 0, 0, 0, 0], [0] * 6 + [16]])
+    if capacity >= 17:
+        routes.append([0] * 6 + [17])
+    if capacity >= 128:
+        routes.extend([[0, 8, 0, 9, 0, 0, 0], [18] * 6 + [20], [0] * 6 + [128]])
+    if capacity >= 129:
+        routes.extend([[18] * 6 + [21], [93] * 6 + [83]])
+    if 640 <= capacity <= 641:
+        routes.extend([[0] * 6 + [rows] for rows in range(639, capacity + 1)])
+        routes.append([0] * 6 + [8])
+    if capacity >= 7168:
+        # Cross the reused down-projection workspace slot and prefill-tile boundaries.
+        routes.extend([[0] * 6 + [rows] for rows in (1256, 1257, 1258, 2049)])
+        routes.extend([[293] * 6 + [290], [585] * 6 + [586], [1024] * 7, [0] * 7, [1] + [0] * 6])
     groups = _groups(routes[0], torch.int64, group_list_type).npu()
     op = torch.ops._C_ascend.grouped_matmul_situ_quant_mlp
 
     def fused():
         return op(
-            x, x_scale, groups, up[0], up[1], up_compensation, down[0], down[1].unsqueeze(1),
-            down_compensation, group_list_type, BETA, LINEAR_BETA,
+            x,
+            x_scale,
+            groups,
+            up[0],
+            up[1],
+            up_compensation,
+            down[0],
+            down[1].unsqueeze(1),
+            down_compensation,
+            group_list_type,
+            BETA,
+            LINEAR_BETA,
         )
 
     fused()

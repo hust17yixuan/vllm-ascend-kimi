@@ -6,7 +6,7 @@ namespace situ_quant {
 
 constexpr int64_t INT4_PER_INT32 = 8;
 
-// 1 个 int32 编码 8 个 int4：末维放大 8 倍即可得到逻辑 INT4 形状，数据指针与 stride 都不用动。
+// 1 个 int32 编码 8 个 int4：转换逻辑形状和以元素计的视图偏移，保持存储地址不变。
 inline void UnpackInt32ToInt4(const aclTensor *tensor)
 {
     if (tensor == nullptr || tensor->GetDataType() != op::DataType::DT_INT32) {
@@ -20,6 +20,7 @@ inline void UnpackInt32ToInt4(const aclTensor *tensor)
     }
     viewShape[viewDimNum - 1] = viewShape.GetDim(viewDimNum - 1) * INT4_PER_INT32;
     tensorS4->SetViewShape(viewShape);
+    tensorS4->SetViewOffset(tensorS4->GetViewOffset() * INT4_PER_INT32);
     tensorS4->SetDataType(op::DataType::DT_INT4);
     if (tensorS4->GetStorageFormat() == op::Format::FORMAT_FRACTAL_NZ) {
         op::Shape storageShape = tensorS4->GetStorageShape();

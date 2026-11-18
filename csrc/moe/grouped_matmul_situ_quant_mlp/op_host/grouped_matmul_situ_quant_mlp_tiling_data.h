@@ -13,6 +13,8 @@ TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, upDefault)
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, upDecode)
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, upSingleToken)
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, downCube)
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, downSingleToken)
+TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, downPrefill)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(GroupedMatmulSituQuantMlp, GroupedMatmulSituQuantMlpTilingData)
 

@@ -19,6 +19,9 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant_mlp(
     GM_ADDR downWeight, GM_ADDR downScale, GM_ADDR downCompensation, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    if (!TILING_KEY_IS(0) && !TILING_KEY_IS(1)) {
+        return;
+    }
     GET_TILING_DATA(tilingData, tiling);
     auto upParams = tilingData.upParams;
     auto downParams = tilingData.downParams;
@@ -41,14 +44,22 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant_mlp(
         return;
     }
 
-    constexpr int64_t REPORT_EXPERTS = 14;
+    constexpr int64_t KIMI_ROUTED_EXPERTS = 7;
     constexpr int64_t DECODE_ROWS_PER_EXPERT = 32;
-    const bool singleTokenReport = rows == 1 && upParams.groupNum == REPORT_EXPERTS;
+    constexpr int64_t PACKED_DECODE_ROWS = 16;
+    constexpr int64_t PREFILL_ROW_THRESHOLD = 2048;
+    const bool singleToken = rows == 1;
+    const bool routed = upParams.groupNum == KIMI_ROUTED_EXPERTS;
+    const bool decode = rows <= DECODE_ROWS_PER_EXPERT * upParams.groupNum;
+    int32_t smallExpert = -1;
+    if (TILING_KEY_IS(1) && rows > 1 && rows <= PACKED_DECODE_ROWS) {
+        smallExpert = up.FindSmallSingleExpert();
+    }
     if ASCEND_IS_AIC {
         const auto* tile = &tilingData.upDefault;
-        if (singleTokenReport) {
+        if (singleToken || smallExpert >= 0) {
             tile = &tilingData.upSingleToken;
-        } else if (rows <= DECODE_ROWS_PER_EXPERT * upParams.groupNum) {
+        } else if (decode) {
             tile = &tilingData.upDecode;
         }
         upParams.baseM = tile->baseM;
@@ -56,7 +67,9 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant_mlp(
         mm.SetSubBlockIdx(0);
         mm.Init(tile);
     }
-    if (singleTokenReport) {
+    if (smallExpert >= 0) {
+        up.ProcessSmallSingleExpert(smallExpert, true);
+    } else if (singleToken) {
         up.ProcessSingleToken(true);
     } else {
         up.ProcessDecode(true);
@@ -66,10 +79,16 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant_mlp(
     down.Init(packed, downWeight, downScale, activationScale, downCompensation, groupList, y, nullptr, scratch, rows);
     if ASCEND_IS_AIC {
         mm.End();
-        downParams.baseM = tilingData.downCube.baseM;
-        downParams.baseN = tilingData.downCube.baseN;
+        const auto* downTile = &tilingData.downCube;
+        if (singleToken && routed) {
+            downTile = &tilingData.downSingleToken;
+        } else if (routed && rows > PREFILL_ROW_THRESHOLD) {
+            downTile = &tilingData.downPrefill;
+        }
+        downParams.baseM = downTile->baseM;
+        downParams.baseN = downTile->baseN;
         mm.SetSubBlockIdx(0);
-        mm.Init(&tilingData.downCube);
+        mm.Init(downTile);
     }
     // The packed activation and scales must be visible before Cube reads them.
     SyncAll<false>();

@@ -100,7 +100,11 @@ public:
 #endif
     );
     __aicore__ inline int32_t FindSmallSingleExpert() const;
-    __aicore__ inline void ProcessSmallSingleExpert(uint32_t expert);
+    __aicore__ inline void ProcessSmallSingleExpert(uint32_t expert
+#ifdef GMM_SITU_QUANT_MLP
+                                                   , bool emitPacked
+#endif
+    );
 };
 
 template <class mmType>
@@ -282,7 +286,11 @@ __aicore__ inline int32_t GMMSituQuantPipelineSchedule<mmType>::FindSmallSingleE
 }
 
 template <class mmType>
-__aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessSmallSingleExpert(uint32_t expert)
+__aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessSmallSingleExpert(uint32_t expert
+#ifdef GMM_SITU_QUANT_MLP
+                                                                                    , bool emitPacked
+#endif
+)
 {
     constexpr uint16_t PACK_PAIR_DONE = 5;
     constexpr uint16_t ALL_PACK_DONE = 6;
@@ -295,23 +303,36 @@ __aicore__ inline void GMMSituQuantPipelineSchedule<mmType>::ProcessSmallSingleE
     workspaceSplitConfig.notLastTaskSize = rows;
     workspaceSplitConfig.isLastLoop = true;
     preProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
+#ifdef GMM_SITU_QUANT_MLP
+    midProcess.Init(gmAddrParams, gmmSituQuantBaseParams, emitPacked);
+    postProcess.Init(gmAddrParams, gmmSituQuantBaseParams, gmmSituQuant, emitPacked);
+#else
     midProcess.Init(gmAddrParams, gmmSituQuantBaseParams);
     postProcess.Init(gmAddrParams, gmmSituQuantBaseParams, gmmSituQuant);
+#endif
     if ASCEND_IS_AIV {
         preProcess.PackDecodeRow(rows, pipe);
         CrossCoreSetFlag<2, PIPE_MTE3>(PACK_PAIR_DONE);
-        // Only pairs that own output rows need the final Cube notification.
-        if (GetBlockIdx() >= rowPairs * VECTORS_PER_CUBE) {
-            pipe->Destroy();
-            return;
+        if (GetBlockIdx() < rowPairs * VECTORS_PER_CUBE) {
+            pipe->Reset();
+            VecConfig row;
+            float inputScale = 0;
+            postProcess.PrepareDecodeRow(row, inputScale, workspaceSplitConfig, pipe);
+            CrossCoreWaitFlag(MATMUL_PAIR_DONE);
+#ifdef GMM_SITU_QUANT_MLP
+            postProcess.FinishDecodeRow(row, inputScale, workspaceSplitConfig, emitPacked);
+#else
+            postProcess.FinishDecodeRow(row, inputScale, workspaceSplitConfig);
+#endif
         }
-        pipe->Reset();
-        VecConfig row;
-        float inputScale = 0;
-        postProcess.PrepareDecodeRow(row, inputScale, workspaceSplitConfig, pipe);
-        CrossCoreWaitFlag(MATMUL_PAIR_DONE);
-        postProcess.FinishDecodeRow(row, inputScale, workspaceSplitConfig);
-        pipe->Destroy();
+#ifdef GMM_SITU_QUANT_MLP
+        if (emitPacked) {
+            pipe->Reset();
+        } else
+#endif
+        {
+            pipe->Destroy();
+        }
     }
     if ASCEND_IS_AIC {
         midProcess.ProcessSingleExpertToken(expert, PACK_PAIR_DONE, ALL_PACK_DONE, rows);

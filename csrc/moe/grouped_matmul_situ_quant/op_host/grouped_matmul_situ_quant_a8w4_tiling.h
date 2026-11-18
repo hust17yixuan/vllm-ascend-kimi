@@ -217,6 +217,7 @@ constexpr int64_t A8W4_SINGLE_TOKEN_BASE_K = 128;
 constexpr int64_t A8W4_SINGLE_TOKEN_K_STEPS = 8;
 constexpr int64_t A8W4_KIMI_ROUTED_K = 3584;
 constexpr int64_t A8W4_KIMI_ROUTED_N = 6144;
+constexpr int64_t A8W4_KIMI_SINGLE_TOKEN_BASE_N = 320;
 constexpr int64_t A8W4_WIDE_TILE_EP32_EXPERTS = 28;
 constexpr int64_t A8W4_KIMI_EP128_EXPERTS = 7;
 constexpr int64_t A8W4_KIMI_EP128_WORKSPACE_ROWS = 640;

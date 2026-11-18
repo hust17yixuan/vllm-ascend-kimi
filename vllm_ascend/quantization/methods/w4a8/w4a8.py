@@ -46,7 +46,7 @@ ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 SITU_MLP_SHAPES = {(7, 3584): 6144, (14, 7168): 7168}
 # Route by graph capacity; the live count can change on replay. E14 large batches
 # benefit from the wider tiles and split-band overlap in the existing fusion.
-SITU_MLP_CAPACITY_LIMITS = {7: 2048, 14: 128}
+SITU_MLP_CAPACITY_LIMITS = {7: 7168, 14: 128}
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")

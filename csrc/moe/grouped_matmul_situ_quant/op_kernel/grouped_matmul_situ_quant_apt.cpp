@@ -29,6 +29,8 @@ using namespace GroupedMatmulDequantSituQuant;
 #if defined(GMM_SITU_QUANT_A8W4_MSD)
 // The report shape uses 18 full 384-column tiles plus a 256-column tail.
 constexpr uint32_t STATIC_EXPERT_ROWS = 16;
+constexpr uint32_t STATIC_EXPERT_K = 7168;
+constexpr uint32_t KIMI_ROUTED_EXPERTS = 7;
 constexpr uint32_t STATIC_EXPERT_FULL_TILE_COLUMNS = 384;
 constexpr uint32_t STATIC_EXPERT_TAIL_COLUMNS = 256;
 constexpr uint32_t STATIC_EXPERT_TAIL_CORE = 18;
@@ -46,7 +48,7 @@ struct SingleExpertStaticMatmul {
     {
         constexpr int32_t BASE_M = 64;
         constexpr int32_t BASE_K = 128;
-        constexpr int32_t FULL_K = 7168;
+        constexpr int32_t FULL_K = STATIC_EXPERT_K;
         constexpr int32_t PANEL_K = 1024;
 
         auto config = CUSTOM_CFG_MDL;
@@ -129,7 +131,8 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant(GM_ADDR x, GM_AD
             if (expert >= 0) {
                 if ASCEND_IS_AIC {
                     GET_TILING_DATA_MEMBER(GMMSituQuantTilingData, mmTilingDataSingleToken, smallRowsTiling, tiling);
-                    if (op.GetLiveRows() == STATIC_EXPERT_ROWS && GetBlockNum() > STATIC_EXPERT_TAIL_CORE) {
+                    if (baseParams.K == STATIC_EXPERT_K && op.GetLiveRows() == STATIC_EXPERT_ROWS &&
+                        GetBlockNum() > STATIC_EXPERT_TAIL_CORE) {
                         if (GetBlockIdx() == STATIC_EXPERT_TAIL_CORE) {
                             RunStaticSingleExpert<STATIC_EXPERT_TAIL_COLUMNS>(x, xScale, weight, weightScale, groupList,
                                 weightAssistanceMatrix, y, yScale, userWorkspace, tPipe, baseParams,
@@ -167,7 +170,7 @@ extern "C" __global__ __aicore__ void grouped_matmul_situ_quant(GM_ADDR x, GM_AD
             mm.SetSubBlockIdx(0);
             mm.Init(cubeTiling);
         }
-        if (TILING_KEY_IS(3)) {
+        if (TILING_KEY_IS(3) || (TILING_KEY_IS(4) && baseParams.groupNum == KIMI_ROUTED_EXPERTS)) {
             op.ProcessDecode();
         } else {
             op.Process();
