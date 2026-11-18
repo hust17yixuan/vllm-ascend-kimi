@@ -151,6 +151,8 @@ class HardwareCapability(Enum):
     RMS_NORM_DYNAMIC_QUANT = auto()
     # BF16 SiTU plus per-token INT8 quantization on the A3 dense-MLP path.
     DEQUANT_SITU_QUANT = auto()
+    # Fused GMM + SiTU + per-token quantization on the A2/A3 W4A8 MoE path.
+    GROUPED_MATMUL_SITU_QUANT = auto()
     # BF16 SiTU plus group-32 MXFP8 quantization on A5.
     SITU_MX_QUANT = auto()
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
@@ -282,6 +284,7 @@ _STANDARD_CAPABILITIES = frozenset(
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.DEQUANT_SITU_QUANT,
+    HardwareCapability.GROUPED_MATMUL_SITU_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.RMS_NORM_CAST,
 }
@@ -298,7 +301,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
-            capabilities=_STANDARD_CAPABILITIES | {HardwareCapability.NPU_TOP_K_TOP_P},
+            capabilities=_STANDARD_CAPABILITIES
+            | {HardwareCapability.NPU_TOP_K_TOP_P, HardwareCapability.GROUPED_MATMUL_SITU_QUANT},
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,

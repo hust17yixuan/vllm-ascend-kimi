@@ -1,0 +1,36 @@
+pr: 59
+entries:
+  - category: feature
+    hardware: [A2, A3]
+    text: >-
+      Added an A8W4 MSD path to the fused grouped-matmul + SiTU-GLU + per-token
+      quantization operator for Atlas A2/A3, running the INT8 x INT4 grouped
+      matmul, weight dequantization, SiTU-GLU activation, and INT8 dynamic
+      quantization in a single kernel.
+  - category: feature
+    hardware: [A2, A3]
+    text: >-
+      Added aclnnGroupedMatmulSituQuantV2, which normalizes int32-packed INT4
+      weights and int64 weight scales before delegating to the generated
+      aclnnGroupedMatmulSituQuant entry, so existing W4A8 MoE checkpoints can
+      call the fused operator without repacking.
+  - category: feature
+    hardware: [A2, A3]
+    text: >-
+      Routed W4A8 MoE layers with SiTU activation on Atlas A2/A3 through the
+      fused operator when the platform reports the new
+      GROUPED_MATMUL_SITU_QUANT hardware capability, falling back to the
+      separate grouped-matmul and dequant-SiTU-quant operators otherwise.
+  - category: feature
+    hardware: [A2, A3]
+    text: >-
+      Made the A8W4 MSD compensation matrix optional: when the caller does not
+      provide one the tiling reserves a workspace row and the kernel derives it
+      on chip, keeping the fused path usable for checkpoints that only ship
+      per-channel weight scales.
+  - category: bugfix
+    hardware: [A2, A3]
+    text: >-
+      Fell back to platform info when the tiling compile info is absent, so the
+      A8W4 tiling no longer fails to launch under executors that skip
+      TilingParse.
