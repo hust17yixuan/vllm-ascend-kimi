@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 BASELINE = ROOT.parent
 RUNTIME = BASELINE.parent
 SOURCE = ROOT / "source"
-EXPECTED_TREE = "e75ff71eb68bcab57525ec8464be310d62d5bcc9"
+EXPECTED_TREE = "e983bac6775bd2767a1321d76dec7d89a2c8e5f8"
 SCHEME = "dp8_tp1_localtp8"
 API_PORT, RPC_PORT, KV_PORT = 21302, 22302, 40302
 
@@ -58,7 +58,7 @@ def configure(experts, kv_gib, utilization):
     if vendor not in opp.split(":"):
         raise ValueError("Source mega-kda-env.sh before launching the decode worker")
     extra["kda_backend_config"] = {
-        "backend": "mega_recurrent_kda_mx",
+        "backend": "mega_recurrent_kda",
         "operator_package_dir": package,
     }
     extra["gdn_internal_prefill_checkpoints"] = False
@@ -70,14 +70,14 @@ def configure(experts, kv_gib, utilization):
         ("--gpu-memory-utilization", str(utilization)),
     ):
         command[command.index(flag) + 1] = value
-    command.remove("--use-replayssm")
+    assert "--use-replayssm" in command
     command.remove("--data-parallel-hybrid-lb")
     i = command.index("--data-parallel-start-rank")
     del command[i : i + 2]
     record.update(
         scheme=SCHEME,
         ep_size=8,
-        recover_ssm=False,
+        recover_ssm=True,
         source_dir=str(SOURCE),
         main_checkpoint=prior.MODEL,
         ascend_custom_opp_path=opp,
