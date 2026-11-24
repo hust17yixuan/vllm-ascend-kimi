@@ -3,7 +3,7 @@
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 tree="${1:?Pass the existing clean A5 source worktree at fd82c5175e.}"
-pkg=/mnt/share/m00938124/mega-kda-mx-install/20261124-bf57ff79
+pkg=/mnt/share/m00938124/mega-kda-mx-install/20261124-dbd51b5a
 expected=e75ff71eb68bcab57525ec8464be310d62d5bcc9
 test "$(git -C "$tree" rev-parse HEAD)" = fd82c5175eb2d470bae137b10777034faafb8aa2
 git -C "$tree" diff --quiet
