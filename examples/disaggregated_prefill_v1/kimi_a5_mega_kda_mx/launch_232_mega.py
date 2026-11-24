@@ -89,7 +89,7 @@ def configure(experts, kv_gib, utilization):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--experts", type=int, choices=(16, 112, 116), default=116)
-    parser.add_argument("--kv-gib", type=float, default=18)
+    parser.add_argument("--kv-gib", type=float, default=10)
     parser.add_argument("--utilization", type=float, default=0.88)
     parser.add_argument("--print-config", action="store_true")
     args = parser.parse_args()
