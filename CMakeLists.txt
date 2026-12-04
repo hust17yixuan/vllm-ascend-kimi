@@ -204,6 +204,34 @@ else()
   )
 endif()
 
+# The independent O projection operator needs the Ascend 950 Direct-UB IPC API.
+if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES "${ASCEND_HOME_PATH}/include")
+  set(CMAKE_REQUIRED_LIBRARIES ascendcl)
+  set(CMAKE_REQUIRED_LINK_OPTIONS "-L${ASCEND_HOME_PATH}/lib64")
+  check_cxx_source_compiles("
+    #include <acl/acl_rt.h>
+    int main() {
+      char key[256] = {};
+      int32_t pid = 0;
+      void* imported = nullptr;
+      return aclrtIpcMemGetExportKey(nullptr, 0, key, sizeof(key), ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION)
+          + aclrtIpcMemSetAttr(key, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK, 3)
+          + aclrtDeviceGetBareTgid(&pid)
+          + aclrtIpcMemSetImportPid(key, &pid, 1)
+          + aclrtIpcMemImportByKey(&imported, key, ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS)
+          + aclrtIpcMemClose(key);
+    }
+  " HAVE_OPROJ_DIRECT_UB_IPC)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  unset(CMAKE_REQUIRED_LINK_OPTIONS)
+  if(HAVE_OPROJ_DIRECT_UB_IPC)
+    include(csrc/ops/oproj_reduce_scatter/kernels.cmake)
+  endif()
+endif()
+
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")

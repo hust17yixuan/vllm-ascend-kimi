@@ -261,3 +261,49 @@ To evaluate the effectiveness of fine-grained TP in large-scale serving, we depl
 **Cause Analysis**: One or more of the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj--mlp-tp) are not met.
 
 **Solution Steps**: Follow the preconditions checklist; the most commonly missed items are `scheduler_config.recompute_scheduler_enable = true` and the `PreemptOffloadConnector` entry in the `MultiConnector` chain (see Scenario 2 above).
+
+## Kimi BF16 O projection with ReduceScatter on Ascend 950
+
+The standalone `KimiOProjReduceScatter` module computes the bias-free O projection and returns this rank's sequence shard.
+It supports the Kimi A5 projection with local `K=1536`, hidden size `N=7168`, and eight ranks in one host.
+The same interface accepts either the fine-grained O-projection group or the original TP group for sequence parallelism.
+
+Prepare the module outside ACLGraph capture with the BF16 weight in logical `[K, N]` order and ND format.
+Pass the existing HCCL group configured with `CCU_SCHED` and a Gloo group with the same ranks in the same order.
+
+```python
+from vllm_ascend.ops.oproj_reduce_scatter import KimiOProjReduceScatter
+
+op = KimiOProjReduceScatter(weight_kn, device_group, cpu_group)
+output = op(local_hidden_states)
+```
+
+| Aligned GEMM rows `M` | Device path |
+| --- | --- |
+| `8–32` | Full-width GEMM and one ReduceScatter |
+| `40–256` | Two GEMMs and two Direct-UB reductions with strided writes |
+| `264–512` | First-chunk HCCL ReduceScatter overlapped with the second GEMM and its Direct-UB reduction |
+| `520` and above | Full-width GEMM and one ReduceScatter |
+
+Unaligned token counts use the full-width path and pad the GEMM result with zero rows before ReduceScatter.
+If Direct-UB IPC is unavailable to any rank, the group uses the full-width path.
+An existing `out=` buffer must be contiguous ND BF16 with shape `[ceil(M / world_size), N]` and be 32-byte aligned.
+It must use storage separate from the input and weights.
+Keep the prepared weights, module, and groups alive until all queued eager device work and graph replays
+that use them have completed on every rank.
+Recreate the module after changing the weights or device.
+Each split-enabled module retains the NZ full-width weight and an additional pair of NZ halves so that both one-GEMM
+and split shapes can replay without repacking. At this shape the halves add 21 MiB of packed weights per rank, and
+the two Direct-UB slots add 8 MiB of device buffers per rank. Serialize graph replays that share one instance.
+
+The benchmark below compares these paths against a full-width NZ GEMM and ReduceScatter on the same group.
+It measures every aligned `M` from 8 to 768 with 12 warmed ACLGraph replays, checks the result on all eight
+ranks, and exports the device traces. The trace records the actual execution engine used by each HCCL call.
+Run each group configuration on eight Ascend 950 devices and give each sweep a fresh output directory.
+
+```bash
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+torchrun --standalone --nproc-per-node=8 benchmarks/kimi_oproj_reduce_scatter.py --case localtp8 --output /tmp/oproj-local
+torchrun --standalone --nproc-per-node=8 benchmarks/kimi_oproj_reduce_scatter.py --case sp8 --output /tmp/oproj-sp
+torchrun --standalone --nproc-per-node=8 benchmarks/kimi_oproj_reduce_scatter.py --case localtp8 --verify-only
+```
