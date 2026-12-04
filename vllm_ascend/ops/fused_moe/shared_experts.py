@@ -35,6 +35,7 @@ from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
+    SharedExpertReduceScatterSchedule,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -287,12 +288,15 @@ class AscendSharedExperts:
         (down_proj is built with reduce_results=False), replacing the usual
         TP all-reduce.
         """
+        return tensor_model_parallel_reduce_scatter(self._pad_sp_output(shared_out), dim=0)
+
+    def _pad_sp_output(self, shared_out: torch.Tensor) -> torch.Tensor:
         tp_size = self.moe_config.tp_group.world_size
         original_num_tokens = shared_out.shape[0]
         pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
         if pad_size > 0:
             shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
-        return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
+        return shared_out
 
     def prepare_input_async(
         self,
@@ -737,6 +741,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        rs_schedule: SharedExpertReduceScatterSchedule = SharedExpertReduceScatterSchedule.AFTER_ROUTED,
     ) -> torch.Tensor:
         mode = self.parallel_mode()
         if submitted_gate_up is None:
@@ -761,11 +766,14 @@ class AscendSharedExperts:
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
             if self.multistream_overlap and mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
-                shared_out = self._pad_and_reduce_scatter(shared_out)
+                if rs_schedule is SharedExpertReduceScatterSchedule.AFTER_ROUTED:
+                    self._wait_for_milestone(milestones.routed_finalize_done, "routed_finalize_done")
+                    shared_out = self._pad_and_reduce_scatter(shared_out)
+                else:
+                    shared_out = self._pad_sp_output(shared_out)
+                    if rs_schedule is SharedExpertReduceScatterSchedule.EARLY_PADDING:
+                        self._wait_for_milestone(milestones.routed_finalize_done, "routed_finalize_done")
+                    shared_out = tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
         if self.multistream_overlap and (
             mode is not SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY or not defer_output_wait

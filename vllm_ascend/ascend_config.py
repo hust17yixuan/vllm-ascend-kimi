@@ -425,6 +425,7 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
+            "kimi_k3_moe_multistream": false,
             "enable_kv_nz": false,
             "enable_mc2_hierarchy_comm": false,
             "enable_dsa_cp": false,
@@ -573,6 +574,8 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
+    # Opt in to the Kimi K3 latent SP/MC2 schedule on qualified A3 or A5 paths.
+    kimi_k3_moe_multistream: bool = False
     enable_kv_nz: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False

@@ -31,7 +31,12 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.distributed.parallel_state import get_mc2_group
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
+    PreparedSharedExpertInput,
+    RoutedMoEMilestones,
+    RoutedTopKSchedule,
+    SharedExpertReduceScatterSchedule,
+)
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.shared_experts import (
@@ -41,6 +46,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
 )
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import kimi_moe_routing_stream
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -59,7 +65,12 @@ def _ascend_moe_forward_shared_sp_fake(
     which is only correct before the early all-gather optimization.
     """
     del router_logits, input_ids, layer_name
-    assert shared_experts_input is not None
+    if shared_experts_input is None:
+        # The Kimi schedule passes the pre-projection SP shard to the op.
+        assert hidden_dim_unpadded > 0
+        return torch.empty_like(hidden_states), hidden_states.new_empty(
+            (*hidden_states.shape[:-1], hidden_dim_unpadded),
+        )
     shared_out = shared_experts_input.new_empty(
         (*hidden_states.shape[:-1], shared_experts_input.shape[-1]),
     )
@@ -178,26 +189,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # passes the already-transformed routed input as ``hidden_states`` and
         # the original hidden states as ``shared_experts_input``; skip the
         # transform in that case so shared experts still see the original input.
-        if shared_experts_input is None:
-            hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
-
-        # Record before `_maybe_pad_hidden_states` pads activations to match
-        # `moe_config.hidden_dim`, e.g. after `align_trtllm_fp4_moe_hidden_dim_for_fi`
-        # so routed output can be trimmed before
-        # shared+routed add / latent up proj if needed.
-        hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = self._maybe_pad_hidden_states(
-            shared_experts_input,
-            hidden_states,
-        )
-
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
-        )
+        rs_schedule = self._kimi_sp_rs_schedule()
+        if shared_experts_input is None and rs_schedule is not SharedExpertReduceScatterSchedule.AFTER_ROUTED:
+            # The projection, gather and routing events belong to one opaque ACL
+            # graph operation. Only tensors go through its dispatcher schema.
+            latent_size = self.routed_input_transform.output_size
+            og_hidden_dim_pre_xform = None
+            og_hidden_dim_post_xform = hidden_states.shape[-1]
+            result = self._forward_entry(
+                hidden_states, router_logits, None, input_ids, self._encode_layer_name(), latent_size
+            )
+        else:
+            if shared_experts_input is None:
+                hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+            hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = self._maybe_pad_hidden_states(
+                shared_experts_input,
+                hidden_states,
+            )
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -271,6 +287,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             and shared_experts.multistream_overlap
             and shared_experts.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
         )
+
+    def _kimi_sp_rs_schedule(self) -> SharedExpertReduceScatterSchedule:
+        schedule = getattr(getattr(self, "routed_input_transform", None), "kimi_moe_rs_schedule", None)
+        if (
+            isinstance(schedule, SharedExpertReduceScatterSchedule)
+            and schedule is not SharedExpertReduceScatterSchedule.AFTER_ROUTED
+            and not self.is_internal_router
+            and self._can_overlap_sp_shared_with(self.routed_input_transform)
+            and self._can_overlap_sp_shared_with(self.routed_output_transform)
+        ):
+            return schedule
+        return SharedExpertReduceScatterSchedule.AFTER_ROUTED
 
     @property
     def _fused_output_is_reduced(self) -> bool:
@@ -503,6 +531,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         with self._sequence_parallel_context():
+            rs_schedule = self._kimi_sp_rs_schedule()
+            if shared_experts_input is None and rs_schedule is not SharedExpertReduceScatterSchedule.AFTER_ROUTED:
+                return self._forward_kimi_sp(hidden_states, router_logits, input_ids, rs_schedule)
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:
@@ -551,3 +582,73 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     submitted_gate_up=submitted_gate_up,
                 )
             return shared_out, routed_out
+
+    def _forward_kimi_sp(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        rs_schedule: SharedExpertReduceScatterSchedule,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        projection = self.routed_input_transform
+        shared_experts = self.ascend_shared_experts
+        assert projection is not None and shared_experts is not None
+        # Only SP MC2 has a local finalize and an unchanged logits tensor when
+        # the local shard already has the maximum padded length.
+        if (
+            _EXTRA_CTX.moe_comm_type is not MoECommType.MC2
+            or input_ids is not None
+            or getattr(self.routed_experts, "_ascend_moe_lora_context", None) is not None
+            or not hidden_states.shape[0]
+            or router_logits.shape[0] != hidden_states.shape[0]
+            or (_EXTRA_CTX.padded_num_tokens or 0) // self.moe_config.tp_group.world_size != hidden_states.shape[0]
+        ):
+            return self._forward_kimi_sp_fallback(hidden_states, router_logits, input_ids)
+
+        prepared_shared = shared_experts.prepare_input_async(hidden_states)
+        assert prepared_shared.ready_event is not None
+        quantized = projection.prepare_input_for_moe_overlap(hidden_states)
+        main = torch.npu.current_stream()
+        quant_done = main.record_event() if quantized is not None else None
+        if quantized is None:
+            routed, _ = super().apply_routed_input_transform(hidden_states)
+        else:
+            routed = projection.apply_projection(projection, quantized)
+        routed, _, _ = self._maybe_pad_hidden_states(prepared_shared.hidden_states, routed)
+        main.wait_event(prepared_shared.ready_event)
+        topk_schedule = None
+        if quant_done is not None:
+            topk_schedule = RoutedTopKSchedule(
+                kimi_moe_routing_stream(),
+                quant_done,
+                prepared_shared.ready_event if rs_schedule is SharedExpertReduceScatterSchedule.EARLY_PADDING else None,
+            )
+        routed_out, milestones = self.routed_experts.forward_impl(
+            hidden_states=routed,
+            router_logits=router_logits,
+            topk_schedule=topk_schedule,
+            record_topk_done=True,
+        )
+        milestones.shared_input_ready = milestones.topk_done
+        milestones.router_output_ready = milestones.routed_dispatch_start
+        milestones.routed_finalize_done = main.record_event()
+        if (
+            rs_schedule is SharedExpertReduceScatterSchedule.EARLY_COLLECTIVE
+            and self.moe_config.tp_group.device_group is get_mc2_group().device_group
+        ):
+            rs_schedule = SharedExpertReduceScatterSchedule.AFTER_ROUTED
+        shared_out = shared_experts.forward(
+            prepared_shared,
+            milestones,
+            defer_output_wait=True,
+            rs_schedule=rs_schedule,
+        )
+        return shared_out, routed_out[..., : projection.output_size]
+
+    def _forward_kimi_sp_fallback(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        routed, shared = self.apply_routed_input_transform(hidden_states)
+        routed, _, _ = self._maybe_pad_hidden_states(shared, routed)
+        shared_out, routed_out = self._forward_impl(routed, router_logits, shared, input_ids)
+        return shared_out, routed_out[..., : self.routed_input_transform.output_size]

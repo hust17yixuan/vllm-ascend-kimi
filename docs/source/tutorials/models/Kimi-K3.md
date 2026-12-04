@@ -805,6 +805,13 @@ Please refer to the [KV Cache Pool (Ascend Store) Deployment Guide](https://docs
 
 On 950DT products, use CCU communication on both Prefill and Decode by setting `HCCL_OP_EXPANSION_MODE="CCU_SCHED"`, with `HCCL_BUFFSIZE=800`. On A3, Prefill uses AICPU by default, so leave `HCCL_OP_EXPANSION_MODE` unset in the Prefill command; Decode uses `HCCL_OP_EXPANSION_MODE=AIV`. Both A3 roles use `HCCL_BUFFSIZE=1024`.
 
+For experiments with the latent SP MoE schedule, add `"kimi_k3_moe_multistream": true` to the Decode
+`--additional-config` alongside `"multistream_overlap_shared_expert": true`. The new option defaults to `false`
+and applies to staged MC2. On A3 with AIV communication, TopK waits for the shared-input TP AllGather.
+Shared-output padding can start after the shared Down projection, while the ReduceScatter retains its
+post-finalize ordering. On 950DT with CCU communication, TopK can run during AllGather, and the TP
+ReduceScatter can start after the shared Down projection when TP and MC2 use separate communicators.
+
 This deployment supports DSpark speculative decoding. Select the DSpark checkpoint for your platform from [Section 3.1](#31-model-weight), and configure the same draft-model path and `num_speculative_tokens` on both Prefill and Decode nodes. The configuration uses draft TP8 on 950DT products or draft TP16 on A3, greedy drafting, and seven speculative tokens. On both platforms, Prefill keeps eager execution, while Decode sets the draft model's `enforce_eager` to `false` and retains `FULL_DECODE_ONLY` for the target model. The seventh argument of the engine template is the tensor-parallel size: `8` for 950DT products and `16` for A3.
 
 Kimi K3 on Atlas 800I A3 does not support `LD_PRELOAD=/usr/lib64/libjemalloc.so.2`; run `unset LD_PRELOAD` before starting vLLM.

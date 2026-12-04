@@ -89,7 +89,8 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import SharedExpertReduceScatterSchedule
 from vllm_ascend.ops.kda_parallel import KDARowParallelLinear, get_kda_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -112,11 +113,19 @@ from vllm_ascend.worker.v2.pp_transport import (
 class AscendKimiK3RoutedLinear(ReplicatedLinear):
     """Dispatch eager Kimi K3 MXFP8 projections through single-group GMM."""
 
+    kimi_moe_rs_schedule = SharedExpertReduceScatterSchedule.AFTER_ROUTED
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
+
+    def prepare_input_for_moe_overlap(self, x: torch.Tensor) -> PreparedLinearInput | None:
+        scheme = getattr(self.quant_method, "quant_method", None)
+        if isinstance(scheme, (AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod)):
+            return scheme.prepare_input_for_overlap(self, x)
+        return None
 
     @staticmethod
     def apply_projection(
@@ -478,6 +487,14 @@ class AscendKimiMoE(nn.Module):
                 quant_config=latent_quant_config,
                 prefix=f"{prefix}.routed_expert_down_proj",
             )
+            if get_ascend_config().kimi_k3_moe_multistream:
+                comm_policy = get_current_hardware_profile().moe_comm_policy
+                if comm_policy is MoECommPolicy.FUSED_OR_CAPACITY:
+                    self.routed_expert_down_proj.kimi_moe_rs_schedule = SharedExpertReduceScatterSchedule.EARLY_PADDING
+                elif comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+                    self.routed_expert_down_proj.kimi_moe_rs_schedule = (
+                        SharedExpertReduceScatterSchedule.EARLY_COLLECTIVE
+                    )
             self.routed_expert_norm = (
                 RMSNorm(self.moe_hidden_size, eps=config.rms_norm_eps) if self.latent_moe_use_norm else None
             )

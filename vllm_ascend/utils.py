@@ -679,6 +679,12 @@ def shared_experts_calculation_stream() -> torch.npu.Stream:
     return _SHARED_EXPERTS_CALCULATION_STREAM
 
 
+@lru_cache(maxsize=1)
+def kimi_moe_routing_stream() -> torch.npu.Stream:
+    """Keep logits-only routing off the stream that waits for the TP gather."""
+    return torch_npu.npu.Stream()
+
+
 def cp_chunkedprefill_comm_stream() -> torch.npu.Stream:
     global _CP_CHUNKEDPREFILL_COMM_STREAM
     if _CP_CHUNKEDPREFILL_COMM_STREAM is None:
