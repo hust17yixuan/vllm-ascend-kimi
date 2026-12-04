@@ -496,6 +496,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
+        "vllm_ascend": ["libvllm_ascend_oproj_rs.so"],
         "vllm_ascend.observability": ["config/*.yaml"],
     },
     python_requires=">=3.10",
