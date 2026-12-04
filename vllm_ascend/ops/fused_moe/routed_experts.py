@@ -37,7 +37,7 @@ from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones, RoutedTopKSchedule
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
@@ -45,8 +45,9 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz, npu_stream_switch
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -690,12 +691,52 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def _select_experts_with_schedule(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        enable_force_load_balance: bool,
+        input_ids: torch.Tensor | None,
+        schedule: RoutedTopKSchedule | None,
+        record_done: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None]:
+        router = self.router
+        # Only the standard fused kernel is guaranteed to use the routed
+        # activation as metadata. Down QMM may still be writing its values.
+        if (
+            schedule is None
+            or type(router) is not AscendFusedTopKRouter
+            or enable_force_load_balance
+            or router.scoring_func not in ("sigmoid", "softmax")
+            or router.bias_vl is not None
+            or router.custom_routing_function is not None
+            or not router.is_fused_supported(hidden_states)
+        ):
+            weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance, input_ids)
+            done = torch.npu.current_stream().record_event() if record_done else None
+            return weights, ids, done
+
+        main = torch.npu.current_stream()
+        with npu_stream_switch(schedule.stream):
+            schedule.stream.wait_event(schedule.quant_done)
+            if schedule.gather_done is not None:
+                schedule.stream.wait_event(schedule.gather_done)
+            router_logits.record_stream(schedule.stream)
+            weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance, input_ids)
+            done = schedule.stream.record_event()
+        main.wait_event(done)
+        weights.record_stream(main)
+        ids.record_stream(main)
+        return weights, ids, done
+
     def forward_impl(
         self,
         *,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        topk_schedule: RoutedTopKSchedule | None = None,
+        record_topk_done: bool = False,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -728,11 +769,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
+        topk_weights, topk_ids, topk_done = self._select_experts_with_schedule(
             hidden_states=hidden_states,
             router_logits=router_logits,
             enable_force_load_balance=enable_force_load_balance,
             input_ids=input_ids,
+            schedule=topk_schedule,
+            record_done=record_topk_done,
         )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
@@ -790,6 +833,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 routed_dispatch_start=fused_experts_results.before_dispatch_evt,
                 shared_activation_overlap_start=fused_experts_results.shared_activation_overlap_start_evt,
                 routed_combine_start=fused_experts_results.before_combine_evt,
+                topk_done=topk_done,
             )
 
         # The vLLM FusedMoE forward_impl does not return events.

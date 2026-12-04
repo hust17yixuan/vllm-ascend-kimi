@@ -16,8 +16,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum, auto
 
 import torch
+
+
+class SharedExpertReduceScatterSchedule(Enum):
+    AFTER_ROUTED = auto()
+    EARLY_PADDING = auto()
+    EARLY_COLLECTIVE = auto()
+
+
+@dataclass(frozen=True)
+class RoutedTopKSchedule:
+    """Events that release the logits-only router on its own stream."""
+
+    stream: torch.npu.Stream
+    quant_done: torch.npu.Event
+    gather_done: torch.npu.Event | None = None
 
 
 @dataclass
@@ -52,6 +68,7 @@ class RoutedMoEMilestones:
     shared_activation_overlap_start: torch.npu.Event | None = None
     routed_combine_start: torch.npu.Event | None = None
     routed_finalize_done: torch.npu.Event | None = None
+    topk_done: torch.npu.Event | None = None
 
     @property
     def has_fine_grained_stage_events(self) -> bool:

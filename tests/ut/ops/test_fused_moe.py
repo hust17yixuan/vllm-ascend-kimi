@@ -25,6 +25,8 @@ from vllm_ascend.ops.fused_moe import shared_experts as shared_experts_module
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
+    RoutedTopKSchedule,
+    SharedExpertReduceScatterSchedule,
 )
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
@@ -50,6 +52,169 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
+
+
+@pytest.mark.parametrize("wait_for_gather", [False, True], ids=["a5", "a3"])
+def test_kimi_topk_waits_only_for_required_producers(monkeypatch, wait_for_gather):
+    routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    nn.Module.__init__(routed)
+    routed.router = AscendFusedTopKRouter(top_k=2, global_num_experts=16)
+    order = MagicMock()
+    main, auxiliary, logits = order.main, order.auxiliary, order.logits
+    weights, ids = order.weights, order.ids
+    routed._select_experts = order.select
+    order.select.return_value = (weights, ids)
+    down = torch.empty(3, 8)
+    quant_done, gather_done = object(), object()
+    schedule = RoutedTopKSchedule(auxiliary, quant_done, gather_done if wait_for_gather else None)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(routed_experts_module, "npu_stream_switch", lambda stream: nullcontext())
+
+    selected = routed._select_experts_with_schedule(down, logits, False, None, schedule, True)
+
+    expected = [call.auxiliary.wait_event(quant_done)]
+    if wait_for_gather:
+        expected.append(call.auxiliary.wait_event(gather_done))
+    assert selected == (weights, ids, auxiliary.record_event.return_value)
+    expected.extend(
+        [
+            call.logits.record_stream(auxiliary),
+            call.select(down, logits, False, None),
+            call.auxiliary.record_event(),
+            call.main.wait_event(auxiliary.record_event.return_value),
+            call.weights.record_stream(main),
+            call.ids.record_stream(main),
+        ]
+    )
+    assert order.mock_calls == expected
+
+
+def test_kimi_topk_keeps_custom_routing_on_main_stream(monkeypatch):
+    routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    nn.Module.__init__(routed)
+    routed.router = AscendFusedTopKRouter(top_k=2, global_num_experts=16, custom_routing_function=MagicMock())
+    routed._select_experts = MagicMock(return_value=(object(), object()))
+    main, auxiliary = MagicMock(), MagicMock()
+    schedule = RoutedTopKSchedule(auxiliary, object())
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+
+    _, _, done = routed._select_experts_with_schedule(
+        torch.empty(3, 8), torch.empty(3, 16), False, None, schedule, True
+    )
+
+    assert done is main.record_event.return_value
+    auxiliary.wait_event.assert_not_called()
+    main.wait_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("schedule", "expected"),
+    [
+        (SharedExpertReduceScatterSchedule.AFTER_ROUTED, ["down", "finalize", "pad", "rs"]),
+        (SharedExpertReduceScatterSchedule.EARLY_PADDING, ["down", "pad", "finalize", "rs"]),
+        (SharedExpertReduceScatterSchedule.EARLY_COLLECTIVE, ["down", "pad", "rs"]),
+    ],
+)
+def test_kimi_sp_output_schedule_preserves_padding_and_local_result(monkeypatch, schedule, expected):
+    executor = AscendSharedExperts.__new__(AscendSharedExperts)
+    executor.multistream_overlap = True
+    executor.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=16))
+    executor.parallel_mode = lambda: SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+    order = []
+    states = torch.arange(80, dtype=torch.float32).view(40, 2)
+    submitted = SimpleNamespace(local_dp_metadata=None)
+    executor._finish_shared_mlp = lambda *_: order.append("down") or states
+    executor._wait_for_milestone = lambda *_: order.append("finalize")
+    pad = executor._pad_sp_output
+    executor._pad_sp_output = lambda x: order.append("pad") or pad(x)
+
+    def reduce_scatter(x, *, dim):
+        order.append("rs")
+        assert dim == 0 and x.shape == (48, 2)
+        torch.testing.assert_close(x[:40], states)
+        assert x[40:].count_nonzero().item() == 0
+        return x[:3]
+
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", lambda *_args, **_kw: nullcontext())
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: None)
+    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+
+    result = executor.forward(
+        PreparedSharedExpertInput(states, is_gathered=True),
+        RoutedMoEMilestones(routed_finalize_done=MagicMock()),
+        defer_output_wait=True,
+        submitted_gate_up=submitted,
+        rs_schedule=schedule,
+    )
+
+    torch.testing.assert_close(result, states[:3])
+    assert order == expected
+
+
+def test_kimi_sp_custom_op_fake_returns_local_shapes():
+    x = torch.empty(3, 7168, device="meta")
+    logits = torch.empty(3, 896, device="meta")
+    shared, routed = fused_moe_module._ascend_moe_forward_shared_sp_fake(x, logits, None, None, None, 3584)
+    assert shared.shape == (3, 7168)
+    assert routed.shape == (3, 3584)
+
+
+@pytest.mark.parametrize(
+    "rs_schedule",
+    [SharedExpertReduceScatterSchedule.EARLY_PADDING, SharedExpertReduceScatterSchedule.EARLY_COLLECTIVE],
+    ids=["a3", "a5"],
+)
+def test_kimi_sp_releases_shared_quant_at_topk_and_gateup_at_dispatch(monkeypatch, rs_schedule):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    order = MagicMock()
+    x, logits = torch.empty(3, 8), torch.empty(3, 16)
+    latent, shared = torch.empty(3, 4), torch.empty(48, 8)
+    projection = SimpleNamespace(
+        output_size=4, prepare_input_for_moe_overlap=order.quant, apply_projection=order.project
+    )
+    runner.routed_input_transform = projection
+    runner.ascend_shared_experts = SimpleNamespace(prepare_input_async=order.gather, forward=order.shared)
+    runner.routed_experts = SimpleNamespace(forward_impl=order.route)
+    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=16, device_group=object()))
+    runner._maybe_pad_hidden_states = lambda _shared, routed: (routed, None, None)
+    ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(5))
+    milestones = RoutedMoEMilestones(topk_done=topk_done, routed_dispatch_start=dispatch)
+    gathered = PreparedSharedExpertInput(shared, is_gathered=True, ready_event=ag_done)
+    order.gather.return_value = gathered
+    order.project.return_value = latent
+    order.main.record_event.side_effect = [quant_done, final]
+    order.route.return_value = (latent, milestones)
+    order.shared.return_value = x
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: order.main)
+    monkeypatch.setattr(fused_moe_module, "kimi_moe_routing_stream", lambda: order.auxiliary)
+    monkeypatch.setattr(fused_moe_module, "get_mc2_group", lambda: SimpleNamespace(device_group=object()))
+    monkeypatch.setattr(
+        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=48)
+    )
+
+    shared_result, routed_result = runner._forward_kimi_sp(x, logits, None, rs_schedule)
+
+    assert shared_result is x and routed_result.shape == latent.shape
+    gather_gate = ag_done if rs_schedule is SharedExpertReduceScatterSchedule.EARLY_PADDING else None
+    assert order.mock_calls == [
+        call.gather(x),
+        call.quant(x),
+        call.main.record_event(),
+        call.project(projection, order.quant.return_value),
+        call.main.wait_event(ag_done),
+        call.route(
+            hidden_states=latent,
+            router_logits=logits,
+            topk_schedule=RoutedTopKSchedule(order.auxiliary, quant_done, gather_gate),
+            record_topk_done=True,
+        ),
+        call.main.record_event(),
+        call.shared(gathered, milestones, defer_output_wait=True, rs_schedule=rs_schedule),
+    ]
+    assert milestones.shared_input_ready is topk_done
+    assert milestones.router_output_ready is dispatch
+    assert milestones.routed_finalize_done is final
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
