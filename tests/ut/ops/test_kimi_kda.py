@@ -17,9 +17,11 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention,
     KimiKDAHostMetadataBackend,
     KimiKDARecoverSSMMetadataBackend,
+    _KDAAlignedBFGLinearMethod,
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -27,6 +29,89 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    "tp_size,nz_mode,dtype,head_parallel,expect_bfg_nz",
+    [
+        (1, 1, torch.bfloat16, False, True),
+        (2, 1, torch.bfloat16, False, True),
+        (4, 1, torch.bfloat16, False, True),
+        (8, 1, torch.bfloat16, False, True),
+        (16, 1, torch.bfloat16, False, True),
+        (32, 1, torch.bfloat16, False, True),
+        (8, 1, torch.bfloat16, True, True),
+        (16, 2, torch.bfloat16, False, True),
+        (16, 0, torch.bfloat16, False, False),
+        (16, 1, torch.float16, False, False),
+    ],
+)
+def test_fused_bfg_aligned_nz_dispatch(monkeypatch, tp_size, nz_mode, dtype, head_parallel, expect_bfg_nz):
+    shape = (96 * (1 + 2 * 128) // tp_size, 7168)
+
+    def init_projection(layer, *args, **kwargs):
+        nn.Module.__init__(layer)
+        layer.tp_size = tp_size
+        layer.weight = nn.Parameter(torch.empty(shape, device="meta", dtype=dtype), requires_grad=False)
+        layer.quant_method = AscendUnquantizedLinearMethod()
+
+    monkeypatch.setattr(projection_module.MergedColumnParallelLinear, "__init__", init_projection)
+    monkeypatch.setattr(projection_module.ColumnParallelLinear, "__init__", init_projection)
+    monkeypatch.setattr(projection_module, "get_head_parallel_rank", lambda: 0)
+    monkeypatch.setattr(projection_module, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=nz_mode))
+    layer = _KDAFusedBFGLinear(7168, 96, 128, tp_size, quant_config=None, prefix="bfg", head_parallel=head_parallel)
+    assert isinstance(layer.quant_method, _KDAAlignedBFGLinearMethod) is expect_bfg_nz
+    assert layer.weight.shape == shape
+
+
+@pytest.mark.parametrize("tp_size,aligned_width", [(1, 24672), (2, 12336), (4, 6176), (8, 3088), (16, 1552), (32, 784)])
+def test_fused_bfg_aligns_weight_after_loading_and_slices_projection(monkeypatch, tp_size, aligned_width):
+    local_heads = 96 // tp_size
+    bfg_width = local_heads * (1 + 2 * 128)
+    f_end = local_heads * (1 + 128)
+    weight = torch.zeros(bfg_width, 16, dtype=torch.bfloat16)
+    weight[:local_heads, 0] = 1
+    weight[local_heads:f_end, 0] = 2
+    weight[f_end:, 0] = 3
+    layer = nn.Module()
+    layer.weight = nn.Parameter(weight, requires_grad=False)
+    method = _KDAAlignedBFGLinearMethod(bfg_width)
+    # Exercise padding and slicing with ordinary CPU storage.
+    convert = MagicMock()
+    monkeypatch.setattr(AscendUnquantizedLinearMethod, "process_weights_after_loading", convert)
+    monkeypatch.setattr(
+        AscendUnquantizedLinearMethod,
+        "apply",
+        lambda self, layer, x, bias=None: nn.functional.linear(x, layer.weight, bias),
+    )
+    method.process_weights_after_loading(layer)
+    convert.assert_called_once_with(layer)
+    assert layer.weight.shape == (aligned_width, weight.shape[1])
+    torch.testing.assert_close(layer.weight[:bfg_width], weight, rtol=0, atol=0)
+    assert torch.count_nonzero(layer.weight[bfg_width:]) == 0
+    x = torch.ones(2, weight.shape[1], dtype=torch.bfloat16)
+    torch.testing.assert_close(method.apply(layer, x), nn.functional.linear(x, weight), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("already_nz", [False, True])
+def test_fused_bfg_converts_npu_weights_to_nz_once(monkeypatch, already_nz):
+    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    layer = SimpleNamespace(weight=SimpleNamespace(shape=(1552, 7168), data=weight))
+    parent = MagicMock()
+    convert = MagicMock()
+    monkeypatch.setattr(AscendUnquantizedLinearMethod, "process_weights_after_loading", parent)
+    monkeypatch.setattr(projection_module, "is_internal_npu_format", lambda _: already_nz)
+    monkeypatch.setattr(projection_module.torch_npu, "npu_format_cast", convert)
+
+    _KDAAlignedBFGLinearMethod(1552).process_weights_after_loading(layer)
+
+    parent.assert_called_once_with(layer)
+    if already_nz:
+        convert.assert_not_called()
+        assert layer.weight.data is weight
+    else:
+        convert.assert_called_once_with(weight, projection_module.ACL_FORMAT_FRACTAL_NZ)
+        assert layer.weight.data is convert.return_value
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
