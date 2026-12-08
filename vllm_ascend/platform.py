@@ -1474,10 +1474,20 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
                 f"nnodes_within_dp={parallel_config.nnodes_within_dp}."
             )
 
+    kv_transfer_config = vllm_config.kv_transfer_config
+    kv_role = getattr(kv_transfer_config, "kv_role", None)
+    abort_on_preemption = scheduler_extension_config.abort_on_preemption
+    if abort_on_preemption and (
+        not scheduler_extension_config.recompute_scheduler_enable
+        or kv_role != "kv_consumer"
+        or getattr(kv_transfer_config, "kv_connector_module_path", None)
+        != "vllm_ascend.models.kimi_k3.decode_bench_connector"
+        or getattr(kv_transfer_config, "kv_connector", None) != "DecodeBenchConnector"
+    ):
+        raise ValueError("abort_on_preemption requires the recompute scheduler with the Kimi pure-decode connector.")
+
     # recompute_scheduler_enable: only supported on PD-disaggregated D nodes
     if scheduler_extension_config.recompute_scheduler_enable:
-        kv_transfer_config = vllm_config.kv_transfer_config
-        kv_role = getattr(kv_transfer_config, "kv_role", None)
         if kv_role == "kv_producer":
             logger.warning(
                 "recompute_scheduler_enable is ignored on PD-disaggregated P nodes "
@@ -1508,11 +1518,12 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
 
     # Checked here, not in AscendConfig: MultiConnector children re-validate the config
     # with per-child copies that cannot see sibling connectors.
-    kv_transfer_config = vllm_config.kv_transfer_config
-    offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
-    # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
     ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
+    if (
+        not abort_on_preemption
+        and ftpc.requires_graph(vllm_config)
+        and (kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector"))
+    ):
         raise AssertionError(
             "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "

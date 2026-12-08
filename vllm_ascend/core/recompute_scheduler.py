@@ -94,6 +94,7 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
+    preemption_aborts: dict[int, list[EngineCoreOutput]] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -101,8 +102,8 @@ class RecomputeScheduler(Scheduler):
 
     This keeps a local copy of vLLM's schedule() only to pad the first decode
     request for stable Ascend speculative-decode graph shapes. Preempted KV is
-    offloaded when possible; otherwise the request returns to P to redo
-    prefill, or is aborted under o_proj TP.
+    offloaded when possible. If offload fails, requests that cannot safely
+    resume from P are aborted. The benchmark policy aborts on preemption.
     """
 
     prefill_capacity_bound: bool
@@ -131,6 +132,11 @@ class RecomputeScheduler(Scheduler):
         timestamp: float,
         drop_stale_output: bool = False,
     ) -> bool:
+        ascend_config = get_ascend_config()
+        if ascend_config.scheduler_config.abort_on_preemption:
+            self._abort_preempted_request(request, timestamp)
+            return False
+
         connector = self.connector
         preempt_hook = getattr(connector, "update_state_before_preempt", None) if connector is not None else None
         offloaded = False
@@ -155,17 +161,8 @@ class RecomputeScheduler(Scheduler):
                 )
 
         if not offloaded:
-            # Mirror the config gate: only a real split (size > 1) forbids the return to P.
-            ftpc = get_ascend_config().finegrained_tp_config
-            if ftpc.requires_graph(self.vllm_config):
-                logger.error(
-                    "KV offload failed with fine-grained TP enabled; aborting the request instead "
-                    "of returning it to P for recomputation: request_id=%s, "
-                    "num_computed_tokens=%d",
-                    request.request_id,
-                    request.num_computed_tokens,
-                )
-                self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+            if ascend_config.finegrained_tp_config.requires_graph(self.vllm_config):
+                self._abort_preempted_request(request, timestamp)
                 return False
             if not offload_raised:
                 logger.warning(
@@ -184,6 +181,26 @@ class RecomputeScheduler(Scheduler):
             drop_stale_output=drop_stale_output,
         )
         return True
+
+    def _abort_preempted_request(self, request: Request, timestamp: float) -> None:
+        if not self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED):
+            return
+        if self.log_stats:
+            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+        self._preemption_aborts.setdefault(request.client_index, []).append(
+            EngineCoreOutput(
+                request_id=request.request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.ABORT,
+                stop_reason="preemption_aborted",
+                events=request.take_events() if self.log_stats else None,
+            )
+        )
+        logger.warning(
+            "preemption_aborted request_id=%s num_computed_tokens=%d",
+            request.request_id,
+            request.num_computed_tokens,
+        )
 
     def _finish_recomputed_request(self, request: Request) -> None:
         self._recomputed_reqs.append(
@@ -230,6 +247,7 @@ class RecomputeScheduler(Scheduler):
         ):
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
+        self._preemption_aborts: dict[int, list[EngineCoreOutput]] = {}
 
         self._apply_load_balance_modifications()
 
@@ -512,7 +530,12 @@ class RecomputeScheduler(Scheduler):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and not self._recomputed_reqs and self._pause_state == PauseState.UNPAUSED:
+        if (
+            not preempted_reqs
+            and not self._recomputed_reqs
+            and not self._preemption_aborts
+            and self._pause_state == PauseState.UNPAUSED
+        ):
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
 
@@ -1034,6 +1057,7 @@ class RecomputeScheduler(Scheduler):
             kv_cache_block_copies=pending_kv_cache_block_copies,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
+            preemption_aborts=self._preemption_aborts or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
         )
@@ -1094,6 +1118,9 @@ class RecomputeScheduler(Scheduler):
                 EngineCoreOutputs(),
             )
             client_outputs.outputs[0:0] = recomputed_outputs
+        for client_index, aborted_outputs in (getattr(scheduler_output, "preemption_aborts", None) or {}).items():
+            client_outputs = outputs.setdefault(client_index, EngineCoreOutputs())
+            client_outputs.outputs[0:0] = aborted_outputs
         return outputs
 
 
