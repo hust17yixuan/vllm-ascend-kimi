@@ -281,6 +281,13 @@ vllm serve Qwen/Qwen3-8B \
   --speculative-config '{"method":"dspark","model":"deepseek-ai/dspark_qwen3_8b_block7","num_speculative_tokens":7}'
 ```
 
+On Atlas A3, a Kimi K3.1 target with a BF16 Qwen3 GQA DSpark draft can use
+the optional Ascend 910 build of `flash-attn-npu` 0.6.0 or later. Set
+`"kv_cache_dtype":"bfloat16"` in `speculative_config`. Use PP1, PCP1,
+and DCP1 for this backend. The GQA draft owns its sliding-window KV pages,
+and FA3 uses device sequence lengths to prepare tiling for paged attention.
+Other configurations retain the existing backend selection.
+
 On 950DT, GLM with a compatible GQA draft can use CANN FlashAttn.
 Compatible MLA drafts can use FlashMLA. Both paths require FP16 or BF16
 queries and an unquantized draft KV cache. FlashAttn pads 192-wide GQA heads

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
 from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -116,6 +116,42 @@ def test_pipeline_projection_retains_only_local_slot_cost():
         KVCacheGroupSpec([n for n in g.layer_names if int(n.split(".")[2]) < 24], g.kv_cache_spec) for g in groups
     ]
     assert paired_sfa_pool_bytes(projected) == 6 * (1007616 + 202752)
+
+
+@pytest.mark.parametrize("draft_block_size", [128, 1536])
+def test_gqa_dspark_sliding_window_owns_native_pages_even_at_matching_dcp(draft_block_size):
+    config = make_config()
+    config.model_config.max_model_len = 8192
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    target = make_specs()
+    target_groups = paired_sfa_cache_groups(config, target)
+    first = SlidingWindowSpec(
+        block_size=draft_block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=2048,
+        is_draft=True,
+        dcp_sharded=target_groups[0].kv_cache_spec.dcp_sharded,
+        page_size_padded=target["model.layers.3.attn"].page_size_bytes,
+    )
+    names = ["model.layers.93.attn", "model.layers.94.attn", "model.layers.95.attn"]
+    draft = {names[0]: first, names[1]: first, names[2]: replace(first, sliding_window=1024)}
+
+    groups = paired_sfa_cache_groups(config, {**target, **draft})
+    assert groups[: len(target_groups)] == target_groups
+    assert [group.layer_names for group in groups[len(target_groups) :]] == [names[:2], names[2:]]
+    assert not any(group.is_eagle_group for group in groups[len(target_groups) :])
+    plan = paired_sfa_cache_config(config, groups, num_blocks=12)
+    expected_bytes = 2 * draft_block_size * 64 * torch.bfloat16.itemsize
+    draft_regions = plan.kv_cache_tensors[-len(draft) :]
+    for region, name in zip(draft_regions, names):
+        assert region.layers == [name]
+        assert region.block_stride == expected_bytes
+        assert region.layer_stride == plan.num_blocks * expected_bytes
+        assert region.offset >= plan.kv_cache_tensors[-len(draft) - 1].offset
+    assert draft_regions[-1].offset - draft_regions[0].offset == 2 * plan.num_blocks * expected_bytes
+    assert paired_sfa_pool_bytes(groups) - paired_sfa_pool_bytes(target_groups) == len(draft) * expected_bytes
 
 
 def test_dspark_preserves_target_recurrent_budget_and_order():

@@ -1,0 +1,6 @@
+pr: 25210
+entries:
+  - category: feature
+    text: Enabled BF16 Kimi K3.1 GQA DSpark drafts on Atlas A3 with the optional Ascend 910 build of flash-attn-npu 0.6.0 or later.
+    model: kimi-k3.1
+    hardware: [A3]

@@ -755,8 +755,10 @@ def _reshape_combined_attention_kv_cache(
     dtype: torch.dtype,
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
+    *,
+    contiguous_planes: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create block-strided K/V views over padded physical pages."""
+    """Create K/V views over a combined backing allocation."""
     if len(kv_cache_shape) != 5 or kv_cache_shape[0] != 2:
         raise ValueError("Combined Attention cache must have shape [K/V, blocks, block_size, heads, dim].")
     dtype_size = get_dtype_size(dtype)
@@ -771,6 +773,12 @@ def _reshape_combined_attention_kv_cache(
     kernel_stride_bytes = page_stride_bytes // num_blocks_per_kv_block
     if kernel_stride_bytes < 2 * hidden_size * dtype_size:
         raise ValueError("Physical Attention page is too small for its kernel blocks.")
+    if contiguous_planes:
+        if kernel_stride_bytes != 2 * hidden_size * dtype_size:
+            raise ValueError("Contiguous attention planes require unpadded kernel blocks.")
+        # Preserve the HND or NHD ordering declared by the backend.
+        key, value = raw_cache.view(dtype).view(kv_cache_shape).unbind(0)
+        return key, value
     dense_strides = [math.prod(kv_cache_shape[dim + 1 :]) for dim in range(len(kv_cache_shape))]
     combined_cache = torch.as_strided(
         raw_cache.view(dtype),
@@ -2096,6 +2104,12 @@ def _reshape_kv_cache_v2(
                         k_dtype,
                         page_stride_bytes,
                         num_blocks_per_kv_block,
+                        contiguous_planes=(
+                            isinstance(kv_cache_spec, SlidingWindowSpec)
+                            and kv_cache_spec.is_draft
+                            and kv_cache_spec.page_size_padded is None
+                            and getattr(group.backend, "needs_contiguous_draft_kv_cache", False)
+                        ),
                     )
                 kv_caches[layer_name] = (k_cache, v_cache)
                 logger.debug(

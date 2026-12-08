@@ -5,8 +5,8 @@
 Each full-history block owns both components. Recurrent groups use disjoint
 IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
-DSpark shares full-history block IDs when its sharding matches the target,
-with a separate region in the backing for every draft layer.
+Full-attention DSpark shares block IDs when its sharding matches the target.
+Sliding-window drafts retain their own block tables and native dense pages.
 """
 
 from dataclasses import replace
@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -68,9 +69,9 @@ def paired_sfa_cache_groups(config, specs):
     # AscendMLAAttentionSpec.merge must not merge these different MLA specs.
     full = groups[0]
     assert isinstance(full.kv_cache_spec, UniformTypeKVCacheSpecs)
+    windows = {name: spec for name, spec in ordered.items() if isinstance(spec, SlidingWindowSpec)}
+    ordered = {name: spec for name, spec in ordered.items() if name not in windows}
     # Replicated and DCP-sharded attention have different logical coverage.
-    # Preserve their own block tables while retaining independent physical
-    # regions in the paired backing allocation.
     separate = {name: spec for name, spec in ordered.items() if spec.dcp_sharded != full.kv_cache_spec.dcp_sharded}
     ordered = {name: spec for name, spec in ordered.items() if name not in separate}
     if separate:
@@ -84,6 +85,11 @@ def paired_sfa_cache_groups(config, specs):
                 is_eagle_group=any(getattr(spec, "non_causal_multi_token_decode", False) for spec in separate.values()),
             )
         )
+    if windows:
+        groups.extend(_make_sliding_draft_groups(windows))
+    if not ordered:
+        return groups
+
     shared = {**full.kv_cache_spec.kv_cache_specs, **ordered}
     if any(spec.tokens_per_state != 1 for spec in shared.values()):
         raise ValueError("Shared DSpark ownership requires uncompressed full-history token slots.")
@@ -106,6 +112,30 @@ def paired_sfa_cache_groups(config, specs):
         or any(getattr(spec, "non_causal_multi_token_decode", False) for spec in ordered.values()),
     )
     return groups
+
+
+def _make_sliding_draft_groups(windows):
+    # The draft region is independent of each target and recurrent page. Retain
+    # the same manager page at both P/D endpoints for whole-page KV transfer.
+    buckets = []
+    for name, spec in windows.items():
+        if type(spec) is SlidingWindowSpec:
+            spec = replace(spec, page_size_padded=None)
+        for bucket in buckets:
+            if UniformTypeKVCacheSpecs.from_specs({**bucket, name: spec}) is not None:
+                bucket[name] = spec
+                break
+        else:
+            buckets.append({name: spec})
+
+    return [
+        KVCacheGroupSpec(
+            list(bucket),
+            UniformTypeKVCacheSpecs.from_specs(bucket),
+            is_eagle_group=any(getattr(spec, "non_causal_multi_token_decode", False) for spec in bucket.values()),
+        )
+        for bucket in buckets
+    ]
 
 
 def _paired_sfa_target_cache_groups(config, specs):

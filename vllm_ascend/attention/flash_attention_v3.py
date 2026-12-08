@@ -5,13 +5,11 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib import import_module
+from pathlib import Path
 
 import torch
 import vllm.envs as envs_vllm
-from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
-    flash_attn_with_kvcache,
-    get_scheduler_metadata,
-)
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.v1.attention.backend import (
@@ -28,6 +26,25 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, notify_kv_cache_written
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+
+
+def _load_fa3_extension():
+    try:
+        return import_module("flash_attn_npu_3")
+    except ImportError as exc:
+        if "undefined symbol: THPDtypeType" not in str(exc):
+            raise
+        # Some Ascend 910 wheels resolve Torch's Python dtype symbol from
+        # libtorch_python, which PyTorch may have loaded with local visibility.
+        from ctypes import CDLL, RTLD_GLOBAL
+
+        CDLL(str(Path(torch.__file__).parent / "lib" / "libtorch_python.so"), mode=RTLD_GLOBAL)
+        return import_module("flash_attn_npu_3")
+
+
+_fa3_extension = _load_fa3_extension()
+flash_attn_with_kvcache = _fa3_extension.flash_attn_with_kvcache
+get_scheduler_metadata = _fa3_extension.get_scheduler_metadata
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -51,6 +68,8 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
+    # The Ascend 910 paged GQA draft needs a dense K tensor and a dense V tensor.
+    needs_contiguous_draft_kv_cache = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True

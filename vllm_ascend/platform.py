@@ -21,11 +21,13 @@ from __future__ import annotations
 import math
 import os
 from importlib import import_module, util
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
+from packaging.version import Version
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -2169,7 +2171,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(config, selector) -> bool:
+def _validate_fa3_common_constraints(config, selector, *, use_draft_cache_dtype: bool = False) -> bool:
     """Validate attention properties shared by every FA3 model family."""
     if config is None or config.model_config is None:
         return False
@@ -2193,13 +2195,13 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and (use_draft_cache_dtype or config.cache_config.cache_dtype in ("auto", "float16", "bfloat16"))
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
 
 
-def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
+def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, use_draft_cache_dtype: bool = False) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
@@ -2208,12 +2210,32 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
         parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
-        and not getattr(config.quant_config, "enable_c8_quant", False)
+        and (use_draft_cache_dtype or not getattr(config.quant_config, "enable_c8_quant", False))
     )
 
 
+def _uses_kimi_gqa_dspark_fa3(spec: SpeculativeConfig, model_tag: str | None, selector) -> bool:
+    """Match the A3 BF16 Kimi GQA draft at the point where its backend is selected."""
+    if not (
+        FlashAttentionNpu3Model.KIMI_GQA_DSPARK in get_current_hardware_profile().flash_attn_npu_3_models
+        and spec.method == "dspark"
+        and model_tag == "dspark_head"
+        and "KimiK31ForConditionalGeneration" in (spec.target_model_config.hf_config.architectures or ())
+        and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
+        and selector.head_size == 64
+        and selector.dtype == torch.bfloat16
+    ):
+        return False
+
+    # The optional Ascend 910 build added the paged BF16 GQA window path in 0.6.0.
+    try:
+        return Version(version("flash-attn-npu")) >= Version("0.6.0")
+    except PackageNotFoundError:
+        return False
+
+
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
+    """Select the optional FA3 backend for compatible target and draft layers."""
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.FLASH_ATTN_NPU_3
     ):
@@ -2233,8 +2255,14 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
         and not getattr(selector, "use_pcp", False)
     )
-    if config is None or config.model_config is None:
+    if config.model_config is None:
         return False
+    if _uses_kimi_gqa_dspark_fa3(spec, getattr(backends, "model_tag", None), selector):
+        # MRV2 keeps the target config active while loading the unquantized draft.
+        # Validate the layer's KV dtype above while retaining the topology guard.
+        return _validate_fa3_common_constraints(
+            config, selector, use_draft_cache_dtype=True
+        ) and _validate_fa3_global_constraints(config, allow_local_draft=False, use_draft_cache_dtype=True)
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(

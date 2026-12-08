@@ -1784,6 +1784,26 @@ def test_v2_fused_offload_prepares_request_ownership_and_restores_tails(monkeypa
     manager.restore_copy_sfa_tails.assert_called_once_with(metadata)
 
 
+@pytest.mark.parametrize("item_shape", [(2, 128, 64), (128, 2, 64)])
+def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(item_shape):
+    shape = (2, 3, *item_shape)
+    raw = torch.zeros(shape, dtype=torch.bfloat16)
+    page_bytes = 2 * raw[0, 0].numel() * raw.element_size()
+    key, value = attn_utils._reshape_combined_attention_kv_cache(
+        raw.view(torch.int8).flatten(), shape, raw.dtype, page_bytes, contiguous_planes=True
+    )
+    assert key.is_contiguous() and value.is_contiguous()
+    assert value.data_ptr() - key.data_ptr() == key.numel() * raw.element_size()
+    key[1].fill_(7)
+    value[2].fill_(-9)
+    assert torch.all(raw[0, 1] == 7) and torch.all(raw[1, 2] == -9)
+    assert torch.count_nonzero(raw[1, :2]) == 0
+    with pytest.raises(ValueError, match="unpadded kernel blocks"):
+        attn_utils._reshape_combined_attention_kv_cache(
+            raw.view(torch.int8).flatten(), shape, raw.dtype, page_bytes + 64, contiguous_planes=True
+        )
+
+
 @pytest.mark.parametrize("splits", [1, 9, 16])
 def test_combined_attention_kernel_blocks_match_physical_rows(splits):
     shape = (2, 3 * splits, 128, 2, 256)

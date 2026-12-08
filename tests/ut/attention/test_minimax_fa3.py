@@ -5,10 +5,12 @@
 import __future__
 
 import ast
+import ctypes
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -16,6 +18,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -93,6 +96,38 @@ def execute_nodes(path, names, namespace):
     return namespace
 
 
+@pytest.mark.parametrize(
+    "error,should_retry",
+    [
+        (None, False),
+        (ImportError("undefined symbol: THPDtypeType"), True),
+        (ImportError("unrelated extension failure"), False),
+    ],
+)
+def test_fa3_wheel_import_retries_only_for_hidden_torch_symbol(monkeypatch, error, should_retry):
+    module = NS()
+    load_module = Mock(side_effect=[error, module] if error else [module])
+    load_library = Mock()
+    monkeypatch.setattr(ctypes, "CDLL", load_library)
+    namespace = execute_nodes(
+        ROOT / "vllm_ascend/attention/flash_attention_v3.py",
+        {"_load_fa3_extension"},
+        {"import_module": load_module, "Path": Path, "torch": torch},
+    )
+    if error and not should_retry:
+        with pytest.raises(ImportError, match="unrelated extension failure"):
+            namespace["_load_fa3_extension"]()
+    else:
+        assert namespace["_load_fa3_extension"]() is module
+    if should_retry:
+        library_path = Path(torch.__file__).parent / "lib" / "libtorch_python.so"
+        load_library.assert_called_once_with(str(library_path), mode=ctypes.RTLD_GLOBAL)
+        assert load_module.call_count == 2
+    else:
+        load_library.assert_not_called()
+        load_module.assert_called_once_with("flash_attn_npu_3")
+
+
 @pytest.fixture
 def profiles():
     # Execute the real immutable capability matrix without initializing a device.
@@ -108,7 +143,7 @@ def profiles():
 
 @pytest.fixture
 def selection(monkeypatch, profiles):
-    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True)
+    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True, fa3_version="0.6.0")
     target = NS(hf_config=NS(architectures=["MiniMaxM3SparseForConditionalGeneration"]))
     runtime.config = NS(
         model_config=target,
@@ -133,8 +168,17 @@ def selection(monkeypatch, profiles):
     monkeypatch.setitem(sys.modules, "vllm.config", NS(get_current_vllm_config_or_none=lambda: runtime.config))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(AttentionType=NS(DECODER="decoder")))
     monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=NS(model_tag="backbone")))
+
+    def installed_version(_):
+        if runtime.fa3_version is None:
+            raise PackageNotFoundError("flash-attn-npu")
+        return runtime.fa3_version
+
     namespace = {
         "torch": torch,
+        "Version": Version,
+        "version": installed_version,
+        "PackageNotFoundError": PackageNotFoundError,
         "HardwareCapability": profiles.HardwareCapability,
         "AttentionBackendFamily": profiles.AttentionBackendFamily,
         "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
@@ -156,6 +200,7 @@ def selection(monkeypatch, profiles):
             "_validate_fa3_global_constraints",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
+            "_uses_kimi_gqa_dspark_fa3",
             "_is_supported_flash_attn_draft",
         },
         namespace,
@@ -167,6 +212,63 @@ def selection(monkeypatch, profiles):
     runtime.select = lambda: namespace["_select_attn_backend_cls"](None, runtime.selector)
     runtime.profiles = profiles
     return runtime
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        (None, None),
+        ("device", "A2"),
+        ("device", "A5"),
+        ("version", "0.5.1.post1"),
+        ("version", None),
+        ("module", False),
+        ("tag", "backbone"),
+        ("target", "Other"),
+        ("draft", "Other"),
+        ("kv_dtype", "int8"),
+        ("head_size", 128),
+        ("dtype", torch.float16),
+        ("use_dcp", True),
+        ("pipeline_parallel_size", 2),
+        ("prefill_context_parallel_size", 2),
+        ("decode_context_parallel_size", 2),
+        ("adaptive", True),
+    ],
+)
+def test_kimi_gqa_dspark_fa3_routes_only_supported_a3_drafts(selection, option, value):
+    runtime = selection
+    runtime.device = runtime.profiles.AscendDeviceType.A3
+    runtime.config.speculative_config.target_model_config.hf_config.architectures = ["KimiK31ForConditionalGeneration"]
+    runtime.config.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    runtime.config.cache_config.cache_dtype = "int8"
+    runtime.config.quant_config = NS(enable_c8_quant=True)
+    runtime.selector.kv_cache_dtype = "bfloat16"
+    runtime.selector.head_size = 64
+    sys.modules["vllm.compilation"].backends.model_tag = "dspark_head"
+
+    if option == "device":
+        runtime.device = getattr(runtime.profiles.AscendDeviceType, value)
+    elif option == "version":
+        runtime.fa3_version = value
+    elif option == "module":
+        runtime.installed = value
+    elif option == "tag":
+        sys.modules["vllm.compilation"].backends.model_tag = value
+    elif option == "target":
+        runtime.config.speculative_config.target_model_config.hf_config.architectures = [value]
+    elif option == "draft":
+        runtime.config.speculative_config.draft_model_config.architectures = [value]
+    elif option == "kv_dtype":
+        runtime.selector.kv_cache_dtype = value
+    elif option in ("head_size", "dtype", "use_dcp"):
+        setattr(runtime.selector, option, value)
+    elif option == "adaptive":
+        runtime.config.speculative_config.enable_adaptive_verification = value
+    elif option is not None:
+        setattr(runtime.config.parallel_config, option, value)
+
+    assert ("flash_attention_v3" in runtime.select()) is (option is None)
 
 
 @pytest.mark.parametrize("device", ["A2", "A3", "A5", "_310P"])
