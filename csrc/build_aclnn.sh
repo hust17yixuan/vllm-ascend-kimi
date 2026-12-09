@@ -224,6 +224,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
         "k2q_csr"
+        "qmla_fast_meta"
         "qsa_union_inputs"
         "hisparse_resolve_residency"
     )
