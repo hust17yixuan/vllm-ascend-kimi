@@ -12,7 +12,6 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, SlidingWindowSpec
 
 from tests.ut.core.test_paired_sfa_cache import make_config, make_specs
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
@@ -21,6 +20,9 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_pool_bytes,
 )
 from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from tests.ut.kvpp_utils import make_layer_cache_configs
 
 
 @dataclass(frozen=True, kw_only=True)
