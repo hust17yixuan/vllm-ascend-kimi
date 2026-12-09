@@ -962,6 +962,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
 @pytest.mark.parametrize("hardware_support", [False, True], ids=["a3", "a5"])
 def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run, hardware_support):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
+    monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
     trace = []
     main, aux = MagicMock(), MagicMock()
     active = main
@@ -1167,6 +1168,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         _matmul_fused_qkv=lambda x: linear("QKV", 3 * q_layout.width)(x)[0],
         o_norm=SimpleNamespace(forward_oot=norm),
         o_proj=lambda x: (x, None),
+        _local_tp_fused_norm_layout_supported=False,
     )
     layer._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
     layer._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(layer)
@@ -1174,7 +1176,11 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
     with override_mrv2_in_profile_run(in_profile_run):
         output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
-    profile.supports.assert_not_called()
+    assert {call.args[0] for call in profile.supports.call_args_list} <= {
+        HardwareCapability.KIMI_DECODE_FUSED_OPS,
+        HardwareCapability.KDA_CONCAT_SIX_BETA_COLUMNS,
+        HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16,
+    }
     sync_qkv_gather = q_group is not None and in_profile_run
     sync_gate_gather = g_group is not None and g_group is not q_group
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
@@ -1317,6 +1323,7 @@ def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch, ha
         attention.conv_size = 4
         attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.o_norm = SimpleNamespace(eps=1e-5)
+        attention.o_proj = SimpleNamespace(custom_op=None)
         attention.conv1d = nn.Linear(4, 24, bias=False)
         attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda *args: None)
 

@@ -169,7 +169,7 @@ def test_pipeline_projection_retains_only_local_slot_cost():
 
 
 @pytest.mark.parametrize("draft_block_size", [128, 1536])
-def test_gqa_dspark_sliding_window_owns_native_pages_even_at_matching_dcp(draft_block_size):
+def test_gqa_dspark_sliding_window_owns_aligned_pages_even_at_matching_dcp(draft_block_size):
     config = make_config()
     config.model_config.max_model_len = 8192
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
@@ -193,7 +193,7 @@ def test_gqa_dspark_sliding_window_owns_native_pages_even_at_matching_dcp(draft_
     assert [group.layer_names for group in groups[len(target_groups) :]] == [names[:2], names[2:]]
     assert not any(group.is_eagle_group for group in groups[len(target_groups) :])
     plan = paired_sfa_cache_config(config, groups, num_blocks=12)
-    expected_bytes = 2 * draft_block_size * 64 * torch.bfloat16.itemsize
+    expected_bytes = 2 * 1536 * 64 * torch.bfloat16.itemsize
     draft_regions = plan.kv_cache_tensors[-len(draft) :]
     for region, name in zip(draft_regions, names):
         assert region.layers == [name]
