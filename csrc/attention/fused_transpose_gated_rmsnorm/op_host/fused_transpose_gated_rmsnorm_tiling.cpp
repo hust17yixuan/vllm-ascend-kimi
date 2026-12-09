@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fused_transpose_gated_rmsnorm_shape.h"
 #include "fused_transpose_gated_rmsnorm_tiling.h"
-#include "../../aiv_tiling.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "../kda_partition.h"
 
 namespace optiling {
@@ -12,7 +12,13 @@ ge::graphStatus tileKdaNorm(gert::TilingContext* context) {
     if (!readKdaNormDimensions(attrs, p) || p.capacity == 0) {
         return ge::GRAPH_FAILED;
     }
-    int64_t availableAiv = getAvailableAivCores(context, 7);
+    auto* platformInfo = context->GetPlatformInfo();
+    const auto* limit = attrs == nullptr ? nullptr : attrs->GetInt(7);
+    if (platformInfo == nullptr || limit == nullptr || *limit <= 0) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platform = platform_ascendc::PlatformAscendC(platformInfo);
+    const int64_t availableAiv = std::min<int64_t>(platform.GetCoreNumAiv(), *limit);
     const auto* eps = attrs->GetAttrPointer<float>(5);
     const auto* silu = attrs->GetInt(6);
     const auto* x = context->GetInputShape(0);
@@ -51,9 +57,14 @@ ge::graphStatus tileKdaNorm(gert::TilingContext* context) {
     workspace[0] = 0;
     context->SetBlockDim(partition.blocks);
     const bool weightFp32 = weightDesc->GetDataType() == ge::DT_FLOAT;
-    const bool fp32Bs12 = weightFp32 && *silu == 0 && p.tokens == p.capacity && p.gateStride == width &&
+    const bool bs12 = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950 &&
+        *silu == 0 && p.tokens == p.capacity && p.gateStride == width &&
         vllm_ascend::isKdaBs12Layout(p.tpSize, p.capacity, p.rankHeads, partition);
-    context->SetTilingKey(fp32Bs12 ? 4 : ((*silu != 0 ? 2 : 0) + (weightFp32 ? 1 : 0)));
+    if (bs12 && !weightFp32 && *eps == 1.0e-6f) {
+        context->SetTilingKey(6);
+    } else {
+        context->SetTilingKey(bs12 ? (weightFp32 ? 4 : 5) : ((*silu != 0 ? 2 : 0) + (weightFp32 ? 1 : 0)));
+    }
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace

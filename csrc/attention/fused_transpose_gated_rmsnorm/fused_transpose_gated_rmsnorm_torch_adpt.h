@@ -2,17 +2,10 @@
 #pragma once
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "kda_partition.h"
 #include <acl/acl_rt.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-#include <algorithm>
 #include <cstdint>
 #include <limits>
-#ifdef VLLM_ASCEND_KDA_LEGACY_BS12
-#include "../kda_gated_norm/fused_transpose_gated_rmsnorm.h"
-#endif
 
 namespace vllm_ascend {
 using at::Tensor;
@@ -74,29 +67,12 @@ inline Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& rece
   const auto status = aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &vectorCores);
   TORCH_CHECK(status == ACL_SUCCESS && vectorCores > 0, "Could not query available AIV cores: ", status);
   const int64_t availableAiv = vectorCores;
-#ifdef VLLM_ASCEND_KDA_LEGACY_BS12
-  const auto partition = partitionKdaTokens(capacity, tpSize, availableAiv);
-  const float epsF = static_cast<float>(eps);
-  const bool weightFp32 = wContig.scalar_type() == at::kFloat;
-  if (!weightFp32 && !isSilu && numActualTokens == capacity && gateStride == width &&
-      isKdaBs12Layout(tpSize, capacity, rankHeads, partition)) {
-    auto stream = c10_npu::getCurrentNPUStream();
-    at_npu::native::OpCommand::RunOpApiV2("fused_transpose_gated_rmsnorm", [=]() -> int {
-      return launch_fused_transpose_gated_rmsnorm_legacy_bs12(
-          stream.stream(false), partition.blocks, xContig.data_ptr(), gateTensor.data_ptr(), wContig.data_ptr(),
-          sendBuf.data_ptr(), tpSize, capacity, numActualTokens, rankHeads, partition.chunksPerRank,
-          partition.tokensPerChunk, epsF);
-    });
-  } else
-#endif
-  {
-    // Expose the strided single-rank gate as one contiguous storage view to ACLNN.
-    const int64_t span = directlyStrided ? (capacity - 1) * gateStride + width : gateTensor.numel();
-    const auto gateStorage = gateTensor.as_strided({span}, {1});
-    const int64_t siluFlag = isSilu ? 1 : 0;
-    EXEC_NPU_CMD(aclnnFusedTransposeGatedRmsnorm, xContig, gateStorage, wContig, numActualTokens, tpSize, capacity,
-                 rankHeads, gateStride, eps, siluFlag, availableAiv, sendBuf);
-  }
+  // Expose the strided single-rank gate as one contiguous storage view to ACLNN.
+  const int64_t span = directlyStrided ? (capacity - 1) * gateStride + width : gateTensor.numel();
+  const auto gateStorage = gateTensor.as_strided({span}, {1});
+  const int64_t siluFlag = isSilu ? 1 : 0;
+  EXEC_NPU_CMD(aclnnFusedTransposeGatedRmsnorm, xContig, gateStorage, wContig, numActualTokens, tpSize, capacity,
+               rankHeads, gateStride, eps, siluFlag, availableAiv, sendBuf);
   return sendBuf;
 }
 

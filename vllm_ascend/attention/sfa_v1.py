@@ -2099,6 +2099,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         capacity: int,
         finish_gate: Callable[[], torch.Tensor],
     ) -> bool:
+        if not get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            return False
         post_gate = getattr(torch.ops._C_ascend, "mega_post_sfa_gate", None)
         finish_gate_raw = getattr(finish_gate, "raw", None)
         if post_gate is None or finish_gate_raw is None or attn_output.dtype != torch.bfloat16:

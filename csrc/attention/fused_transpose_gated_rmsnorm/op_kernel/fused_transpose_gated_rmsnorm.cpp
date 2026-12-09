@@ -235,7 +235,8 @@ class FusedTransposeGatedRmsnormKernel {
   __aicore__ inline void Process(TPipe& pipe, int32_t tpSize, int32_t capacity, int32_t numActualTokens,
                                 int32_t rankHeads, int32_t chunksPerRank, int32_t tokPerChunk, float eps,
                                 int32_t gateStride);
-  __aicore__ inline void ProcessFp32Bs12(TPipe& pipe, float eps);
+  template <bool kWeightFp32>
+  __aicore__ inline void ProcessBs12(TPipe& pipe, float eps);
 
  private:
   GlobalTensor<bfloat16_t> xGm, gGm, yGm, wGmB;
@@ -370,7 +371,8 @@ __aicore__ inline void FusedTransposeGatedRmsnormKernel::Process(
 }
 
 // The full BS12 production layout assigns six adjacent tokens of one rank to each AIV.
-__aicore__ inline void FusedTransposeGatedRmsnormKernel::ProcessFp32Bs12(TPipe& pipe, float eps) {
+template <bool kWeightFp32>
+__aicore__ inline void FusedTransposeGatedRmsnormKernel::ProcessBs12(TPipe& pipe, float eps) {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
   constexpr int32_t kRanks = 8;
   constexpr int32_t kCapacity = 48;
@@ -392,12 +394,16 @@ __aicore__ inline void FusedTransposeGatedRmsnormKernel::ProcessFp32Bs12(TPipe& 
   auto yUb = ub[kWeightSpace + kTile * 2U];
   constexpr uint16_t kRowBlocks = kWidth * sizeof(bfloat16_t) / 32U;
   const DataCopyParams xParams{kRows, kRowBlocks, (kRanks - 1U) * kRowBlocks, 0};
-  DataCopy(buffer.Get<float>(), wGmF, HEAD_DIM);
+  if constexpr (kWeightFp32) {
+    DataCopy(buffer.Get<float>(), wGmF, HEAD_DIM);
+  } else {
+    DataCopy(ub, wGmB, HEAD_DIM);
+  }
   DataCopy(xUb, xGm[xOffset], xParams);
   DataCopy(gUb, gGm[gateOffset], kTile);
   SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
   WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-  ComputeGatedRmsNorm128Regbase<false, true>(
+  ComputeGatedRmsNorm128Regbase<false, kWeightFp32>(
       reinterpret_cast<__ubuf__ bfloat16_t*>(xUb.GetPhyAddr()),
       reinterpret_cast<__ubuf__ bfloat16_t*>(gUb.GetPhyAddr()), reinterpret_cast<__ubuf__ uint8_t*>(ub.GetPhyAddr()),
       reinterpret_cast<__ubuf__ bfloat16_t*>(yUb.GetPhyAddr()), kRows * kHeads, eps);
@@ -413,17 +419,28 @@ extern "C" __global__ __aicore__ void fused_transpose_gated_rmsnorm(
   REGISTER_TILING_DEFAULT(FusedTransposeGatedRmsnormTilingData);
   TPipe pipe;
   FusedTransposeGatedRmsnormKernel op;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+  // The default epsilon key needs no device read of the tiling data.
+  if (TILING_KEY_IS(6)) {
+    op.Init<false>(x, gate, weight, output);
+    op.ProcessBs12<false>(pipe, 1.0e-6f);
+    return;
+  }
+#endif
   GET_TILING_DATA(data, tiling);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
   if (TILING_KEY_IS(4)) {
     op.Init<true>(x, gate, weight, output);
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 220)
-    // Key 4 is an A5 specialization. A3 uses the same generic FP32-weight math.
-    op.Process<false, true>(pipe, data.tpSize, data.capacity,
-        data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
-#else
-    op.ProcessFp32Bs12(pipe, data.eps);
+    op.ProcessBs12<true>(pipe, data.eps);
+    return;
+  }
+  if (TILING_KEY_IS(5)) {
+    op.Init<false>(x, gate, weight, output);
+    op.ProcessBs12<false>(pipe, data.eps);
+    return;
+  }
 #endif
-  } else if (TILING_KEY_IS(0)) {
+  if (TILING_KEY_IS(0)) {
     op.Init<false>(x, gate, weight, output);
     op.Process<false, false>(pipe, data.tpSize, data.capacity,
         data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);

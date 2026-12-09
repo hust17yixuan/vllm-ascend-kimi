@@ -2,7 +2,7 @@
 #include "fast_concat_qkv_beta_shape.h"
 #include "fast_concat_qkv_beta_tiling.h"
 #include "register/op_impl_registry.h"
-#include "../../aiv_tiling.h"
+#include "tiling/platform/platform_ascendc.h"
 
 #include <algorithm>
 
@@ -20,12 +20,15 @@ static ge::graphStatus TilingFastConcatQkvBeta(gert::TilingContext* context) {
     if (betaWidth == 0) {
         return ge::GRAPH_FAILED;
     }
+    auto* platformInfo = context->GetPlatformInfo();
+    const auto* attrs = context->GetAttrs();
+    const auto* limit = attrs == nullptr ? nullptr : attrs->GetInt(0);
+    if (platformInfo == nullptr || limit == nullptr || *limit <= 0) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platform = platform_ascendc::PlatformAscendC(platformInfo);
     if (betaWidth == 6) {
-        auto* platformInfo = context->GetPlatformInfo();
-        if (platformInfo == nullptr) {
-            return ge::GRAPH_FAILED;
-        }
-        const auto socVersion = platform_ascendc::PlatformAscendC(platformInfo).GetSocVersion();
+        const auto socVersion = platform.GetSocVersion();
         if (socVersion != platform_ascendc::SocVersion::ASCEND910_93 &&
             socVersion != platform_ascendc::SocVersion::ASCEND910B) {
             return ge::GRAPH_FAILED;
@@ -38,7 +41,7 @@ static ge::graphStatus TilingFastConcatQkvBeta(gert::TilingContext* context) {
     data.set_rows(rows);
     data.set_qkvWidth(static_cast<int32_t>(qkvShape.GetDim(1)));
     data.set_betaWidth(static_cast<int32_t>(betaWidth));
-    const int64_t blockDim = std::min<int64_t>(getAvailableAivCores(context, 0), rows);
+    const int64_t blockDim = std::min<int64_t>(rows, std::min<int64_t>(platform.GetCoreNumAiv(), *limit));
     if (blockDim <= 0 || rows > std::numeric_limits<int32_t>::max() - blockDim) {
         return ge::GRAPH_FAILED;
     }

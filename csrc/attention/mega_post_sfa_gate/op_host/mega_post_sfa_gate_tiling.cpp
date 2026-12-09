@@ -2,7 +2,7 @@
 #include "mega_post_sfa_gate_shape.h"
 #include "mega_post_sfa_gate_tiling.h"
 #include "register/op_impl_registry.h"
-#include "../../aiv_tiling.h"
+#include "tiling/platform/platform_ascendc.h"
 
 #include <algorithm>
 
@@ -24,7 +24,14 @@ static ge::graphStatus TilingMegaPostSfaGate(gert::TilingContext* context) {
     data.set_oCap(static_cast<uint32_t>(p.oCap));
     const int64_t rows = p.tpSize * p.oCap;
     const int64_t tiles = (p.chunkSize + 2047) / 2048;
-    const int64_t blockDim = std::min(getAvailableAivCores(context, 5), rows);
+    auto* platformInfo = context->GetPlatformInfo();
+    const auto* attrs = context->GetAttrs();
+    const auto* limit = attrs == nullptr ? nullptr : attrs->GetInt(5);
+    if (platformInfo == nullptr || limit == nullptr || *limit <= 0) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platform = platform_ascendc::PlatformAscendC(platformInfo);
+    const int64_t blockDim = std::min<int64_t>(rows, std::min<int64_t>(platform.GetCoreNumAiv(), *limit));
     if (blockDim <= 0 || rows * tiles > std::numeric_limits<uint32_t>::max() - blockDim) {
         return ge::GRAPH_FAILED;
     }
@@ -36,9 +43,9 @@ static ge::graphStatus TilingMegaPostSfaGate(gert::TilingContext* context) {
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
     context->GetWorkspaceSizes(1)[0] = 0;
-    const auto socVersion = platform_ascendc::PlatformAscendC(context->GetPlatformInfo()).GetSocVersion();
-    const bool isBs12 = socVersion == platform_ascendc::SocVersion::ASCEND950 &&
-        p.tLocal == 48 && p.gateCap == 48 && p.oCap == 48 && p.chunkSize == 1536;
+    // Only A5 has BS12 specializations. A3 always uses the UB-vector kernel.
+    const bool isBs12 = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950 &&
+                        p.tLocal == 48 && p.gateCap == 48 && p.oCap == 48 && p.chunkSize == 1536;
     const uint64_t key = isBs12 && p.tpSize == 8 ? 1 : (isBs12 && p.tpSize == 1 ? 2 : 0);
     context->SetTilingKey(key);
     return ge::GRAPH_SUCCESS;

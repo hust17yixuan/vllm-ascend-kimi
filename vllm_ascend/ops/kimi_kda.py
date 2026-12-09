@@ -82,9 +82,13 @@ def _kda_bfg_stream() -> torch.npu.Stream:
 
 
 def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
-    fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
-    if fast_concat is not None and qkv.shape[-1] + beta.shape[-1] <= 7680:
-        return fast_concat(qkv, beta)
+    profile = get_current_hardware_profile()
+    if profile.supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+        beta_width = beta.shape[-1]
+        if beta_width != 6 or profile.supports(HardwareCapability.KDA_CONCAT_SIX_BETA_COLUMNS):
+            fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
+            if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
+                return fast_concat(qkv, beta)
     return torch.cat((qkv, beta), dim=-1)
 
 
@@ -572,7 +576,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         beta = self.b_proj(q_hidden)[0]
 
         gate_layout = self.gate_layout
-        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        fused_norm = None
+        if get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
         o_proj = getattr(self.o_proj, "custom_op", None)
         use_fused_norm = (
             fused_norm is not None
@@ -991,7 +997,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             maybe_save_kv_layer_to_connector("", [])
 
     def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
-        # The native A3 and A5 builds register this operator.
+        if not get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            return False
         fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
         if (
             fused_norm is None

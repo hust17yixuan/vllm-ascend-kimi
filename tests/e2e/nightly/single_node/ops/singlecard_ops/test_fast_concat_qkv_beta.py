@@ -37,12 +37,31 @@ def test_fast_concat_qkv_beta_padded_rows(rows, q_width, offset):
     assert torch.equal(actual.cpu().view(torch.int16), expected)
 
 
-@pytest.mark.parametrize("beta_stride", [12, 16])
-def test_fast_concat_qkv_beta_graph(beta_stride):
+@pytest.mark.parametrize(
+    "rows,q_width,b_width,beta_stride",
+    [
+        (384, 4608, 12, 12),
+        (384, 4608, 12, 16),
+        *[
+            pytest.param(
+                64,
+                2304,
+                6,
+                stride,
+                marks=pytest.mark.skipif(
+                    get_ascend_device_type() != AscendDeviceType.A3, reason="Six columns require A3"
+                ),
+            )
+            for stride in (6, 16)
+        ],
+    ],
+)
+def test_fast_concat_qkv_beta_graph(rows, q_width, b_width, beta_stride):
     op = torch.ops._C_ascend.fast_concat_qkv_beta
-    qkv = torch.ones((384, 4608), device="npu", dtype=torch.bfloat16)
-    beta = torch.zeros((384, beta_stride), device="npu", dtype=torch.bfloat16)[:, :12]
-    op(qkv, beta)
+    qkv = torch.ones((rows, q_width), device="npu", dtype=torch.bfloat16)
+    beta = torch.zeros((rows, beta_stride), device="npu", dtype=torch.bfloat16)[:, :b_width]
+    expected = torch.cat((qkv.cpu(), beta.cpu()), dim=1)
+    assert torch.equal(op(qkv, beta).cpu(), expected)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
@@ -60,3 +79,12 @@ def test_fast_concat_qkv_beta_invalid_layout():
         op(qkv, torch.empty((2, 13), device="npu", dtype=torch.bfloat16))
     with pytest.raises(RuntimeError, match="same NPU"):
         op(qkv, torch.empty((2, 12), dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 six-column rejection")
+@pytest.mark.parametrize("rows", [0, 64])
+def test_fast_concat_qkv_beta_rejects_six_columns_on_a5(rows):
+    qkv = torch.empty((rows, 2304), device="npu", dtype=torch.bfloat16)
+    beta = torch.empty((rows, 16), device="npu", dtype=torch.bfloat16)[:, :6]
+    with pytest.raises(RuntimeError, match="six beta columns only on Ascend A3"):
+        torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)

@@ -44,18 +44,19 @@ general layouts. Tiling partitions token chunks across ranks using the
 current AIV budget and the platform capacity. The AIV budget is part of the
 internal ACLNN tiling signature.
 
-On A5, the contiguous BF16 sigmoid decode case with eight ranks, 48 valid tokens,
-12 local heads and an eight-by-eight partition launches the original BS12
-device image. The exact 64-block requirement belongs to this image. General
-layouts and smaller AIV budgets use the ACLNN kernel. The TP8/DCP8 path
+On A5, contiguous sigmoid Decode with eight ranks, 48 valid tokens and 12
+local heads uses a specialized ACLNN tiling key per weight dtype when the
+runtime partition assigns six tokens to each of 64 blocks. The BF16 key for
+the default epsilon avoids reading the tiling data. All keys reuse the
+register-based RMSNorm and gate calculation. Other shapes and budgets
+use the general ACLNN tiling. The TP8/DCP8 path
 uses the single-rank `.out` overload with the same source and output buffers.
 A row-strided rank-local gate is passed through a storage view.
 
 A3 uses Arch 22 UB vector instructions for FP32 RMS reduction, weight
 multiplication and sigmoid/SiLU gating, with one final cast to BF16. It reuses
 the rank/token tiling and DMA path, including TP16 with six heads per shard.
-The A5 register kernel and original BS12 device image remain A5-only. The
-FP32 BS12 tiling key uses the generic vector path on A3. The rank-local
+The A3 kernel uses general tiling for the BS12 shape. The rank-local
 selector supports one through twelve heads on both devices.
 
 ## Validation
@@ -65,3 +66,22 @@ covers BF16 BS12, FP32 weights, SiLU, nonuniform inputs, zero-padded tokens,
 Meta layout, and ACL Graph replay of TP16 packing and rank-local output aliasing.
 The A3 extension requires an A3 CANN build and device accuracy and performance
 validation; CPU selector tests do not execute the device arithmetic.
+
+## A3 validation coverage
+
+The A3-only `TestFusedTransposeGatedRmsnormA3` single-card cases call the
+registered ACLNN operator directly. They cover BF16 inputs, BF16/FP32 weights,
+sigmoid/SiLU, heads 1/6/12, TP1/3/8/16, capacities 47/48/49, empty inputs,
+padding, Meta layout and ACL Graph replay. The `.out` cases verify separate
+and aliased input/output buffers, strided gates and the modified input view.
+An independent PyTorch FP32 calculation is cast to BF16 and compared with
+`rtol=8e-3, atol=2e-3`; padding and unchanged inputs are checked exactly.
+Loading or registration failures fail these cases on A3.
+
+A3 (`ascend910_93`) uses the existing general tiling keys 0–3 and ACLNN
+two-stage adapter. No changes to the shared interface or A5 implementation
+are needed for this coverage. Run these cases on one A3 NPU:
+
+```bash
+pytest -v tests/e2e/nightly/single_node/ops/singlecard_ops/test_fused_transpose_gated_rmsnorm.py::TestFusedTransposeGatedRmsnormA3
+```

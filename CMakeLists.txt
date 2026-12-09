@@ -212,22 +212,6 @@ if(SOC_VERSION MATCHES "ascend950|ascend910_93.*")
   include(csrc/attention/kda_packed_conv/kernels.cmake)
 endif()
 
-if(SOC_VERSION MATCHES "^ascend(950|910_93)")
-  target_compile_definitions(vllm_ascend_C PRIVATE
-    VLLM_ASCEND_ACLNN_FAST_CONCAT
-    VLLM_ASCEND_ACLNN_DSA_GATE
-    VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
-  )
-endif()
-if(SOC_VERSION MATCHES "^ascend910_93")
-  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_FAST_CONCAT_A3)
-endif()
-
-if(SOC_VERSION MATCHES "ascend950")
-  include(csrc/attention/kda_gated_norm/kernels.cmake)
-  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_KDA_LEGACY_BS12)
-endif()
-
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   target_link_libraries(
     vllm_ascend_C

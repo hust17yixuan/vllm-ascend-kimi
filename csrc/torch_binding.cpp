@@ -37,15 +37,9 @@
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
-#ifdef VLLM_ASCEND_ACLNN_FAST_CONCAT
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
-#endif
-#ifdef VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
-#endif
-#ifdef VLLM_ASCEND_ACLNN_DSA_GATE
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
-#endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -3363,22 +3357,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("qsa_union_inputs", torch::kPrivateUse1,
              &vllm_ascend::npu_qsa_union_inputs);
-#ifdef VLLM_ASCEND_ACLNN_FAST_CONCAT
     ops.def("fast_concat_qkv_beta(Tensor qkv, Tensor beta) -> Tensor");
     ops.impl("fast_concat_qkv_beta", torch::kPrivateUse1, &vllm_ascend::fastConcatQkvBeta);
-#endif
-#ifdef VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
     ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
             "int num_actual_tokens, float eps, bool is_silu=False) -> Tensor");
-    ops.def("fused_transpose_gated_rmsnorm.out(Tensor x, Tensor received_gate, Tensor weight, "
+    ops.def("fused_transpose_gated_rmsnorm.out(Tensor(a) x, Tensor received_gate, Tensor weight, "
             "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
     ops.impl("fused_transpose_gated_rmsnorm.out", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnormImpl);
     ops.impl("fused_transpose_gated_rmsnorm", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnorm);
-#endif
-#ifdef VLLM_ASCEND_ACLNN_DSA_GATE
     ops.def("mega_post_sfa_gate(Tensor attn_out, Tensor gate_raw, int t_local, int tp_size, int chunk_size, int gate_cap, int o_cap) -> Tensor");
     ops.impl("mega_post_sfa_gate", torch::kPrivateUse1, &vllm_ascend::megaPostSfaGate);
-#endif
 
 
     ops.def(

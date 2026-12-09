@@ -2,9 +2,11 @@
 #pragma once
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
+#include <acl/acl_base_rt.h>
 #include <acl/acl_rt.h>
 #include <algorithm>
 #include <limits>
+#include <string_view>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 namespace vllm_ascend {
@@ -18,17 +20,19 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
   const int64_t numRows = qkv.size(0);
   const int64_t qkvWidth = qkv.size(1);
   const int64_t betaWidth = beta.size(1);
-#ifdef VLLM_ASCEND_FAST_CONCAT_A3
+  c10_npu::NPUGuard guard(qkv.device());
   const bool narrowBeta = betaWidth == 6;
-#else
-  constexpr bool narrowBeta = false;
-#endif
+  if (narrowBeta) {
+    const char* socName = aclrtGetSocName();
+    constexpr std::string_view a3SocPrefix = "Ascend910_93";
+    TORCH_CHECK(socName != nullptr && std::string_view(socName).substr(0, a3SocPrefix.size()) == a3SocPrefix,
+                "fast_concat_qkv_beta supports six beta columns only on Ascend A3");
+  }
   TORCH_CHECK(
       qkvWidth > 0 && qkvWidth % 16 == 0 && (narrowBeta || betaWidth >= 12) && betaWidth % 2 == 0 &&
           qkvWidth <= 7680 && betaWidth <= 7680 - qkvWidth,
       "fast_concat_qkv_beta unsupported width");
 
-  c10_npu::NPUGuard guard(qkv.device());
   at::Tensor qkvC = qkv.contiguous();
   at::Tensor packed = at::empty({numRows, qkvWidth + betaWidth}, qkvC.options());
   if (numRows == 0) {

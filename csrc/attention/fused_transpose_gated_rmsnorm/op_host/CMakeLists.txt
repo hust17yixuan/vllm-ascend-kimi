@@ -15,4 +15,6 @@ if(NOT BUILD_OPS_RTY_KERNEL)
     target_include_directories(${OPHOST_NAME}_tiling_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
-add_ops_tiling_keys(OP_NAME FusedTransposeGatedRmsnorm COMPUTE_UNIT ${ASCEND_COMPUTE_UNIT} TILING_KEYS 0 1 2 3 4)
+add_ops_tiling_keys(OP_NAME FusedTransposeGatedRmsnorm COMPUTE_UNIT ascend950 TILING_KEYS 0 1 2 3 4 5 6)
+
+add_ops_tiling_keys(OP_NAME FusedTransposeGatedRmsnorm COMPUTE_UNIT ascend910_93 TILING_KEYS 0 1 2 3)
