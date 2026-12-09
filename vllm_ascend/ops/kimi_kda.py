@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
+from contextlib import nullcontext
 from functools import wraps
 from importlib.util import find_spec
 from os import getenv
@@ -75,6 +76,7 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format, npu
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
 _BF16_NZ_OUT_ALIGNMENT = 16
+_BETA_OUTPUT_ALIGNMENT = 16
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -428,6 +430,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            # Bind Ascend's linear policy on every device. Linear decides which
+            # weight layout and GEMM are supported; scheduling is independent.
+            for projection in (self.b_proj, self.g_proj):
+                projection.quant_method = AscendUnquantizedLinearMethod()
+                projection.prefer_transposed_nz = True
+            self.b_proj.output_projection_alignment = _BETA_OUTPUT_ALIGNMENT
             o_proj = getattr(self.o_proj, "custom_op", None)
             self._local_tp_fused_norm_layout_supported = (
                 isinstance(o_proj, OProjRowParallelOp)
@@ -607,9 +615,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if gather_work is not None:
             gather_work.wait()
 
+        gathered_ready = main.record_event()
+        with npu_stream_switch(aux):
+            aux.wait_event(gathered_ready)
+            q_hidden.record_stream(aux)
+            beta = self.b_proj(q_hidden)[0]
+            beta_ready = aux.record_event()
         quantized = self._quantize_fused_qkv(q_hidden)
+        # Order the projections after beta while its GEMM covers input quantization.
+        main.wait_event(beta_ready)
+        beta.record_stream(main)
         qkv = self._matmul_fused_qkv(quantized)
-        beta = self.b_proj(q_hidden)[0]
 
         gate_layout = self.gate_layout
         fused_norm = None
@@ -637,57 +653,62 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         elif gate_layout.group is not None:
             gate_hidden = gate_layout.group.all_gather(owner, dim=0)
 
-        packed_qkv_beta = None
+        inputs_ready = main.record_event()
         received_for_conv = None
-        qkv_beta_ready = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
-            packed_qkv_beta = _pack_qkv_beta(qkv, beta)
-            if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
-                # The exchange must wait for packing, and can start while G runs on main.
-                qkv_beta_ready = main.record_event()
-        gate = self.g_proj(gate_hidden)[0]
-        if gate_layout.group is not None:
-            gate = gate.contiguous()
-        if packed_qkv_beta is not None:
-            if qkv_beta_ready is not None:
-                with npu_stream_switch(aux):
-                    aux.wait_event(qkv_beta_ready)
-                    packed_qkv_beta.record_stream(aux)
-                    received = layout.all_to_all(packed_qkv_beta)
-                main.wait_stream(aux)
-                received.record_stream(main)
-            else:
-                received = layout.all_to_all(packed_qkv_beta)
-            if (
-                self.use_recoverssm
-                and self.num_heads == 96
-                and layout.head_dim == 128
-                and (
-                    layout.size == 8
-                    or (
-                        layout.size == 16
-                        and get_current_hardware_profile().supports(HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16)
+            use_aiv = getenv("HCCL_OP_EXPANSION_MODE") in ("AIV", "AIV_ONLY")
+            if use_aiv:
+                # Keep the AIV collective on main. Convolution may consume
+                # its result on aux while the main stream projects the gate.
+                received = layout.all_to_all(_pack_qkv_beta(qkv, beta))
+                inputs_ready = main.record_event()
+            with npu_stream_switch(aux):
+                aux.wait_event(inputs_ready)
+                if use_aiv:
+                    received.record_stream(aux)
+                else:
+                    qkv.record_stream(aux)
+                    beta.record_stream(aux)
+                    received = layout.all_to_all(_pack_qkv_beta(qkv, beta))
+                if (
+                    self.use_recoverssm
+                    and self.num_heads == 96
+                    and layout.head_dim == 128
+                    and (
+                        layout.size == 8
+                        or (
+                            layout.size == 16
+                            and get_current_hardware_profile().supports(HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16)
+                        )
                     )
-                )
-                and self.num_spec + 1 in (4, 8)
-                and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta")
-            ):
-                received_for_conv = received.view(layout.size, capacity, 3 * layout.heads * layout.head_dim + layout.heads)
-            else:
-                qkv, beta = layout.restore_qkv_beta(received, capacity)
+                    and self.num_spec + 1 in (4, 8)
+                    and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta")
+                ):
+                    received_for_conv = received.view(
+                        layout.size, capacity, 3 * layout.heads * layout.head_dim + layout.heads
+                    )
+                else:
+                    qkv, beta = layout.restore_qkv_beta(received, capacity)
         else:
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
 
+        # No communication/conv join precedes G. Aux waits on the input event
+        # recorded before G, so convolution can run alongside this projection.
+        gate = self.g_proj(gate_hidden)[0]
+        if gate_layout.group is not None:
+            gate = gate.contiguous()
+        gate_ready = main.record_event() if gate_layout.group is not None else None
         received_gate = gate if gate_layout.group is None else None
 
         def launch_gate_exchange():
             nonlocal received_gate
             with npu_stream_switch(aux):
                 # Only the G exchange forks after convolution, alongside the recurrent kernel.
-                aux.wait_stream(main)
+                assert gate_ready is not None
+                aux.wait_event(gate_ready)
                 gate.record_stream(aux)
                 received_gate = gate_layout.all_to_all(gate)
 
@@ -698,6 +719,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             core_out,
             launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
             packed_qkv_beta=received_for_conv,
+            conv_stream=aux,
+            inputs_ready=inputs_ready,
         )
         if gate_layout.group is not None:
             if received_gate is None:
@@ -910,6 +933,48 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             out=output,
         )
 
+    def _submit_causal_conv1d(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights_t: torch.Tensor,
+        conv_state: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cache_indices: torch.Tensor,
+        initial_state_mode: torch.Tensor | None,
+        *,
+        run_mode: int,
+        max_query_len: int = -1,
+        num_accepted_tokens: torch.Tensor | None = None,
+        stream=None,
+    ):
+        """Submit convolution and return its completion event to the consumer."""
+        with npu_stream_switch(stream) if stream is not None else nullcontext():
+            if stream is not None:
+                for tensor in (
+                    mixed_qkv,
+                    conv_weights_t,
+                    conv_state,
+                    query_start_loc,
+                    cache_indices,
+                    initial_state_mode,
+                    num_accepted_tokens,
+                ):
+                    if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
+                        tensor.record_stream(stream)
+            output = self._run_causal_conv1d(
+                mixed_qkv,
+                conv_weights_t,
+                conv_state,
+                query_start_loc,
+                cache_indices,
+                initial_state_mode,
+                run_mode=run_mode,
+                max_query_len=max_query_len,
+                num_accepted_tokens=num_accepted_tokens,
+            )
+            conv_done = stream.record_event() if stream is not None else None
+        return output, conv_done
+
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
         if self.conv1d.weight.is_meta:
@@ -1063,7 +1128,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         return True
 
     def _forward_core(
-        self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None, packed_qkv_beta=None
+        self,
+        mixed_qkv,
+        g1,
+        beta,
+        core_attn_out,
+        *,
+        beta_is_preprocessed=False,
+        launch_gate=None,
+        packed_qkv_beta=None,
+        conv_stream=None,
+        inputs_ready=None,
     ):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
         forward_context = get_forward_context()
@@ -1081,100 +1156,134 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # locks, connector waits) would break the graph. Waiting here still
         # orders the deferred mamba state copy and the layer load before the
         # conv/recurrent kernels touch mamba state.
-        wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        use_recoverssm = self.use_recoverssm
-        conv_state, recurrent_state = self.kv_cache
-        conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
-        spec_masks = attn_metadata.spec_sequence_masks
-        spec_token_indices = attn_metadata.spec_token_indx
-        non_spec_token_indices = attn_metadata.non_spec_token_indx
-
-        use_spec = (
-            attn_metadata.num_spec_decodes > 0 and attn_metadata.spec_state_indices_tensor is not None
-            if use_recoverssm
-            else spec_masks is not None
-        )
-        spec_conv_meta = None
-        if use_spec:
-            spec_meta = attn_metadata.spec_decode_metadata
-            assert spec_meta is not None
-            spec_conv_meta = spec_meta.spec_causal_conv1d
-
-        used_packed_conv = False
-        if packed_qkv_beta is not None:
-            assert self.qkv_layout is not None
-            if (
-                spec_conv_meta is not None
-                and attn_metadata.num_prefills == 0
-                and attn_metadata.num_decodes == 0
-                and num_actual_tokens > 0
-                and (spec_conv_meta.num_accepted_tokens is not None)
-            ):
-                max_query_len = self.num_spec + 1
-                cache_indices = spec_conv_meta.cache_indices
-                if cache_indices.ndim == 2:
-                    cache_indices = cache_indices[:, 0]
-                qsl = spec_conv_meta.query_start_loc
-                accepted = spec_conv_meta.num_accepted_tokens
-                if (
-                    packed_qkv_beta.dtype == conv_weights_t.dtype == conv_state.dtype == torch.bfloat16
-                    and packed_qkv_beta.is_contiguous()
-                    and conv_weights_t.is_contiguous()
-                    and conv_weights_t.shape == (4, 36864)
-                    and conv_state.ndim == 3
-                    and conv_state.shape[2] == 36864
-                    and conv_state.shape[1] >= max_query_len + 2
-                    and conv_state.stride(2) == 1
-                    and conv_state.stride(1) == 36864
-                    and conv_state.stride(0) % 16 == 0
-                    and qsl.is_contiguous()
-                    and accepted.is_contiguous()
-                    and cache_indices.numel() >= qsl.numel() - 1
-                    and accepted.numel() >= qsl.numel() - 1
+        main = torch.npu.current_stream() if conv_stream is not None else None
+        # Restored QKV/beta belong to aux. Prepare their token subsets there
+        # too, without making main wait for communication ahead of gating.
+        with npu_stream_switch(conv_stream) if conv_stream is not None else nullcontext():
+            if conv_stream is not None:
+                assert inputs_ready is not None
+                conv_stream.wait_event(inputs_ready)
+                for tensor in (
+                    mixed_qkv,
+                    packed_qkv_beta,
+                    g1,
+                    beta,
+                    attn_metadata.spec_token_indx,
+                    attn_metadata.non_spec_token_indx,
                 ):
-                    mixed_qkv, beta = torch.ops._C_ascend.causal_conv1d_update_packed_qkv_beta(
-                        packed_qkv_beta, conv_state, conv_weights_t, qsl, cache_indices, accepted, max_query_len
-                    )
-                    used_packed_conv = True
-            if not used_packed_conv:
-                mixed_qkv, beta = self.qkv_layout.restore_qkv_beta(packed_qkv_beta, packed_qkv_beta.shape[1])
+                    if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
+                        tensor.record_stream(conv_stream)
+            # The convolution stream consumes the loaded state. Its completion
+            # event also orders the subsequent main-stream recurrent consumer.
+            wait_for_kv_layer_from_connector(self.prefix)
+            record_attention_compute_start()
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            use_recoverssm = self.use_recoverssm
+            conv_state, recurrent_state = self.kv_cache
+            conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+            spec_masks = attn_metadata.spec_sequence_masks
+            spec_token_indices = attn_metadata.spec_token_indx
+            non_spec_token_indices = attn_metadata.non_spec_token_indx
 
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
-        if use_recoverssm:
-            beta = beta[:, :num_actual_tokens]
-        else:
-            beta = _prepare_beta(beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+            use_spec = (
+                attn_metadata.num_spec_decodes > 0 and attn_metadata.spec_state_indices_tensor is not None
+                if use_recoverssm
+                else spec_masks is not None
+            )
+            spec_conv_meta = None
+            if use_spec:
+                spec_meta = attn_metadata.spec_decode_metadata
+                assert spec_meta is not None
+                spec_conv_meta = spec_meta.spec_causal_conv1d
 
-        if use_spec:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                mixed_spec = mixed_qkv
-                raw_gate_spec = g1
-                beta_spec = beta
-                mixed_non_spec = raw_gate_non_spec = beta_non_spec = None
+            used_packed_conv = False
+            if packed_qkv_beta is not None:
+                assert self.qkv_layout is not None
+                if (
+                    spec_conv_meta is not None
+                    and attn_metadata.num_prefills == 0
+                    and attn_metadata.num_decodes == 0
+                    and num_actual_tokens > 0
+                    and (spec_conv_meta.num_accepted_tokens is not None)
+                ):
+                    max_query_len = self.num_spec + 1
+                    cache_indices = spec_conv_meta.cache_indices
+                    if cache_indices.ndim == 2:
+                        cache_indices = cache_indices[:, 0]
+                    qsl = spec_conv_meta.query_start_loc
+                    accepted = spec_conv_meta.num_accepted_tokens
+                    if (
+                        packed_qkv_beta.dtype == conv_weights_t.dtype == conv_state.dtype == torch.bfloat16
+                        and packed_qkv_beta.is_contiguous()
+                        and conv_weights_t.is_contiguous()
+                        and conv_weights_t.shape == (4, 36864)
+                        and conv_state.ndim == 3
+                        and conv_state.shape[2] == 36864
+                        and conv_state.shape[1] >= max_query_len + 2
+                        and conv_state.stride(2) == 1
+                        and conv_state.stride(1) == 36864
+                        and conv_state.stride(0) % 16 == 0
+                        and qsl.is_contiguous()
+                        and accepted.is_contiguous()
+                        and cache_indices.numel() >= qsl.numel() - 1
+                        and accepted.numel() >= qsl.numel() - 1
+                    ):
+                        if conv_stream is not None:
+                            for tensor in (qsl, cache_indices, accepted):
+                                if tensor.device.type == "npu":
+                                    tensor.record_stream(conv_stream)
+                        mixed_qkv, beta = torch.ops._C_ascend.causal_conv1d_update_packed_qkv_beta(
+                            packed_qkv_beta, conv_state, conv_weights_t, qsl, cache_indices, accepted, max_query_len
+                        )
+                        used_packed_conv = True
+                if not used_packed_conv:
+                    mixed_qkv, beta = self.qkv_layout.restore_qkv_beta(packed_qkv_beta, packed_qkv_beta.shape[1])
+
+            mixed_qkv = mixed_qkv[:num_actual_tokens]
+            g1 = g1[:, :num_actual_tokens]
+            if use_recoverssm:
+                beta = beta[:, :num_actual_tokens]
             else:
-                assert spec_token_indices is not None
-                assert non_spec_token_indices is not None
-                mixed_spec = mixed_qkv.index_select(0, spec_token_indices)
-                raw_gate_spec = g1.index_select(1, spec_token_indices)
-                beta_spec = beta.index_select(1, spec_token_indices)
-                mixed_non_spec = mixed_qkv.index_select(0, non_spec_token_indices)
-                raw_gate_non_spec = g1.index_select(1, non_spec_token_indices)
-                beta_non_spec = beta.index_select(1, non_spec_token_indices)
-        else:
-            mixed_spec = raw_gate_spec = beta_spec = None
-            mixed_non_spec = mixed_qkv
-            raw_gate_non_spec = g1
-            beta_non_spec = beta
+                beta = _prepare_beta(
+                    beta,
+                    num_actual_tokens,
+                    is_preprocessed=beta_is_preprocessed,
+                )
+
+            if use_spec:
+                if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                    mixed_spec = mixed_qkv
+                    raw_gate_spec = g1
+                    beta_spec = beta
+                    mixed_non_spec = raw_gate_non_spec = beta_non_spec = None
+                else:
+                    assert spec_token_indices is not None
+                    assert non_spec_token_indices is not None
+                    mixed_spec = mixed_qkv.index_select(0, spec_token_indices)
+                    raw_gate_spec = g1.index_select(1, spec_token_indices)
+                    beta_spec = beta.index_select(1, spec_token_indices)
+                    mixed_non_spec = mixed_qkv.index_select(0, non_spec_token_indices)
+                    raw_gate_non_spec = g1.index_select(1, non_spec_token_indices)
+                    beta_non_spec = beta.index_select(1, non_spec_token_indices)
+            else:
+                mixed_spec = raw_gate_spec = beta_spec = None
+                mixed_non_spec = mixed_qkv
+                raw_gate_non_spec = g1
+                beta_non_spec = beta
+            if conv_stream is not None:
+                # Main consumes these aux-created views/selections only after
+                # main waits for the corresponding convolution completion.
+                for tensor in (raw_gate_spec, beta_spec, raw_gate_non_spec, beta_non_spec):
+                    if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
+                        tensor.record_stream(main)
 
         core_spec = None
         if mixed_spec is not None:
             assert spec_conv_meta is not None
-            if not used_packed_conv:
-                mixed_spec = self._run_causal_conv1d(
+            if used_packed_conv:
+                conv_done = conv_stream.record_event() if conv_stream is not None else None
+            else:
+                mixed_spec, conv_done = self._submit_causal_conv1d(
                     mixed_spec,
                     conv_weights_t,
                     conv_state,
@@ -1184,7 +1293,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     run_mode=1,
                     max_query_len=self.num_spec + 1,
                     num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
+                    stream=conv_stream,
                 )
+            if conv_done is not None:
+                assert main is not None
+                main.wait_event(conv_done)
+                mixed_spec.record_stream(main)
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_spec.chunk(3, dim=-1)
             )
@@ -1232,10 +1346,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         core_non_spec = None
         if mixed_non_spec is not None and mixed_non_spec.shape[0] > 0:
+            conv_done = None
             if attn_metadata.num_prefills > 0:
                 prefill_meta = attn_metadata.non_spec_prefill_metadata
                 assert prefill_meta is not None
-                mixed_non_spec = self._run_causal_conv1d(
+                mixed_non_spec, conv_done = self._submit_causal_conv1d(
                     mixed_non_spec,
                     conv_weights_t,
                     conv_state,
@@ -1243,11 +1358,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     prefill_meta.causal_conv1d.cache_indices,
                     prefill_meta.causal_conv1d.initial_state_mode,
                     run_mode=0,
+                    stream=conv_stream,
                 )
             elif attn_metadata.num_decodes > 0:
                 decode_meta = attn_metadata.non_spec_decode_metadata
                 assert decode_meta is not None
-                mixed_non_spec = self._run_causal_conv1d(
+                mixed_non_spec, conv_done = self._submit_causal_conv1d(
                     mixed_non_spec,
                     conv_weights_t,
                     conv_state,
@@ -1256,8 +1372,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     None,
                     run_mode=1,
                     max_query_len=1,
+                    stream=conv_stream,
                 )
 
+            if conv_done is not None:
+                assert main is not None
+                main.wait_event(conv_done)
+                mixed_non_spec.record_stream(main)
             q_non_spec, k_non_spec, v_non_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_non_spec.chunk(3, dim=-1)
             )
