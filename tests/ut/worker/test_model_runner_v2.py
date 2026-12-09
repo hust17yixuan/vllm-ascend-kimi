@@ -17,6 +17,7 @@ from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
@@ -36,6 +37,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import VerifyCompileKey, VerifyKernel, VerifyLayout
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -1682,7 +1684,8 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
 
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
-def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
+@pytest.mark.parametrize("warmup_enabled", [False, True])
+def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture, warmup_enabled):
     """Cache binding precedes KDA preparation and preserves PCP setup."""
     runner = _make_runner()
     runner.input_buffers = object()
@@ -1692,6 +1695,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         compilation_config=runner.compilation_config,
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         kv_transfer_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=warmup_enabled),
     )
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
@@ -1703,6 +1707,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     kv_cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     original = vllm_model_runner.ModelCudaGraphManager
     seen = {}
+    registry = runner.jit_warmup_registry = JitWarmupRegistry(None)
+    probe = VerifyKernel(VerifyLayout(torch.device("cpu"), 3, 4, 384, 4))
+    key = VerifyCompileKey(1, True, 1, 384, True, False)
     kv_cache_config = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
@@ -1722,6 +1729,18 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         assert runner.kv_cache_config is not kv_cache_config
         assert context is runner.compilation_config.static_forward_context
         assert maximum == 8
+        seen["state_copy_prepared"] = True
+
+    def _register_after_kv(shared_resources):
+        assert shared_resources == {}
+        assert seen["state_copy_prepared"]
+        assert runner.kv_cache_config == kv_cache_config
+        probe.register_warmup((key,))
+
+    hook = Mock(side_effect=_register_after_kv)
+    runner.compilation_config.static_forward_context.update(
+        {"absent": None, "unrelated": object(), "layer": SimpleNamespace(register_post_kv_init_warmup=hook)}
+    )
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=a5),
@@ -1739,6 +1758,12 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         seen["factory"](runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, **query_kwargs)
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
+    assert hook.call_count == int(warmup_enabled)
+    assert len(registry) == int(warmup_enabled)
+    assert not probe._compiled_cache
+    with patch.object(probe, "compile") as compile_key:
+        registry.warmup()
+    assert compile_key.call_args_list == ([((key,), {})] if warmup_enabled else [])
     assert runner.model_state.device_metadata == (
         "metadata" if a5 and architecture == "DeepseekV41ForCausalLM" else None
     )

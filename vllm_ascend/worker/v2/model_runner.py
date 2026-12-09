@@ -617,6 +617,15 @@ class NPUModelRunner(GPUModelRunner):
                 self.vllm_config.compilation_config.static_forward_context,
                 self.vllm_config.scheduler_config.max_num_seqs,
             )
+            # Cache-dependent layer keys must use the bound layout and the
+            # same registration window before worker warmup compiles them.
+            kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if registry is not None and getattr(kernel_config, "enable_jit_warmup", True):
+                shared_resources: dict[object, Any] = {}
+                for layer in self.vllm_config.compilation_config.static_forward_context.values():
+                    hook = getattr(layer, "register_post_kv_init_warmup", None)
+                    if callable(hook):
+                        hook(shared_resources)
 
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (
