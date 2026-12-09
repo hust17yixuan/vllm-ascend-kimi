@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import torch
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
@@ -95,12 +94,7 @@ def test_gqa_copy_and_wait_share_initialized_policy(gqa_runner, monkeypatch, dcp
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
     monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
     NPUModelRunner._copy_num_computed_tokens_to_cpu(runner)
-    batch_req_state = SimpleNamespace(
-        req_ids=["b", "a"],
-        idx_mapping_np=np.array([1, 0], dtype=np.intp),
-        num_scheduled_tokens=np.array([4, 4], dtype=np.int32),
-    )
-    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch_req_state)
+    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, ["b", "a"])
     assert runner.num_computed_tokens_event.record.call_count == int(not supported)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(not supported)
     assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if supported else [98, 195])
