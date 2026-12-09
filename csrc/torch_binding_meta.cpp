@@ -104,6 +104,27 @@ void mla_preprocess(
 
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+void sharded_indexer_merge_owner_meta(
+    const at::Tensor &packed,
+    at::Tensor &output,
+    int64_t rows,
+    int64_t world_size,
+    int64_t local_rank,
+    int64_t interleave,
+    int64_t topk)
+{
+    (void)packed;
+    (void)output;
+    (void)rows;
+    (void)world_size;
+    (void)local_rank;
+    (void)interleave;
+    (void)topk;
+}
+
+#endif
+
 void device_print_meta(c10::string_view msg)
 {
     (void)msg;
@@ -1839,6 +1860,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
+    ops.impl("sharded_indexer_merge_owner", &vllm_ascend::meta::sharded_indexer_merge_owner_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);
