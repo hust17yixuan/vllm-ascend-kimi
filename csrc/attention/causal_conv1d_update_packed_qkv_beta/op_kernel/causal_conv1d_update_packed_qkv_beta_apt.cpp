@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "packed_conv1d.h"
+#include "packed_conv1d_tiling_data.h"
 #include "kernel_operator.h"
 #include <cstdint>
 
@@ -189,11 +189,9 @@ __aicore__ inline void WaitFlagBuf(int32_t buf)
     }
 }
 
-} // namespace
-
 // Read Q/K/V and beta shards directly in the order needed by convolution and verify.
 template <int32_t kHintLen, int32_t tpSize>
-__global__ __aicore__ void causal_conv1d_update_packed_qkv_beta_kernel(
+__aicore__ __attribute__((always_inline)) inline void run_packed_qkv_beta_conv1d(
     GM_ADDR received,
     GM_ADDR convState,
     GM_ADDR weight,
@@ -211,7 +209,6 @@ __global__ __aicore__ void causal_conv1d_update_packed_qkv_beta_kernel(
     int64_t stateStride1,
     uint32_t flags)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t rankHeads = kHeads / tpSize;
     constexpr int32_t rankWidth = rankHeads * kHeadDim;
     constexpr int32_t packedStride = 3 * rankWidth + rankHeads;
@@ -462,64 +459,33 @@ __global__ __aicore__ void causal_conv1d_update_packed_qkv_beta_kernel(
     }
 }
 
-#ifndef __CCE_KT_TEST__
-extern "C" int launch_causal_conv1d_update_packed_qkv_beta(
-    void* stream,
-    uint32_t blockDim,
-    void* received,
-    void* convState,
-    void* weight,
-    void* queryStartLoc,
-    void* convStateIndices,
-    void* numAcceptedTokens,
-    void* y,
-    void* betaOut,
-    int32_t batch,
-    int32_t capacity,
-    int32_t stateSlots,
-    int32_t numStateBlocks,
-    int64_t cacheIndexStride,
-    int64_t stateStride0,
-    int64_t stateStride1,
-    int32_t hintLen,
-    int32_t tpSize,
-    uint32_t flags)
+} // namespace
+
+// Use C linkage for the device entry point.
+extern "C" __global__ __aicore__ void causal_conv1d_update_packed_qkv_beta(
+    GM_ADDR received, GM_ADDR convState, GM_ADDR weight, GM_ADDR queryStartLoc,
+    GM_ADDR convStateIndices, GM_ADDR numAcceptedTokens, GM_ADDR y, GM_ADDR betaOut,
+    GM_ADDR convStateOut, GM_ADDR workspace, GM_ADDR tiling)
 {
-    uint8_t* rP = reinterpret_cast<uint8_t*>(received);
-    uint8_t* csP = reinterpret_cast<uint8_t*>(convState);
-    uint8_t* wP = reinterpret_cast<uint8_t*>(weight);
-    uint8_t* qslP = reinterpret_cast<uint8_t*>(queryStartLoc);
-    uint8_t* cidxP = reinterpret_cast<uint8_t*>(convStateIndices);
-    uint8_t* naccP = reinterpret_cast<uint8_t*>(numAcceptedTokens);
-    uint8_t* yP = reinterpret_cast<uint8_t*>(y);
-    uint8_t* bP = reinterpret_cast<uint8_t*>(betaOut);
+    REGISTER_TILING_DEFAULT(PackedConv1dTilingData);
+    GET_TILING_DATA_WITH_STRUCT(PackedConv1dTilingData, data, tiling);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 
-#ifdef KDA_PACKED_CONV_A3
-    if (tpSize == 16) {
-        if (hintLen == 4) {
-            causal_conv1d_update_packed_qkv_beta_kernel<4, 16><<<blockDim, nullptr, stream>>>(
-                rP, csP, wP, qslP, cidxP, naccP, yP, bP,
-                batch, capacity, stateSlots, numStateBlocks, cacheIndexStride, stateStride0, stateStride1, flags);
-        } else {
-            causal_conv1d_update_packed_qkv_beta_kernel<8, 16><<<blockDim, nullptr, stream>>>(
-                rP, csP, wP, qslP, cidxP, naccP, yP, bP,
-                batch, capacity, stateSlots, numStateBlocks, cacheIndexStride, stateStride0, stateStride1, flags);
-        }
-        return 0;
-    }
+#define RUN_PACKED_CONV(width, tp)                                                                                    \
+    run_packed_qkv_beta_conv1d<width, tp>(received, convState, weight, queryStartLoc, convStateIndices,                  \
+        numAcceptedTokens, y, betaOut, data.batch, data.capacity, data.stateSlots, data.numStateBlocks,                 \
+        data.cacheIndexStride, data.stateStride0, data.stateStride1, data.flags)
+
+    if (TILING_KEY_IS(TILING_KEY_TP8_Q4)) {
+        RUN_PACKED_CONV(4, 8);
+    } else if (TILING_KEY_IS(TILING_KEY_TP8_Q8)) {
+        RUN_PACKED_CONV(8, 8);
+#if __NPU_ARCH__ == 2201
+    } else if (TILING_KEY_IS(TILING_KEY_TP16_Q4)) {
+        RUN_PACKED_CONV(4, 16);
+    } else if (TILING_KEY_IS(TILING_KEY_TP16_Q8)) {
+        RUN_PACKED_CONV(8, 16);
 #endif
-    if (hintLen == 4) {
-        causal_conv1d_update_packed_qkv_beta_kernel<4, 8><<<blockDim, nullptr, stream>>>(
-            rP, csP, wP, qslP, cidxP, naccP, yP, bP,
-            batch, capacity, stateSlots, numStateBlocks, cacheIndexStride,
-            stateStride0, stateStride1, flags);
-    } else {
-        causal_conv1d_update_packed_qkv_beta_kernel<8, 8><<<blockDim, nullptr, stream>>>(
-            rP, csP, wP, qslP, cidxP, naccP, yP, bP,
-            batch, capacity, stateSlots, numStateBlocks, cacheIndexStride,
-            stateStride0, stateStride1, flags);
     }
-    return 0;
+#undef RUN_PACKED_CONV
 }
-
-#endif
