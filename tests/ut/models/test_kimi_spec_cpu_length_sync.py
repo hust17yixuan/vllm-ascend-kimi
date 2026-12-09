@@ -10,6 +10,7 @@ import torch
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
@@ -54,6 +55,91 @@ def runner():
     )
     runner._can_skip_spec_cpu_length_sync = lambda: NPUModelRunner._can_skip_spec_cpu_length_sync(runner)
     return runner
+
+
+@pytest.fixture
+def gqa_runner(runner):
+    runner.model_config.hf_config.architectures = ["KimiK31ForConditionalGeneration"]
+    runner.speculative_config.target_model_config = runner.model_config
+    runner.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    runner.speculator.use_a3_mla_sink = False
+    runner.speculator.use_dcp = False
+    runner.speculator.attn_backends = {"draft": AscendFlashAttentionBackend}
+    runner.model_state.device_metadata = object()
+    return runner
+
+
+@pytest.mark.parametrize("dcp", [1, 8])
+@pytest.mark.parametrize("supported", [True, False], ids=["flash_attn", "mixed_backends"])
+def test_gqa_copy_and_wait_share_initialized_policy(gqa_runner, monkeypatch, dcp, supported):
+    runner = gqa_runner
+    runner.parallel_config.decode_context_parallel_size = dcp
+    if not supported:
+        runner.speculator.attn_backends["fallback"] = object
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert runner._can_skip_spec_cpu_length_sync() is supported
+    assert runner.num_computed_tokens_stream.synchronize.call_count == int(supported)
+    runner.num_computed_tokens_event = Mock()
+    runner.req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([98, 195])),
+        num_computed_tokens_cpu=torch.tensor([100, 200]),
+        req_id_to_index={"a": 0, "b": 1},
+    )
+    runner.num_computed_tokens_cpu = torch.full((2,), -1)
+    seq_lens_cpu = torch.zeros(2, dtype=torch.int32)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens={"a": 4, "b": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["b", "a"])
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
+    NPUModelRunner._copy_num_computed_tokens_to_cpu(runner)
+    batch_req_state = SimpleNamespace(
+        req_ids=["b", "a"],
+        idx_mapping_np=np.array([1, 0], dtype=np.intp),
+        num_scheduled_tokens=np.array([4, 4], dtype=np.int32),
+    )
+    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch_req_state)
+    assert runner.num_computed_tokens_event.record.call_count == int(not supported)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not supported)
+    assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if supported else [98, 195])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if supported else [199, 102])
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["metadata", "uninitialized", "mixed", "fia", "draft_dcp", "draft", "target", "offload", "adaptive", "pcp", "pp"],
+)
+def test_gqa_reinitialize_falls_back_for_unsupported_consumers(gqa_runner, change):
+    runner = gqa_runner
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert runner._can_skip_spec_cpu_length_sync()
+    if change == "metadata":
+        runner.model_state.device_metadata = None
+    elif change == "uninitialized":
+        runner.speculator.attn_backends = {}
+    elif change == "mixed":
+        runner.speculator.attn_backends["fallback"] = object
+    elif change == "fia":
+        runner.speculator.attn_backends = {"draft": object}
+    elif change == "draft_dcp":
+        runner.speculator.use_dcp = True
+    elif change == "draft":
+        runner.speculative_config.draft_model_config.architectures = ["OtherDraft"]
+    elif change == "target":
+        runner.model_config.architecture = "OtherTarget"
+    elif change == "offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif change == "adaptive":
+        runner.speculative_config.enable_adaptive_verification = True
+    elif change == "pcp":
+        runner.parallel_config.prefill_context_parallel_size = 2
+    elif change == "pp":
+        runner.parallel_config.pipeline_parallel_size = 2
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert not runner.model_state.can_skip_spec_cpu_length_sync()
+    assert not runner._can_skip_spec_cpu_length_sync()
+    runner.num_computed_tokens_stream.synchronize.assert_called_once()
 
 
 @pytest.mark.parametrize("dcp", [1, 8])

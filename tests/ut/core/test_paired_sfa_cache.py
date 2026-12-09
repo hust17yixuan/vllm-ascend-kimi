@@ -18,7 +18,6 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_pool_bytes,
 )
 
-
 def make_specs():
     specs = {}
     sparse = [*range(3, 92, 4), 92]
@@ -66,6 +65,57 @@ def make_config():
             mamba_cache_mode="align",
         ),
     )
+
+
+@pytest.mark.parametrize("dcp_size", [1, 8])
+@pytest.mark.parametrize("draft_dcp_sharded", [False, True])
+@pytest.mark.parametrize("draft_block_size", [128, 1536])
+def test_sliding_draft_keeps_window_ownership_and_api_page_policy(dcp_size, draft_dcp_sharded, draft_block_size):
+    config = make_config()
+    config.model_config.max_model_len = 143360
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size)
+    target = make_specs()
+    target_groups = paired_sfa_cache_groups(config, target)
+    draft = {
+        f"draft_model.layers.{layer}.attn": SlidingWindowSpec(
+            block_size=draft_block_size,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+            is_draft=True,
+            dcp_sharded=draft_dcp_sharded,
+        )
+        for layer in range(5)
+    }
+    specs = {**target, **draft}
+    groups = paired_sfa_cache_groups(config, specs)
+    assert groups[: len(target_groups)] == target_groups
+    assert len(groups) == len(target_groups) + 1
+    draft_group = groups[-1]
+    assert draft_group.layer_names == list(draft)
+    # Spec-owned GQA manager blocks fit the target page; native layer configs
+    # keep the backend-selected geometry and its manager policy.
+    expected_draft = {name: replace(spec, block_size=1536) for name, spec in draft.items()}
+    assert draft_group.kv_cache_spec.kv_cache_specs == expected_draft
+    assert draft_group.kv_cache_spec.dcp_sharded == draft_dcp_sharded
+    draft_bytes = sum(spec.page_size_bytes for spec in expected_draft.values())
+    assert paired_sfa_pool_bytes(groups) == paired_sfa_pool_bytes(target_groups) + draft_bytes
+    plan = paired_sfa_cache_config(config, groups, num_blocks=7)
+    tensors = [tensor for tensor in plan.kv_cache_tensors if tensor.layers[0] in draft]
+    assert len(tensors) == 5
+    cursor = max(
+        tensor.offset + len(tensor.layers) * tensor.layer_stride
+        for tensor in plan.kv_cache_tensors
+        if tensor.layers[0] not in draft
+    )
+    for tensor in tensors:
+        spec = expected_draft[tensor.layers[0]]
+        assert tensor.offset == cursor
+        assert tensor.block_stride == spec.page_size_bytes
+        assert tensor.layer_stride == spec.page_size_bytes * plan.num_blocks
+        cursor += tensor.layer_stride
+    assert cursor == plan.kv_cache_tensors[0].size
 
 
 def test_token_blocks_unchanged_and_components_share_ids():
