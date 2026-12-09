@@ -308,6 +308,11 @@ class OProjRowParallelOp(CustomRowParallelOp):
         local_batch_size: int,
     ) -> tuple[torch.Tensor, Parameter | None]:
         input_parallel = self._exchange_send_buf(send_buf, local_batch_size)
+        return self.apply_received_input(input_parallel, local_batch_size)
+
+    def apply_received_input(
+        self, input_parallel: torch.Tensor, local_batch_size: int
+    ) -> tuple[torch.Tensor, Parameter | None]:
         bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         projected = self._project_and_reduce(input_parallel, bias).view(local_batch_size, self.layer.output_size)
         return projected, self.bias if self.skip_bias_add else None
