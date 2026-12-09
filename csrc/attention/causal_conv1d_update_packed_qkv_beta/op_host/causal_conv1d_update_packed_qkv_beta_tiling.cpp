@@ -42,7 +42,9 @@ static ge::graphStatus TilePackedConv1d(gert::TilingContext* context)
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const auto soc = platform.GetSocVersion();
-    const bool isA3 = soc == platform_ascendc::SocVersion::ASCEND910_93;
+    // The A3 runtime can report ASCEND910B through ACLNN tiling.
+    const bool isA3 = soc == platform_ascendc::SocVersion::ASCEND910_93 ||
+                      soc == platform_ascendc::SocVersion::ASCEND910B;
     const auto tp = receivedShape.GetDim(0);
     if ((!isA3 && soc != platform_ascendc::SocVersion::ASCEND950) ||
         (tp != 8 && !(isA3 && tp == 16)) || (*width != 4 && *width != 8)) {
