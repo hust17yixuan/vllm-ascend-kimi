@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -2243,10 +2243,10 @@ def _uses_kimi_gqa_dspark_fa3(spec: SpeculativeConfig, model_tag: str | None, se
     ):
         return False
 
-    # The optional Ascend 910 build added the paged BF16 GQA window path in 0.6.0.
+    # Ascend 910 FA3 runs scheduler metadata on the caller stream since 0.6.0.
     try:
         return Version(version("flash-attn-npu")) >= Version("0.6.0")
-    except PackageNotFoundError:
+    except (PackageNotFoundError, InvalidVersion):
         return False
 
 

@@ -68,8 +68,8 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
-    # The Ascend 910 paged GQA draft needs a dense K tensor and a dense V tensor.
-    needs_contiguous_draft_kv_cache = True
+    # FA3 reads strided pages. ScatterPaKvCache needs contiguous K/V destinations.
+    uses_contiguous_cache_components = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True

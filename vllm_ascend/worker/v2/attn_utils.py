@@ -2108,8 +2108,7 @@ def _reshape_kv_cache_v2(
                         contiguous_planes=(
                             isinstance(kv_cache_spec, SlidingWindowSpec)
                             and kv_cache_spec.is_draft
-                            and kv_cache_spec.page_size_padded is None
-                            and getattr(group.backend, "needs_contiguous_draft_kv_cache", False)
+                            and getattr(group.backend, "uses_contiguous_cache_components", False)
                         ),
                     )
                 kv_caches[layer_name] = (k_cache, v_cache)
