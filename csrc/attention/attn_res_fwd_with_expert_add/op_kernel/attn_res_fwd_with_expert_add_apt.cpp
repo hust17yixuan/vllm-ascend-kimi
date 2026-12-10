@@ -12,19 +12,12 @@
  * \file attn_res_fwd_with_expert_add_apt.cpp
  * \brief AttnResFwd with an extra expert add on arch22 and arch35.
  */
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-#include "arch22/attn_res_fwd_reload.h"
-#include "arch22/attn_res_fwd_resident.h"
-#include "arch22/attn_res_fwd_cooperative.h"
-#include "arch22/attn_res_fwd_token_group.h"
+#if __has_include("../../attn_res_fwd/op_kernel/attn_res_fwd_kernels.h")
+#include "../../attn_res_fwd/op_kernel/attn_res_fwd_kernels.h"
 #else
-#include "arch35/attn_res_fwd_reload.h"
-#include "arch35/attn_res_fwd_resident.h"
-#include "arch35/attn_res_fwd_cooperative.h"
-#include "arch35/attn_res_fwd_token_group.h"
+// The installed AscendC source package flattens each operator's op_kernel directory.
+#include "../attn_res_fwd/attn_res_fwd_kernels.h"
 #endif
-#include "attn_res_fwd_tiling_data.h"
-#include "tiling_key_attn_res_fwd.h"
 
 using namespace AscendC;
 using namespace AttnResFwd;
