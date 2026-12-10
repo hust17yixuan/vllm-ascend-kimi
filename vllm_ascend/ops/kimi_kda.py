@@ -632,24 +632,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
             fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
         o_proj = getattr(self.o_proj, "custom_op", None)
-        gate_at_output = (
-            gate_layout.size in (8, 16)
-            and layout.group is gate_layout.group
-            and self.num_spec in (3, 7)
-            and isinstance(o_proj, OProjRowParallelOp)
-            and gate_layout.group is o_proj.comm_group
-            and o_proj.input_is_parallel
-            and o_proj.input_size_per_partition == gate_layout.width
-            and o_proj.bias is None
-            and hidden.dtype == torch.bfloat16
-            and self.use_recoverssm
-            and self.num_heads == 96
-            and self.head_dim == 128
-            and get_current_hardware_profile().supports(HardwareCapability.KDA_GATE_AT_OUTPUT)
-        )
         use_fused_norm = (
-            not gate_at_output
-            and fused_norm is not None
+            fused_norm is not None
             and self._local_tp_fused_norm_layout_supported
             and isinstance(o_proj, OProjRowParallelOp)
             and o_proj.tp_size == gate_layout.size
@@ -734,33 +718,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             forget,
             beta,
             core_out,
-            launch_gate=launch_gate_exchange if gate_layout.group is not None and not gate_at_output else None,
+            launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
             packed_qkv_beta=received_for_conv,
             conv_stream=aux,
             inputs_ready=inputs_ready,
         )
-        if gate_at_output:
-            # Each O rank already owns these gate heads for every source row.
-            # Exchange the recurrent output once and normalize there.
-            valid = norm_input.shape[1] if norm_input is not None else 0
-            if norm_input is not None and valid == capacity:
-                owner = norm_input
-            else:
-                owner = torch.zeros_like(core_out)
-                if norm_input is not None:
-                    owner[:, :valid].copy_(norm_input)
-            send = owner.reshape(capacity, gate_layout.size, gate_layout.width).transpose(0, 1).contiguous()
-            rows = capacity * gate_layout.size
-            local = gate_layout.all_to_all(send).view(1, rows, gate_layout.heads, self.head_dim)
-            gated = torch.empty_like(local)
-            self.o_norm.forward_oot(local, gate.view_as(local), out=gated)
-            if norm_input is not None:
-                maybe_save_kv_layer_to_connector("", [])
-            output = o_proj.apply_received_input(gated.view(rows, gate_layout.width), capacity)[0]
-            if valid < capacity:
-                output[valid:].zero_()
-            return output[: hidden.shape[0]]
-
         if gate_layout.group is not None:
             if received_gate is None:
                 # An idle owner still owes its peers their gate shards.

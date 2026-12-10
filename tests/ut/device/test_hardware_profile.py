@@ -76,7 +76,6 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CONCAT_SIX_BETA_COLUMNS,
-        HardwareCapability.KDA_GATE_AT_OUTPUT,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
@@ -108,7 +107,6 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A5: frozenset(
         {
             HardwareCapability.KIMI_DECODE_FUSED_OPS,
-            HardwareCapability.KDA_GATE_AT_OUTPUT,
             HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
             HardwareCapability.SCATTER_ND_CACHE_STORE,
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
