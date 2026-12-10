@@ -5,7 +5,6 @@
 from contextlib import nullcontext
 from functools import wraps
 from importlib.util import find_spec
-from os import getenv
 
 import torch
 import torch_npu
@@ -658,20 +657,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
-            use_aiv = getenv("HCCL_OP_EXPANSION_MODE") in ("AIV", "AIV_ONLY")
-            if use_aiv:
-                # Keep the AIV collective on main. Convolution may consume
-                # its result on aux while the main stream projects the gate.
-                received = layout.all_to_all(_pack_qkv_beta(qkv, beta))
-                inputs_ready = main.record_event()
             with npu_stream_switch(aux):
                 aux.wait_event(inputs_ready)
-                if use_aiv:
-                    received.record_stream(aux)
-                else:
-                    qkv.record_stream(aux)
-                    beta.record_stream(aux)
-                    received = layout.all_to_all(_pack_qkv_beta(qkv, beta))
+                qkv.record_stream(aux)
+                beta.record_stream(aux)
+                received = layout.all_to_all(_pack_qkv_beta(qkv, beta))
                 if (
                     self.use_recoverssm
                     and self.num_heads == 96

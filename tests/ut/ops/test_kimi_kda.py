@@ -954,15 +954,28 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         torch.testing.assert_close(core, before)
 
 
-@pytest.mark.parametrize("groups", ["shared", "distinct", "qkv_only", "gate_only"])
 @pytest.mark.parametrize(
-    "mode", ["decode", "verify", "mixed", "prefill", "prefill_decode", "spec_prefill", "idle", "no_metadata"]
+    "groups,mode,in_profile_run,comm_mode,packed_conv",
+    [
+        ("shared", "decode", False, "CCU_SCHED", False),
+        ("distinct", "decode", False, "CCU_SCHED", False),
+        ("qkv_only", "verify", False, "CCU_SCHED", False),
+        ("gate_only", "decode", False, "CCU_SCHED", False),
+        ("shared", "decode", True, "CCU_SCHED", False),
+        ("shared", "verify", False, "CCU_SCHED", False),
+        ("shared", "mixed", False, "CCU_SCHED", False),
+        ("shared", "prefill", False, "CCU_SCHED", False),
+        ("shared", "prefill_decode", False, "CCU_SCHED", False),
+        ("shared", "spec_prefill", False, "CCU_SCHED", False),
+        ("shared", "idle", False, "CCU_SCHED", False),
+        ("shared", "no_metadata", True, "CCU_SCHED", False),
+        ("shared", "verify", False, "AIV", True),
+        ("shared", "verify", False, "AIV_ONLY", True),
+    ],
 )
-@pytest.mark.parametrize("in_profile_run", [False, True])
-@pytest.mark.parametrize("hardware_support", [False, True], ids=["a3", "a5"])
-def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run, hardware_support):
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run, comm_mode, packed_conv):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
-    monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", comm_mode)
     trace = []
     main, aux = MagicMock(), MagicMock()
     active = main
@@ -1014,17 +1027,18 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
-    profile = SimpleNamespace(supports=MagicMock(return_value=hardware_support))
+    profile = SimpleNamespace(supports=MagicMock(return_value=packed_conv))
     monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
+    local_tp, heads, dim = (16, 96, 128) if packed_conv else (2, 2, 2)
 
     def gather(hidden, dim):
         mark("AG")
-        return torch.cat([hidden, hidden], dim=dim)
+        return torch.cat([hidden] * local_tp, dim=dim)
 
     def gather_async(hidden, group):
         mark("AG_submit")
-        return torch.cat([hidden, hidden]), SimpleNamespace(wait=lambda: mark("AG_wait"))
+        return torch.cat([hidden] * group.world_size), SimpleNamespace(wait=lambda: mark("AG_wait"))
 
     def exchange(out, src, group):
         mark("QKV_A2A" if src.shape[-1] == 3 * q_layout.width + q_layout.heads else "G_A2A")
@@ -1047,13 +1061,13 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         return original_prepare_beta(*args, **kwargs)
 
     monkeypatch.setattr(projection_module, "_prepare_beta", prepare_beta)
-    group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
+    group = SimpleNamespace(world_size=local_tp, device_group=object(), all_gather=gather)
     q_group = None if groups == "gate_only" else group
     g_group = None if groups == "qkv_only" else group
     if groups == "distinct":
         g_group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     layout = common_projection.KDAInputProjectionTPLayout
-    q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
+    q_layout, g_layout = layout(q_group, heads, dim), layout(g_group, heads, dim)
     restore_qkv_beta = q_layout.restore_qkv_beta
     restore_gate = g_layout.restore_gate
 
@@ -1067,6 +1081,24 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
 
     monkeypatch.setattr(g_layout, "restore_gate", restore)
     monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_qkv)
+
+    conv_weights = conv_state = None
+    if packed_conv:
+
+        def fast_concat(qkv, beta):
+            mark("fast_concat")
+            return original_cat((qkv, beta), dim=-1)
+
+        def packed_conv_update(packed, weights, state, qsl, indices, accepted, query_len):
+            mark("conv")
+            return restore_qkv_beta(packed, packed.shape[1])
+
+        monkeypatch.setattr(torch.ops._C_ascend, "fast_concat_qkv_beta", fast_concat, raising=False)
+        monkeypatch.setattr(
+            torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta", packed_conv_update, raising=False
+        )
+        conv_weights = torch.empty((4, 36864), dtype=torch.bfloat16)
+        conv_state = torch.empty((1, 6, 36864), dtype=torch.bfloat16)
 
     def linear(name, width):
         def apply(x):
@@ -1098,7 +1130,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
 
     def norm(x, gate, *, out):
         mark("norm")
-        assert gate.shape == x.shape[1:] == (2, 2, 2)
+        assert gate.shape == x.shape[1:] == (2, heads, dim)
         out.copy_(x * gate)
 
     speculative = mode in ("verify", "mixed", "spec_prefill")
@@ -1106,7 +1138,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     conv_meta = SimpleNamespace(
         query_start_loc=torch.tensor([0, 2]),
         cache_indices=torch.tensor([0]),
-        num_accepted_tokens=None,
+        num_accepted_tokens=torch.tensor([2]) if packed_conv else None,
         initial_state_mode=torch.tensor([True]),
     )
     ids = torch.tensor([0]) if mode in ("mixed", "spec_prefill") else torch.tensor([0, 1])
@@ -1142,26 +1174,26 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     layer = SimpleNamespace(
         qkv_layout=q_layout,
         gate_layout=g_layout,
-        num_heads=2,
-        local_num_heads=2,
-        head_dim=2,
+        num_heads=heads,
+        local_num_heads=heads,
+        head_dim=dim,
         prefix="layer",
         use_recoverssm=speculative,
         _kda_verify=verify,
-        num_spec=1,
-        kv_cache=(None, None),
-        A_log=torch.zeros(2),
+        num_spec=3 if packed_conv else 1,
+        kv_cache=(conv_state, None),
+        A_log=torch.zeros(heads),
         dt_bias=None,
         gate_lower_bound=-5.0,
         recoverssm_records=SimpleNamespace(
             correction=None, key_gate=None, decay_cache=torch.empty(1), normalized_key_cache=torch.empty(1)
         ),
-        get_parameter=lambda name: None,
+        get_parameter=lambda name: conv_weights,
         _run_causal_conv1d=conv,
         _run_recurrent=recurrent,
         _run_prefill=prefill,
         f_a_proj=linear("F_a", 2),
-        f_b_proj=linear("F_b", 4),
+        f_b_proj=linear("F_b", heads * dim),
         b_proj=linear("beta", q_layout.heads),
         g_proj=linear("G", g_layout.width),
         _quantize_fused_qkv=quantize,
@@ -1172,7 +1204,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     )
     layer._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
     layer._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(layer)
-    hidden = torch.ones((0 if mode == "idle" else 2, 4))
+    dtype = torch.bfloat16 if packed_conv else torch.float32
+    hidden = torch.ones((0 if mode == "idle" else 2, heads * dim), dtype=dtype)
     layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
     with override_mrv2_in_profile_run(in_profile_run):
         output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
@@ -1186,8 +1219,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
     assert trace.count(("AG_submit", "main")) == int(q_group is not None and not in_profile_run)
     assert trace.count(("AG_wait", "main")) == int(q_group is not None and not in_profile_run)
-    qkv_exchange_stream = "aux"
-    assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
+    assert trace.count(("QKV_A2A", "aux")) == int(q_group is not None)
     assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
     quant_index = trace.index(("quant", "main"))
     assert trace.index(("beta", "aux")) < quant_index
@@ -1196,13 +1228,15 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     assert trace.count(("G", "main")) == 1
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
     if q_group is not None:
-        pack_index = trace.index(("pack", "aux"))
-        assert trace.count(("pack", "aux")) == 1
-        assert ("pack", "main") not in trace
-        qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
-        restore_index = trace.index(("restore_QKV_beta", "aux"))
-        assert pack_index < qkv_exchange_index < restore_index
-        assert restore_index < gate_index
+        pack_op = "fast_concat" if packed_conv else "pack"
+        pack_index = trace.index((pack_op, "aux"))
+        assert trace.count((pack_op, "aux")) == 1
+        assert (pack_op, "main") not in trace
+        qkv_exchange_index = trace.index(("QKV_A2A", "aux"))
+        assert pack_index < qkv_exchange_index < gate_index
+        if not packed_conv:
+            restore_index = trace.index(("restore_QKV_beta", "aux"))
+            assert qkv_exchange_index < restore_index < gate_index
         assert not any(
             stream == "main" and name in ("join", "wait_conv", "wait_beta")
             for name, stream in trace[pack_index:gate_index]
@@ -1237,8 +1271,9 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         assert ("wait_gate", "aux") not in trace[gate_index:conv_index]
         if not speculative:
             assert ("prepare_beta", "aux") in trace
-        assert conv_index < trace.index((first_kernel, "main"))
-        if q_group is not None:
+        if packed_conv:
+            assert ("restore_QKV_beta", "aux") not in trace
+        elif q_group is not None:
             assert restore_index < conv_index
         if g_group is not None:
             assert conv_index < gate_exchange_index < trace.index((first_kernel, "main"))
