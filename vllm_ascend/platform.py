@@ -2215,7 +2215,7 @@ def _validate_fa3_common_constraints(config, selector, *, use_draft_cache_dtype:
     )
 
 
-def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, use_draft_cache_dtype: bool = False) -> bool:
+def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
@@ -2224,20 +2224,22 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, use_dra
         parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
-        and (use_draft_cache_dtype or not getattr(config.quant_config, "enable_c8_quant", False))
+        and not getattr(config.quant_config, "enable_c8_quant", False)
     )
 
 
 def _uses_kimi_gqa_dspark_fa3(spec: SpeculativeConfig, model_tag: str | None, selector) -> bool:
     """Match the A3 BF16 Kimi GQA draft at the point where its backend is selected."""
+    target = getattr(spec.target_model_config, "hf_config", None)
     if not (
         FlashAttentionNpu3Model.KIMI_GQA_DSPARK in get_current_hardware_profile().flash_attn_npu_3_models
-        and spec.method == "dspark"
         and model_tag == "dspark_head"
-        and "KimiK31ForConditionalGeneration" in (spec.target_model_config.hf_config.architectures or ())
+        and spec.method == "dspark"
+        and getattr(target, "model_type", None) == "kimi_k31"
         and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         and selector.head_size == 64
         and selector.dtype == torch.bfloat16
+        and selector.kv_cache_dtype in (None, "auto", "bfloat16")
     ):
         return False
 
@@ -2272,11 +2274,16 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if config.model_config is None:
         return False
     if _uses_kimi_gqa_dspark_fa3(spec, getattr(backends, "model_tag", None), selector):
-        # MRV2 keeps the target config active while loading the unquantized draft.
-        # Validate the layer's KV dtype above while retaining the topology guard.
-        return _validate_fa3_common_constraints(
-            config, selector, use_draft_cache_dtype=True
-        ) and _validate_fa3_global_constraints(config, allow_local_draft=False, use_draft_cache_dtype=True)
+        # The selector describes the BF16 draft; the active config describes the target.
+        parallel = config.parallel_config
+        return (
+            parallel.pipeline_parallel_size
+            == parallel.prefill_context_parallel_size
+            == parallel.decode_context_parallel_size
+            == 1
+            and not getattr(selector, "use_pcp", False)
+            and _validate_fa3_common_constraints(config, selector, use_draft_cache_dtype=True)
+        )
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(

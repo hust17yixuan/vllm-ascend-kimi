@@ -94,12 +94,9 @@ def test_sliding_draft_keeps_window_ownership_and_api_page_policy(dcp_size, draf
     assert len(groups) == len(target_groups) + 1
     draft_group = groups[-1]
     assert draft_group.layer_names == list(draft)
-    # Spec-owned GQA manager blocks fit the target page; native layer configs
-    # keep the backend-selected geometry and its manager policy.
-    expected_draft = {name: replace(spec, block_size=1536) for name, spec in draft.items()}
-    assert draft_group.kv_cache_spec.kv_cache_specs == expected_draft
+    assert draft_group.kv_cache_spec.kv_cache_specs == draft
     assert draft_group.kv_cache_spec.dcp_sharded == draft_dcp_sharded
-    draft_bytes = sum(spec.page_size_bytes for spec in expected_draft.values())
+    draft_bytes = sum(spec.page_size_bytes for spec in draft.values())
     assert paired_sfa_pool_bytes(groups) == paired_sfa_pool_bytes(target_groups) + draft_bytes
     plan = paired_sfa_cache_config(config, groups, num_blocks=7)
     tensors = [tensor for tensor in plan.kv_cache_tensors if tensor.layers[0] in draft]
@@ -110,7 +107,7 @@ def test_sliding_draft_keeps_window_ownership_and_api_page_policy(dcp_size, draf
         if tensor.layers[0] not in draft
     )
     for tensor in tensors:
-        spec = expected_draft[tensor.layers[0]]
+        spec = draft[tensor.layers[0]]
         assert tensor.offset == cursor
         assert tensor.block_stride == spec.page_size_bytes
         assert tensor.layer_stride == spec.page_size_bytes * plan.num_blocks
@@ -169,7 +166,7 @@ def test_pipeline_projection_retains_only_local_slot_cost():
 
 
 @pytest.mark.parametrize("draft_block_size", [128, 1536])
-def test_gqa_dspark_sliding_window_owns_aligned_pages_even_at_matching_dcp(draft_block_size):
+def test_gqa_dspark_sliding_window_owns_native_pages_even_at_matching_dcp(draft_block_size):
     config = make_config()
     config.model_config.max_model_len = 8192
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
@@ -193,7 +190,7 @@ def test_gqa_dspark_sliding_window_owns_aligned_pages_even_at_matching_dcp(draft
     assert [group.layer_names for group in groups[len(target_groups) :]] == [names[:2], names[2:]]
     assert not any(group.is_eagle_group for group in groups[len(target_groups) :])
     plan = paired_sfa_cache_config(config, groups, num_blocks=12)
-    expected_bytes = 2 * 1536 * 64 * torch.bfloat16.itemsize
+    expected_bytes = 2 * draft_block_size * 64 * torch.bfloat16.itemsize
     draft_regions = plan.kv_cache_tensors[-len(draft) :]
     for region, name in zip(draft_regions, names):
         assert region.layers == [name]

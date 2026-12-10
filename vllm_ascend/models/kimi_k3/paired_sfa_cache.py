@@ -6,12 +6,10 @@ Each full-history block owns both components. Recurrent groups use disjoint
 IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
 Full-attention DSpark shares block IDs when its sharding matches the target.
-Sliding-window drafts retain separate ownership and unpadded dense pages.
-Spec-owned GQA drafts may enlarge manager blocks within the target page.
+Sliding-window drafts own separate block tables and native pages.
 """
 
 from dataclasses import replace
-from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -21,7 +19,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
-    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -57,37 +54,18 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
-def _paired_sfa_sliding_draft_groups(target_groups, draft):
-    """Size native GQA window pages against the settled target/state page.
-
-    Keep the backend-selected block as the kernel quantum. A larger manager
-    block must divide every target block so prefix/scheduler alignment does
-    not grow. Draft layers retain their own dense backing, without padding
-    their K/V planes to the target's packed MLA geometry.
-    """
-    _, _, _, _, target_page, _, _ = _layout(target_groups)
-    target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
+def _sliding_draft_cache_groups(windows: dict[str, KVCacheSpec]) -> list[KVCacheGroupSpec]:
+    # Mooncake exchanges window suffixes using the same native page on both ends.
     buckets: list[dict[str, KVCacheSpec]] = []
-    for name, spec in draft.items():
-        native = replace(spec, page_size_padded=None)
-        kernel_block = native.block_size
-        max_ratio = min(target_page // native.page_size_bytes, target_alignment // kernel_block)
-        if max_ratio == 0:
-            # Draft pages have independent storage. Keep the native kernel
-            # block even when it exceeds the target page or alignment.
-            resized = native
-        else:
-            ratio = next(
-                (ratio for ratio in range(max_ratio, 0, -1) if target_alignment % (ratio * kernel_block) == 0),
-                1,
-            )
-            resized = replace(native, block_size=kernel_block * ratio)
+    for name, spec in windows.items():
+        if type(spec) is SlidingWindowSpec and spec.page_size_padded is not None:
+            spec = replace(spec, page_size_padded=None)
         for bucket in buckets:
-            if UniformTypeKVCacheSpecs.from_specs({**bucket, name: resized}) is not None:
-                bucket[name] = resized
+            if UniformTypeKVCacheSpecs.from_specs({**bucket, name: spec}) is not None:
+                bucket[name] = spec
                 break
         else:
-            buckets.append({name: resized})
+            buckets.append({name: spec})
     return [
         KVCacheGroupSpec(
             list(bucket),
@@ -114,21 +92,13 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     assert isinstance(full.kv_cache_spec, UniformTypeKVCacheSpecs)
     windowed, separate, shared_draft = {}, {}, {}
     for name, spec in sorted(draft.items(), key=lambda item: extract_layer_index(item[0])):
-        if (
-            layer_configs is None
-            and isinstance(spec, SlidingWindowSpec)
-            and not isinstance(spec, SlidingWindowMLASpec)
-            and spec.tokens_per_state == 1
-        ):
-            # Only spec-owned GQA windows allow manager-block resizing.
+        if isinstance(spec, SlidingWindowSpec):
             windowed[name] = spec
-        elif isinstance(spec, SlidingWindowSpec) or spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
-            # Windows and different sharding need independent block tables.
+        elif spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
+            # Different sharding needs independent block tables.
             separate[name] = spec
         else:
             shared_draft[name] = spec
-    if windowed:
-        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed))
     if separate:
         uniform_draft = UniformTypeKVCacheSpecs.from_specs(separate)
         if uniform_draft is None:
@@ -140,6 +110,8 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
                 is_eagle_group=any(getattr(spec, "non_causal_multi_token_decode", False) for spec in separate.values()),
             )
         )
+    if windowed:
+        groups.extend(_sliding_draft_cache_groups(windowed))
     if not shared_draft:
         return groups
     # UniformType retains each layer's dtype/layout/non-causal flags while

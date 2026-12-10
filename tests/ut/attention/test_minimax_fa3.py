@@ -226,6 +226,7 @@ def selection(monkeypatch, profiles):
         ("tag", "backbone"),
         ("target", "Other"),
         ("draft", "Other"),
+        ("kv_dtype", "float16"),
         ("kv_dtype", "int8"),
         ("head_size", 128),
         ("dtype", torch.float16),
@@ -239,7 +240,7 @@ def selection(monkeypatch, profiles):
 def test_kimi_gqa_dspark_fa3_routes_only_supported_a3_drafts(selection, option, value):
     runtime = selection
     runtime.device = runtime.profiles.AscendDeviceType.A3
-    runtime.config.speculative_config.target_model_config.hf_config.architectures = ["KimiK31ForConditionalGeneration"]
+    runtime.config.speculative_config.target_model_config.hf_config.model_type = "kimi_k31"
     runtime.config.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
     runtime.config.cache_config.cache_dtype = "int8"
     runtime.config.quant_config = NS(enable_c8_quant=True)
@@ -256,7 +257,7 @@ def test_kimi_gqa_dspark_fa3_routes_only_supported_a3_drafts(selection, option, 
     elif option == "tag":
         sys.modules["vllm.compilation"].backends.model_tag = value
     elif option == "target":
-        runtime.config.speculative_config.target_model_config.hf_config.architectures = [value]
+        runtime.config.speculative_config.target_model_config.hf_config.model_type = value
     elif option == "draft":
         runtime.config.speculative_config.draft_model_config.architectures = [value]
     elif option == "kv_dtype":

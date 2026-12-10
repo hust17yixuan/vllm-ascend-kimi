@@ -63,20 +63,21 @@ def window_spec(**overrides):
         is_draft=True,
         dcp_sharded=False,
     )
-    return DraftWindowSpec(**(kwargs | overrides))
+    spec_type = SlidingWindowSpec if vllm_version_is("0.34.0") else DraftWindowSpec
+    return spec_type(**(kwargs | overrides))
 
 
 @pytest.mark.parametrize(
-    ("target_block", "dtype", "expected_block"),
+    ("target_block", "dtype"),
     [
-        (1536, torch.bfloat16, 128),
-        (3072, torch.bfloat16, 384),
-        (12288, torch.bfloat16, 1536),
-        (12288, torch.float32, 768),
+        (1536, torch.bfloat16),
+        (3072, torch.bfloat16),
+        (12288, torch.bfloat16),
+        (12288, torch.float32),
     ],
 )
 @pytest.mark.parametrize("draft_sharded", [False, True])
-def test_window_owns_its_group_and_fits_target_page(target_block, dtype, expected_block, draft_sharded):
+def test_window_owns_its_group_and_keeps_native_pages(target_block, dtype, draft_sharded):
     config, target = window_config(target_block)
     original = window_spec(dtype=dtype, dcp_sharded=draft_sharded)
     name = "model.layers.93.attn"
@@ -91,8 +92,7 @@ def test_window_owns_its_group_and_fits_target_page(target_block, dtype, expecte
     assert groups[-1].layer_names == [name]
     resized = groups[-1].kv_cache_spec.kv_cache_specs[name]
     assert isinstance(resized, SlidingWindowSpec)
-    assert resized.block_size == expected_block
-    assert resized.block_size % original.block_size == 0
+    assert resized.block_size == original.block_size
     assert lcm(target_block, resized.block_size) == target_block
     assert resized.page_size_bytes <= target_block * 656
     assert resized.page_size_padded is None
@@ -109,7 +109,9 @@ def test_five_layer_window_uses_native_pages_and_one_shared_pool(dcp):
     target_groups = paired_sfa_cache_groups(config, target)
     assert [len(group.layer_names) for group in groups] == [48, 23, 23, 23, 5]
     assert groups[:-1] == target_groups
-    assert paired_sfa_pool_bytes(groups) == paired_sfa_pool_bytes(target_groups) + 5 * 6 * 1024**2
+    assert paired_sfa_pool_bytes(groups) == paired_sfa_pool_bytes(target_groups) + sum(
+        spec.page_size_bytes for spec in draft.values()
+    )
     plan = paired_sfa_cache_config(config, groups, num_blocks=65)
     assert not getattr(plan, "independent_pool_ranges", {})
     assert {plan.num_blocks_of(tensor) for tensor in plan.kv_cache_tensors} == {65}
@@ -118,17 +120,17 @@ def test_five_layer_window_uses_native_pages_and_one_shared_pool(dcp):
         assert tensor.offset + len(tensor.layers) * tensor.layer_stride <= tensor.size
     for original, resized in zip(draft.values(), groups[-1].kv_cache_spec.kv_cache_specs.values(), strict=True):
         assert original.block_size == 128
-        assert resized.block_size // original.block_size == 12
+        assert resized.block_size == original.block_size
         assert lcm(12288 * dcp, resized.block_size) == 12288 * dcp
 
 
-def test_window_peak_reservation_falls_from_nineteen_blocks_to_three():
+def test_window_keeps_native_peak_reservation():
     config, target = window_config()
     original = window_spec()
     groups = paired_sfa_cache_groups(config, target | {"model.layers.93.attn": original})
     resized = groups[-1].kv_cache_spec.kv_cache_specs["model.layers.93.attn"]
     assert original.max_memory_usage_bytes(config) // original.page_size_bytes == 19
-    assert resized.max_memory_usage_bytes(config) // resized.page_size_bytes == 3
+    assert resized.max_memory_usage_bytes(config) // resized.page_size_bytes == 19
 
 
 def test_window_drops_inherited_target_padding_without_mutating_input():
@@ -137,9 +139,9 @@ def test_window_drops_inherited_target_padding_without_mutating_input():
     groups = paired_sfa_cache_groups(config, target | {"model.layers.93.attn": original})
     resized = groups[-1].kv_cache_spec.kv_cache_specs["model.layers.93.attn"]
     assert original.page_size_padded == 12288 * 656
-    assert resized.block_size == 1536
+    assert resized.block_size == 128
     assert resized.page_size_padded is None
-    assert resized.page_size_bytes == 6 * 1024**2
+    assert resized.page_size_bytes == window_spec().page_size_bytes
 
 
 def test_different_window_geometry_keeps_separate_block_tables():
@@ -150,8 +152,8 @@ def test_different_window_geometry_keeps_separate_block_tables():
         "model.layers.95.attn": window_spec(sliding_window=4096),
     }
     groups = paired_sfa_cache_groups(config, target | draft)
-    assert [len(group.layer_names) for group in groups] == [48, 23, 23, 23, 1, 1, 1]
-    assert [group.kv_cache_spec.block_size for group in groups[4:]] == [1536, 3072, 1536]
+    assert [len(group.layer_names) for group in groups] == [48, 23, 23, 23, 2, 1]
+    assert [group.kv_cache_spec.block_size for group in groups[4:]] == [128, 128]
     if not vllm_version_is("0.34.0"):
         layer_configs = make_layer_cache_configs(draft)
         for group in groups[4:]:
@@ -199,7 +201,7 @@ def test_window_and_full_history_drafts_follow_their_own_ownership(dcp_sharded):
 
     window_group = next(group for group in groups if window_name in group.layer_names)
     assert window_group.layer_names == [window_name]
-    assert window_group.kv_cache_spec.block_size == 1536
+    assert window_group.kv_cache_spec.block_size == 128
     full_group = next(group for group in groups if full_name in group.layer_names)
     assert full_group.kv_cache_spec.kv_cache_specs[full_name] is full
     assert full_group.is_eagle_group
