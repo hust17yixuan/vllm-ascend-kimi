@@ -76,6 +76,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CONCAT_SIX_BETA_COLUMNS,
+        HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,

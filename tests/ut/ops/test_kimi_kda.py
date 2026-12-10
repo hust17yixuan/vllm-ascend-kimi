@@ -815,6 +815,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed, b
 
     def verify(*args, **kwargs):
         assert kwargs["store_raw_gate"] is True
+        assert kwargs["allow_a3_fused"] is True
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
@@ -1121,6 +1122,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
 
     def verify(q, k, v, *args, **kwargs):
         assert kwargs["store_raw_gate"] is False
+        assert kwargs["allow_a3_fused"] is True
         mark("verify")
         return v.contiguous()
 
