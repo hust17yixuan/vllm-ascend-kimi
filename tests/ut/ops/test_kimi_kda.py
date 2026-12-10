@@ -780,8 +780,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("backend", ["disabled", "selected", "declined"])
-def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed, backend):
+def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
     num_tokens, dim = 4, 2
     spec_tokens = torch.tensor([0, 2]) if mixed else None
     non_spec_tokens = torch.tensor([1, 3]) if mixed else None
@@ -852,28 +851,13 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed, b
             return_value=SimpleNamespace(attn_metadata={"kda": metadata}),
         ),
         patch("vllm_ascend.ops.kimi_kda.kda_recoverssm_verify", side_effect=verify) as recover,
-        patch(
-            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.kda_recoverssm_verify",
-            side_effect=verify if backend == "selected" else None,
-            return_value=None,
-        ) as tilelang_verify,
     ):
-        backend_owner = SimpleNamespace(output=lambda value: torch.empty_like(value))
-        attention._kda_verify = (
-            recover if backend == "disabled" else projection_module.KDARecoverSSMVerify(backend_owner, recover)
-        )
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
         attention._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention, qkv, torch.zeros(1, num_tokens, 1, dim), torch.zeros(num_tokens, 1, dim), raw_beta, output
         )
-    assert recover.call_count == int(backend != "selected")
-    assert tilelang_verify.call_count == int(backend != "disabled")
-    if backend != "disabled":
-        assert tilelang_verify.call_args.kwargs["parallel_verify"] is backend_owner
-    if backend == "declined":
-        assert recover.call_args.kwargs["out"] is tilelang_verify.call_args.kwargs["out"]
-    assert not recover.call_args or "parallel_verify" not in recover.call_args.kwargs
+    assert recover.call_count == 1
     assert native.call_count == int(mixed)
     v = qkv[:, 2 * dim :].reshape(1, num_tokens, 1, dim)
     expected = v * 2
@@ -1181,7 +1165,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         head_dim=dim,
         prefix="layer",
         use_recoverssm=speculative,
-        _kda_verify=verify,
         num_spec=3 if packed_conv else 1,
         kv_cache=(conv_state, None),
         A_log=torch.zeros(heads),
@@ -1416,49 +1399,3 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
-
-
-@pytest.mark.parametrize("bounded", [False, True])
-@pytest.mark.parametrize("selected", [False, True])
-def test_post_kv_init_hook_registers_only_the_selected_verify_backend(bounded, selected):
-    owner = MagicMock()
-    backend = projection_module.KDARecoverSSMVerify(owner, MagicMock())
-    state = torch.empty(2, 3, 128, 128)
-    layer = SimpleNamespace(
-        _kda_verify=backend if selected else object(),
-        kv_cache=(None, state),
-        gate_lower_bound=-5.0 if bounded else None,
-    )
-    shared = {}
-    AscendKimiK3DeltaAttention.register_post_kv_init_warmup(layer, shared)
-    if selected:
-        kernels = shared[projection_module.KDARecoverSSMVerify]
-        owner.bind.assert_called_once_with(state, kernels)
-        owner.register_warmup.assert_called_once_with(bounded)
-    else:
-        owner.bind.assert_not_called()
-        assert not shared
-
-
-@pytest.mark.parametrize("cache", [None, (), (None,)])
-def test_post_kv_init_hook_rejects_missing_checkpoint(cache):
-    owner = MagicMock()
-    layer = SimpleNamespace(
-        _kda_verify=projection_module.KDARecoverSSMVerify(owner, MagicMock()),
-        kv_cache=cache,
-        gate_lower_bound=-5.0,
-    )
-    shared = {}
-    with pytest.raises(RuntimeError, match="KV binding before warmup"):
-        AscendKimiK3DeltaAttention.register_post_kv_init_warmup(layer, shared)
-    owner.bind.assert_not_called()
-    assert not shared
-
-
-def test_post_kv_init_hook_reports_unsupported_checkpoint():
-    backend = MagicMock(spec=projection_module.KDARecoverSSMVerify)
-    backend.register_warmup.return_value = False
-    layer = SimpleNamespace(_kda_verify=backend, kv_cache=(None, torch.empty(1)), gate_lower_bound=-5.0)
-    with patch.object(projection_module.logger, "warning_once") as warning:
-        AscendKimiK3DeltaAttention.register_post_kv_init_warmup(layer, {})
-    warning.assert_called_once()

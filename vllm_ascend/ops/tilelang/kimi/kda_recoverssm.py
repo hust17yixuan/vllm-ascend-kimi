@@ -5,14 +5,19 @@
 # Evaluate PrimFunc annotations in factory scope so dynamic buffer extents
 # remain available to TileLang; postponed annotations lose those local names.
 
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.util import find_spec
 
 import torch
+from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
+from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fallback_verify
 
 BETA_ALIGNMENT = 16  # BF16 MTE rows start on a 32-byte UB boundary.
 HEAD_DIM = 128
@@ -27,6 +32,7 @@ VERIFY_SUBCORES = 2
 VERIFY_QKV_PROJECTIONS = 3
 MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific fast path.
 MAX_INDEX = torch.iinfo(torch.int32).max
+VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
 
 
 @dataclass(frozen=True)
@@ -119,9 +125,7 @@ class KDAParallelVerify:
 
     def __init__(self, capacity: int, heads: int, window: int, device: torch.device):
         self.capacity, self.heads, self.window = capacity, heads, window
-        self.device = torch.device(device)
-        if self.device.index is None and self.device.type == "npu":
-            self.device = torch.device("npu", torch.npu.current_device())
+        self.device = device
         self.cube_cores = int(torch.npu.get_device_properties(self.device).cube_core_num)
         self.kernel: VerifyKernel | None = None
         # Reserve the full worker bound before memory profiling/graph capture.
@@ -336,7 +340,7 @@ class KDAParallelVerify:
         )
 
 
-def kda_recoverssm_verify(
+def _launch_kda_recoverssm_verify(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -356,18 +360,18 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor | None = None,
     *,
     store_raw_gate: bool = True,
-    parallel_verify: KDAParallelVerify,
+    owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
     """Launch TileLang Verify, or return None for the Kimi caller to fall back.
 
     Unsupported inputs and capture-time specialization misses leave the
     checkpoint and per-layer records untouched. Scratch belongs to the worker.
     """
-    if parallel_verify.window != spec_query_len:
+    if owner.window != spec_query_len:
         return None
     if out is None:
         out = torch.empty_like(v)
-    return parallel_verify(
+    return owner(
         q,
         k,
         v,
@@ -388,79 +392,109 @@ def kda_recoverssm_verify(
     )
 
 
-class KDARecoverSSMVerify:
-    """A layer-bound Verify callable with the existing RecoverSSM ABI.
+def prepare_kda_verify(layers: Mapping[str, object]) -> None:
+    """Reserve worker scratch/output before memory profiling, without compiling.
 
-    Backend selection is a construction-time decision. Runtime validation and
-    capture misses are handled here, so Kimi forward needs one operator call.
-    The legacy A_log spelling is retained for the upstream keyword contract.
+    The correction tensor owns the prepared object for its lifetime. Runtime
+    only reads this private attribute; tensor values and layout are unchanged.
     """
+    if not (HAS_TILELANG and is_950() and find_spec("tilelang.ascend") is not None):
+        return
+    for layer in layers.values():
+        records = getattr(layer, "recoverssm_records", None)
+        if not getattr(layer, "_requires_kda_state_copy", False) or records is None:
+            continue
+        correction = records.correction
+        capacity, heads, window, dim = correction.shape
+        if (
+            correction.device.type != "npu"
+            or correction.dtype != torch.float32
+            or records.key_gate.dtype != torch.bfloat16
+            or dim != VERIFY_DIM
+            or not 0 < heads <= MAX_VERIFY_HEADS
+            or window not in (4, 8)
+        ):
+            continue
+        if getattr(correction, VERIFY_OWNER_ATTRIBUTE, None) is None:
+            setattr(correction, VERIFY_OWNER_ATTRIBUTE, KDAParallelVerify(capacity, heads, window, correction.device))
 
-    def __init__(self, owner: KDAParallelVerify, fallback: Callable[..., torch.Tensor]):
-        self.owner = owner
-        self.fallback = fallback
 
-    def register_warmup(
-        self, checkpoint_state: torch.Tensor, bounded: bool, kernels: dict[VerifyLayout, VerifyKernel]
-    ) -> bool:
-        """Register the selected layer's bound KV layout in the caller's window."""
-        self.owner.bind(checkpoint_state, kernels)
-        if self.owner.kernel is None:
-            return False
-        self.owner.register_warmup(bounded)
-        return True
+def register_kda_verify(layers: Mapping[str, object], *, warmup: bool = True) -> None:
+    """Bind final KV layouts and register keys in the worker's active window."""
+    kernels: dict[VerifyLayout, VerifyKernel] = {}
+    for layer in layers.values():
+        correction = getattr(getattr(layer, "recoverssm_records", None), "correction", None)
+        owner = getattr(correction, VERIFY_OWNER_ATTRIBUTE, None)
+        if owner is None:
+            continue
+        cache = getattr(layer, "kv_cache", None)
+        if not isinstance(cache, (tuple, list)) or len(cache) != 2:
+            raise RuntimeError("TileLang KDA Verify requires KV binding before registration.")
+        owner.bind(cache[1], kernels)
+        if owner.kernel is None:
+            logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
+        elif warmup:
+            owner.register_warmup(layer.gate_lower_bound is not None)
 
-    def __call__(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        raw_g: torch.Tensor,
-        raw_beta: torch.Tensor,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        lower_bound: float | None,
-        checkpoint_state: torch.Tensor,
-        correction_cache: torch.Tensor,
-        kg_cache: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        state_indices: torch.Tensor,
-        spec_query_len: int,
-        out: torch.Tensor | None = None,
-        decay_cache: torch.Tensor | None = None,
-        normalized_key_cache: torch.Tensor | None = None,
-        *,
-        store_raw_gate: bool = True,
-    ) -> torch.Tensor:
+
+def kda_recoverssm_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float | None,
+    checkpoint_state: torch.Tensor,
+    correction_cache: torch.Tensor,
+    kg_cache: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_indices: torch.Tensor,
+    spec_query_len: int,
+    out: torch.Tensor | None = None,
+    decay_cache: torch.Tensor | None = None,
+    normalized_key_cache: torch.Tensor | None = None,
+    *,
+    store_raw_gate: bool = True,
+    allow_a3_fused: bool = False,
+) -> torch.Tensor:
+    """Verify with the prepared worker backend, preserving the existing ABI.
+
+    Worker setup attaches private Python metadata to the correction tensor;
+    no addresses or process-global registry are used. Views/clones without
+    this binding use the existing verifier. A default output is borrowed
+    until the next Verify in this workspace execution slot.
+    """
+    arguments = (
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        A_log,
+        dt_bias,
+        lower_bound,
+        checkpoint_state,
+        correction_cache,
+        kg_cache,
+        query_start_loc,
+        state_indices,
+        spec_query_len,
+    )
+    outputs = dict(
+        out=out, decay_cache=decay_cache, normalized_key_cache=normalized_key_cache, store_raw_gate=store_raw_gate
+    )
+    owner = getattr(correction_cache, VERIFY_OWNER_ATTRIBUTE, None)
+    if owner is None:
+        return _fallback_verify(*arguments, **outputs, allow_a3_fused=allow_a3_fused)
+    if out is None:
+        out = owner.output(v)
         if out is None:
-            out = self.owner.output(v)
-            if out is None:
-                # Unsupported contracts retain the existing fallback behavior.
-                out = torch.empty_like(v)
-        arguments = (
-            q,
-            k,
-            v,
-            raw_g,
-            raw_beta,
-            A_log,
-            dt_bias,
-            lower_bound,
-            checkpoint_state,
-            correction_cache,
-            kg_cache,
-            query_start_loc,
-            state_indices,
-            spec_query_len,
-        )
-        outputs = dict(
-            out=out,
-            decay_cache=decay_cache,
-            normalized_key_cache=normalized_key_cache,
-            store_raw_gate=store_raw_gate,
-        )
-        result = kda_recoverssm_verify(*arguments, **outputs, parallel_verify=self.owner)
-        return self.fallback(*arguments, **outputs) if result is None else result
+            return _fallback_verify(*arguments, **outputs, allow_a3_fused=allow_a3_fused)
+        outputs["out"] = out
+    result = _launch_kda_recoverssm_verify(*arguments, **outputs, owner=owner)
+    return _fallback_verify(*arguments, **outputs, allow_a3_fused=allow_a3_fused) if result is None else result
 
 
 def _make_record_pack_source(window_size: int, buffer_slot: int, store_raw_gate: bool) -> str:

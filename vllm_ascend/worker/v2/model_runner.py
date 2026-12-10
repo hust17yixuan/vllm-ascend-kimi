@@ -117,6 +117,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -406,6 +407,15 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        layers = getattr(self.compilation_config, "static_forward_context", {})
+        if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
+            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import prepare_kda_verify
+
+            # Parent loading has finished its model-memory measurement. Count
+            # newly reserved persistent storage before activation profiling.
+            before_verify = torch.npu.memory_allocated(self.device)
+            prepare_kda_verify(layers)
+            self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -617,15 +627,14 @@ class NPUModelRunner(GPUModelRunner):
                 self.vllm_config.compilation_config.static_forward_context,
                 self.vllm_config.scheduler_config.max_num_seqs,
             )
-            # Cache-dependent layer keys must use the bound layout and the
-            # same registration window before worker warmup compiles them.
+            layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
-            if registry is not None and getattr(kernel_config, "enable_jit_warmup", True):
-                shared_resources: dict[object, Any] = {}
-                for layer in self.vllm_config.compilation_config.static_forward_context.values():
-                    hook = getattr(layer, "register_post_kv_init_warmup", None)
-                    if callable(hook):
-                        hook(shared_resources)
+            if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
+                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
+
+                register_kda_verify(
+                    layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
+                )
 
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (
