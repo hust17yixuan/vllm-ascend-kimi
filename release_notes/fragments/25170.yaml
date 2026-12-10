@@ -1,5 +1,0 @@
-pr: 25170
-entries:
-  - category: performance
-    text: Fused the receive-side QKV and beta reorder into KDA Conv1d for Kimi K3.1 speculative decoding with local TP8 on A5.
-    hardware: [A5]
