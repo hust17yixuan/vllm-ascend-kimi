@@ -276,7 +276,10 @@ class TestKimiDSparkFlashAttentionSelection(TestCase):
         spec = self.config.speculative_config
         spec.method = "dspark"
         spec.target_model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+            hf_config=SimpleNamespace(
+                architectures=["KimiK31ForConditionalGeneration"],
+                supports_dspark_device_length_flash_attn=True,
+            ),
         )
         spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
         # The target is sharded across DCP8; the GQA draft has replicated KV.
@@ -288,6 +291,10 @@ class TestKimiDSparkFlashAttentionSelection(TestCase):
             attention_backend_family=AttentionBackendFamily.STANDARD,
             flash_attn_npu_3_models=frozenset(),
         )
+
+    def test_kimi_dspark_without_device_length_support_uses_fallback(self):
+        self.config.speculative_config.target_model_config.hf_config.supports_dspark_device_length_flash_attn = False
+        self.assertNotEqual(self._select(self.selector), "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend")
 
     def _select(self, selector, tag="dspark_head"):
         with (

@@ -2101,14 +2101,13 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
-        supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {
-            "GlmMoeDsaForCausalLM",
-            "KimiK31ForConditionalGeneration",
-        }
-        target_architectures = getattr(getattr(target, "hf_config", None), "architectures", None) or ()
+        supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
+        target_config = getattr(target, "hf_config", None)
+        target_architectures = getattr(target_config, "architectures", None) or ()
+        supports_device_lengths = getattr(target_config, "supports_dspark_device_length_flash_attn", False) is True
         return (
             model_tag == "dspark_head"
-            and not supported_target_architectures.isdisjoint(target_architectures)
+            and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
             and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         )
     return False
