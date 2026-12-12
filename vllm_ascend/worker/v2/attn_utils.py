@@ -71,8 +71,8 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.attention.flashmla import flashmla_cache_shape
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -187,6 +187,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     kv_cache_spec: dict[str, KVCacheSpec] = {}
     attention_layer_names: list[str] = []
     mamba_specs: dict[str, MambaSpec] = {}
+    hisparse_enabled = vllm_config.attention_config.hisparse_config is not None
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     for layer_name, attn_module in attn_layers.items():
@@ -220,7 +221,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if isinstance(attn_module, MLAAttention) and hisparse_enabled and not spec.is_draft:
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
@@ -241,12 +242,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             attention_layer_names.append(layer_name)
             continue
 
-    if mamba_specs:
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec
+    if mamba_specs and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
@@ -280,18 +276,12 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
             kv_cache_spec.update(mamba_specs)
 
-    if vllm_config.attention_config.hisparse_config is not None:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
+    kv_cache_spec.update(mamba_specs)
+    if hisparse_enabled:
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
-        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-
-        packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-            packed_row_bytes = C8_ROW_BYTES
-        return align_hisparse_indexer_specs(
-            resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers), packed_row_bytes=packed_row_bytes
+        return resolve_ascend_hisparse_specs(
+            vllm_config, kv_cache_spec, attn_layers, packed=get_ascend_config().enable_sparse_sfa_c8
         )
     return kv_cache_spec
 

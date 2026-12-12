@@ -10,16 +10,19 @@ from typing import Any
 import torch
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     HiSparseHotSpec,
     HiSparseResidentSpec,
     KVCacheConfig,
     KVCacheSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse.layout import get_group_layer_layouts, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -76,6 +79,7 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
+    _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -133,6 +137,59 @@ def align_hisparse_indexer_specs(
             updates["block_stride_alignment"] = alignment
         aligned[name] = replace(spec, **updates) if updates else spec
     return aligned
+
+
+def resolve_ascend_hisparse_specs(
+    config: Any, specs: dict[str, KVCacheSpec], attn_layers: dict[str, Any], *, packed: bool
+) -> dict[str, KVCacheSpec]:
+    """Resolve hybrid geometry before applying the common Ascend alignment."""
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    layout = get_hisparse_layout(specs.values())
+    c8_sources = {
+        name: spec
+        for name, spec in specs.items()
+        if packed and isinstance(spec, MLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
+    }
+    resolved = layout.resolve_specs(config, specs, attn_layers, c8_sources)
+    aligned = align_hisparse_indexer_specs(resolved, packed_row_bytes=C8_ROW_BYTES if packed else None)
+    return layout.finalize_specs(config, aligned)
+
+
+def _bind_dspark_views(config: KVCacheConfig, caches: dict[str, Any], layers: dict[str, Any]) -> None:
+    """Keep BF16 DSpark K/V views in the original block-outermost slab."""
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    for group in config.kv_cache_groups:
+        if group.host_resident:
+            continue
+        for name, spec in get_group_layer_layouts(group).items():
+            if (
+                type(spec) not in (FullAttentionSpec, SlidingWindowSpec)
+                or not spec.is_draft
+                or spec.dtype != torch.bfloat16
+            ):
+                continue
+            layer = layers.get(name)
+            if layer is None:
+                continue
+            backend = layer.get_attn_backend()
+            if not getattr(backend, "uses_contiguous_cache_components", False):
+                continue
+            cache = caches[name]
+            if not isinstance(cache, torch.Tensor) or cache.ndim != 4 or cache.dtype != spec.dtype:
+                raise ValueError(f"Invalid HiSparse DSpark backing view for {name}.")
+            blocks = cache.shape[0]
+            block_stride = cache.stride(0)
+            page_elements = spec.real_page_size_bytes // cache.element_size()
+            raw = cache.as_strided(((blocks - 1) * block_stride + page_elements,), (1,)).view(torch.int8)
+            shapes = [
+                backend.get_kv_cache_shape(blocks, spec.block_size, spec.num_kv_heads, size)[1:]
+                for size in (spec.head_size, spec.head_size_v)
+            ]
+            caches[name] = tuple(
+                create_cache_component_views(raw, shapes, (spec.dtype, spec.dtype), block_stride * cache.element_size())
+            )
 
 
 def get_hisparse_indexer_specs(
