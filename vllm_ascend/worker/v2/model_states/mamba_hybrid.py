@@ -474,7 +474,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         else:
             self.attn_metadata = build_metadata()
         if self.recoverssm is not None:
-            self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
+            commit_metadata = self.attn_metadata
+            batcher = getattr(self, "_hisparse_kda_batcher", None)
+            if batcher is not None and not for_capture and pcp_context is None:
+                commit_metadata = batcher.prepare(commit_metadata, attn_groups)
+            self.recoverssm.record_step(commit_metadata, attn_groups, for_capture=for_capture)
         return self.attn_metadata
 
     def _build_attn_metadata_for_batch(

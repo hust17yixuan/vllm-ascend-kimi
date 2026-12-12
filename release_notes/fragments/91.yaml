@@ -1,0 +1,11 @@
+pr: 91
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 HiSparse decode on Ascend A3 uses fewer device KV cache blocks
+      for compatible INT8 Indexer layouts and batches speculative state updates.
+      Rebuild the custom resolver and restart all ranks together to use the
+      optimized path. Local prefix caching and real PD transfers retain the
+      original Indexer layout.
+    model: Kimi K3.1
+    hardware: [A3]
