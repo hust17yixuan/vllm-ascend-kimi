@@ -5,20 +5,26 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _max_memory_usage_bytes_from_groups
+from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    _max_memory_usage_bytes_from_groups,
+    _pool_bytes_per_block,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import validate_hisparse_pd_config
-from vllm_ascend.hisparse.binding import _bind_dspark_views
+from vllm_ascend.hisparse.binding import _bind_dspark_views, _quantized_indexer_views
 from vllm_ascend.hisparse.dspark import plan_hisparse_draft_groups
 from vllm_ascend.hisparse.layout import get_group_layer_layouts, get_hybrid_sfa_hisparse_groups
 
@@ -129,3 +135,87 @@ def test_hisparse_draft_views_share_strided_storage_with_offsets():
     value[1].fill_(5)
     assert storage[10000 + value.storage_offset()].item() == 5
     assert key.count_nonzero().item() == 0
+
+
+@pytest.mark.parametrize("fallback", [None, "prefix", "dcp", "remote"])
+def test_kimi_hisparse_indexer_manager_geometry(fallback):
+    config = runtime()
+    config.model_config.hf_config.model_type = "kimi_k31"
+    config.model_config.max_model_len = 140000
+    config.cache_config.enable_prefix_caching = fallback == "prefix"
+    config.cache_config.mamba_cache_mode = "none"
+    config.parallel_config.decode_context_parallel_size = 2 if fallback == "dcp" else 1
+    children = [
+        {"kv_connector": "HiSparseConnector"},
+        {"kv_connector": "DecodeBenchConnector", "kv_connector_module_path": "pure_d_synthetic_connector"},
+        {"kv_connector": "PreemptOffloadConnector"},
+    ]
+    if fallback == "remote":
+        children.append({"kv_connector": "MooncakeConnectorV1"})
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children}
+    )
+    indexer = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.int8,
+        cache_role=SparseCacheRole.INDEXER,
+        cache_sparse_li_c8=True,
+        scale_dim=1,
+        scale_dtype=torch.float16,
+        block_stride_alignment=128,
+        page_size_padded=16640,
+    )
+    source = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        cache_role=SparseCacheRole.SPARSE,
+        state_content_bytes=656,
+        block_stride_alignment=128 * 656,
+        is_index_group_leader=True,
+    )
+    state = MambaSpec(block_size=140000, shapes=((6, 36864), (96, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    specs = {
+        **{f"main.{i}": source for i in range(24)},
+        **{f"index.{i}": indexer for i in range(24)},
+        **{f"kda.{i}": state for i in range(69)},
+    }
+    groups = get_hybrid_sfa_hisparse_groups(config, specs)
+    layers = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    assert layers["main.0"].block_size == 128
+    assert layers["kda.0"].block_size == 140000
+    packed = layers["index.0"]
+    assert packed.hisparse_pages_per_block == (1 if fallback else 16)
+    assert packed.block_size == 128 * packed.hisparse_pages_per_block
+    assert indexer.block_size == 128
+    if fallback:
+        return
+    assert packed.max_num_blocks_per_req(config, 132096) == 65
+    stride = _pool_bytes_per_block(config, groups)
+    assert stride == 6801408
+    raw = torch.zeros(2 * stride, dtype=torch.int8)
+    descriptor = KVCacheTensor(
+        size=raw.numel(),
+        layers=[f"index.{i}" for i in range(24)],
+        layer_stride=packed.page_size_bytes,
+        block_stride=stride,
+        offset=0,
+    )
+    views = create_kv_cache_views(raw, packed, 2, KVCacheLayout.BLHNC, descriptor, packed.block_size)
+    # Exercise the first and last layers of both adjacent manager blocks.
+    k0, s0 = _quantized_indexer_views(views[0], packed)
+    k23, s23 = _quantized_indexer_views(views[23], packed)
+    assert k0.shape == (32, 128, 1, 128)
+    assert k0.stride(0) == stride // 16
+    assert k0[16].data_ptr() - raw.data_ptr() == stride
+    assert s23[15].data_ptr() - raw.data_ptr() == 15 * (stride // 16) + 23 * 16640 + 16384
+    k23[15].fill_(5)
+    s23[15].fill_(2)
+    k0[16].fill_(7)
+    s0[16].fill_(3)
+    assert torch.all(k23[15] == 5) and torch.all(s23[15] == 2)
+    assert torch.all(k0[16] == 7) and torch.all(s0[16] == 3)
+    assert not k0[15].any() and not s23[16].any()

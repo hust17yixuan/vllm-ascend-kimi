@@ -486,6 +486,7 @@ def _commit_kda_state_kernel(
     batch=None,
     decay_base_addrs_ptr=None,
     normalized_key_base_addrs_ptr=None,
+    PER_LAYER: tl.constexpr = False,
 ):
     program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
@@ -506,11 +507,13 @@ def _commit_kda_state_kernel(
         pid_l = request_layer % num_layers
         pid_h = pid_lh % NUM_HEADS
 
-        commit_len = tl.load(commit_lens_ptr + pid_b)
-        source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-        final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-        boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
-        boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+        page_offset = pid_b * stride_state_indices + (pid_l if PER_LAYER else 0)
+        plan_idx = page_offset if PER_LAYER else pid_b
+        commit_len = tl.load(commit_lens_ptr + plan_idx)
+        source_state_idx = tl.load(state_indices_ptr + page_offset).to(tl.int64)
+        final_state_idx = tl.load(final_state_indices_ptr + plan_idx).to(tl.int64)
+        boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + plan_idx)
+        boundary_state_idx = tl.load(boundary_state_indices_ptr + plan_idx).to(tl.int64)
         if (commit_len > 0) & (source_state_idx > null_block_id) & (final_state_idx > null_block_id):
             state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
             state_block_stride = tl.load(state_block_strides_ptr + pid_l)
@@ -944,6 +947,7 @@ class KDARecoverSSMCommitContext:
         spec_query_len: int,
         max_num_reqs: int,
         backend: Literal["cute", "triton"] = "triton",
+        per_layer_indices: bool = False,
     ) -> "KDARecoverSSMCommitContext":
         """Bind layer-owned page views and allocate reusable commit-plan buffers.
 
@@ -1055,6 +1059,7 @@ class KDARecoverSSMCommitContext:
             decay_base_addrs = _base_addrs(decay_caches)
             normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
+        capacity = max_num_reqs * (len(layers) if per_layer_indices else 1)
         return cls(
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
@@ -1083,12 +1088,12 @@ class KDARecoverSSMCommitContext:
             kg_caches=tuple(kg_caches),
             kg_cache_base_addrs=_base_addrs(kg_caches),
             kg_cache_block_strides=_block_strides(kg_caches),
-            commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            state_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            boundary_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            final_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            boundary_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            boundary_recovery_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
+            commit_lens=torch.empty(capacity, dtype=torch.int32, device=device),
+            state_commit_lens=torch.empty(capacity, dtype=torch.int32, device=device),
+            boundary_commit_lens=torch.empty(capacity, dtype=torch.int32, device=device),
+            final_state_indices=torch.empty(capacity, dtype=torch.int32, device=device),
+            boundary_state_indices=torch.empty(capacity, dtype=torch.int32, device=device),
+            boundary_recovery_lens=torch.empty(capacity, dtype=torch.int32, device=device),
             A_log=torch.stack(tuple(A_log)).contiguous(),
             dt_bias=torch.stack(tuple(dt_bias)).contiguous(),
             lower_bound=lower_bounds.pop(),
@@ -1113,7 +1118,15 @@ class KDARecoverSSMCommitContext:
         batch = state_indices.shape[0]
         if batch == 0:
             return
-        if batch > self.commit_lens.shape[0]:
+        per_layer = state_indices.ndim == 2 and state_indices.shape[1] > 1
+        if per_layer and (
+            state_indices.shape[1] != len(self.checkpoints)
+            or state_indices.dtype not in (torch.int32, torch.int64)
+            or block_table is not None
+            or not state_indices.is_contiguous()
+        ):
+            raise ValueError("Expected a dense page index per unaligned RecoverSSM layer")
+        if state_indices.numel() > self.commit_lens.shape[0] or batch > self.correction_caches[0].shape[0]:
             raise ValueError("KDA RecoverSSM commit batch exceeds its plan capacity")
         if query_start_loc.shape[0] != batch + 1:
             raise ValueError("KDA RecoverSSM commit metadata is incompatible")
@@ -1158,6 +1171,7 @@ class KDARecoverSSMCommitContext:
             block_table=block_table,
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
+            per_layer=per_layer,
         )
         compact_conv_state(
             self.conv_states[0],
@@ -1173,6 +1187,7 @@ class KDARecoverSSMCommitContext:
             conv_history_len=self.conv_history_len,
             align_mode=block_table is not None,
             dim_stride=self.conv_dim_stride,
+            per_layer=per_layer,
             null_block_id=NULL_BLOCK_ID,
         )
 
@@ -1238,6 +1253,7 @@ class KDARecoverSSMCommitContext:
             BV=block_v,
             NUM_HEADS=num_heads,
             USE_LOWER_BOUND=self.lower_bound is not None,
+            PER_LAYER=per_layer,
             decay_base_addrs_ptr=self.decay_base_addrs,
             normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
             SPEC_QUERY_LEN=self.spec_query_len,

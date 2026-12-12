@@ -226,7 +226,8 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
             and spec.scale_dim == 1
             and spec.num_kv_heads == 1
             and spec.head_size == 128
-            and spec.block_size == 128
+            and spec.hisparse_pages_per_block >= 1
+            and spec.block_size == 128 * spec.hisparse_pages_per_block
             and spec.sfa_dcp_replicated_indexer_size == 1
         ):
             raise ValueError("HiSparse indexer C8 requires INT8/FP16 or E4M3FN/FP32 K128, block128.")
@@ -238,16 +239,34 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     """Alias the current Core allocation; retain no additional storage owner."""
     pages, heads, block, row_bytes = cache.shape
     stride = cache.stride(0)
+    offset = cache.storage_offset()
+    factor = spec.hisparse_pages_per_block
+    if factor > 1:
+        # Core creates a single BLHNC Indexer descriptor at offset zero,
+        # with one manager-sized slice per layer. Reinterpret it as
+        # [manager, native page, layer, K then scales], without a copy.
+        # The last byte of a layer must remain inside each native page.
+        if (
+            block != spec.block_size
+            or block % factor
+            or stride % factor
+            or offset % spec.page_size_bytes
+            or offset + spec.page_size_bytes > stride
+        ):
+            raise ValueError("Invalid packed HiSparse Indexer manager view.")
+        offset //= factor
+        stride //= factor
+        block //= factor
+        pages *= factor
     width = spec.head_size
     key_bytes = block * heads * width
     scale_size = spec.scale_dtype.itemsize
     scale_bytes = block * heads * scale_size
-    offset = cache.storage_offset()
     # Core's view covers all bytes reserved for each token. The Indexer
     # kernels use a page with contiguous K followed by contiguous scales.
     if (
         cache.dtype != spec.dtype
-        or (heads, block, row_bytes) != (1, spec.block_size, spec.state_content_size_bytes)
+        or (heads, block * factor, row_bytes) != (1, spec.block_size, spec.state_content_size_bytes)
         or cache.stride()[2:] != (row_bytes, 1)
         or pages <= 0
         or stride < key_bytes + scale_bytes
@@ -257,7 +276,7 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
         or offset + (pages - 1) * stride + key_bytes + scale_bytes > cache.untyped_storage().nbytes()
     ):
         raise ValueError("Invalid HiSparse C8 indexer K/scale page geometry.")
-    key = torch.as_strided(cache, (pages, block, heads, width), (stride, width, width, 1))
+    key = torch.as_strided(cache, (pages, block, heads, width), (stride, width, width, 1), storage_offset=offset)
     # Reinterpret only a zero-length contiguous alias before constructing the
     # scale view; dtype conversion of a strided tensor would impose unrelated
     # constraints on its last axis. Offsets below are absolute storage offsets.

@@ -9,7 +9,9 @@ from dataclasses import replace
 from itertools import groupby
 from typing import Any, NamedTuple
 
+import torch
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX, get_hisparse_kv_cache_groups
@@ -23,9 +25,12 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.dspark import plan_hisparse_draft_groups
+
+logger = init_logger(__name__)
 
 _HISPARSE_PAGE_SUFFIXES = (HISPARSE_RESIDENT_SUFFIX, HISPARSE_HOT_SUFFIX)
 
@@ -253,6 +258,114 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
     return groups
 
 
+def _supports_indexer_packing(config: VllmConfig) -> bool:
+    """Limit the changed manager block contract to local Kimi decode."""
+    hf = getattr(config.model_config, "hf_config", None)
+    if getattr(hf, "model_type", None) != "kimi_k31" and not getattr(type(hf), "is_kimi_k31", False):
+        return False
+    parallel = config.parallel_config
+    if any(
+        getattr(parallel, name, 1) != 1
+        for name in (
+            "decode_context_parallel_size",
+            "prefill_context_parallel_size",
+            "pipeline_parallel_size",
+            "tensor_parallel_size",
+        )
+    ):
+        return False
+    cache = config.cache_config
+    if getattr(cache, "enable_prefix_caching", True) or cache.get_resolved_kv_cache_layout() != KVCacheLayout.BLHNC:
+        return False
+    # The benchmark imports complete manager IDs and derives their number
+    # of kernel rows from the bound views. Wire protocols with a remote peer
+    # or external store need their own page negotiation.
+    transfer = getattr(config, "kv_transfer_config", None)
+    if transfer is None:
+        return True
+    if transfer.kv_connector == "HiSparseConnector":
+        return not getattr(transfer, "kv_connector_module_path", None)
+    if transfer.kv_connector != "MultiConnector" or getattr(transfer, "kv_connector_module_path", None):
+        return False
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", ())
+    for child in children:
+        connector = child.get("kv_connector")
+        if connector == "DecodeBenchConnector":
+            if child.get("kv_connector_module_path") != "pure_d_synthetic_connector":
+                return False
+        elif connector not in ("HiSparseConnector", "PreemptOffloadConnector") or child.get("kv_connector_module_path"):
+            return False
+    return any(child.get("kv_connector") == "HiSparseConnector" for child in children)
+
+
+def _pack_indexer_pages(
+    config: VllmConfig, groups: list[KVCacheGroupSpec], indexer: KVCacheGroupSpec
+) -> list[KVCacheGroupSpec]:
+    """Pack adjacent logical pages inside the stride already required by KDA.
+
+    Physical order inside an Indexer block is [native page, layer, K then
+    scale]. Only this group consumes fewer IDs. Source, resident and hot
+    page numbers, recurrent state IDs and the device pool budget stay intact.
+    """
+    if not _supports_indexer_packing(config):
+        return groups
+    entries = get_group_layer_layouts(indexer)
+    # Interleaving requires one homogeneous, unpadded component layout.
+    if not entries or len(set(entries.values())) != 1:
+        return groups
+    spec = next(iter(entries.values()))
+    if not (
+        isinstance(spec, AscendSFAIndexerCacheSpec)
+        and spec.cache_sparse_li_c8
+        and spec.dtype == torch.int8
+        and spec.scale_dtype == torch.float16
+        and spec.scale_dim == 1
+        and spec.head_size == 128
+        and spec.num_kv_heads == 1
+        and spec.sfa_dcp_replicated_indexer_size == 1
+        and spec.block_size == 128
+        and spec.hisparse_pages_per_block == 1
+        and spec.page_size_padded in (None, spec.page_size_bytes)
+    ):
+        return groups
+    stride = kv_cache_planning._pool_bytes_per_block(config, groups)
+    native_bytes = len(entries) * spec.page_size_bytes
+    # Use a power of two so the manager page is compatible with the
+    # scheduler's native page granularity. Each kernel stride must remain
+    # aligned for both QLI and the component-major C8 store.
+    factor = 1
+    alignment = math.lcm(spec.get_block_stride_alignment(), spec.head_size)
+    while 2 * factor * native_bytes <= stride and stride % (2 * factor * alignment) == 0:
+        factor *= 2
+    if factor == 1:
+        return groups
+    packed = replace(
+        spec,
+        block_size=spec.block_size * factor,
+        block_table_block_size=spec.block_size * factor,
+        hisparse_pages_per_block=factor,
+        page_size_padded=None,
+        block_stride_alignment=alignment * factor,
+    )
+    packed_group = replace(
+        indexer,
+        kv_cache_spec=UniformTypeKVCacheSpecs(
+            block_size=packed.block_size, kv_cache_specs=dict.fromkeys(entries, packed)
+        ),
+    )
+    result = [packed_group if group is indexer else group for group in groups]
+    if kv_cache_planning._pool_bytes_per_block(config, result) != stride:
+        return groups
+    logger.info_once(
+        "HiSparse C8 Indexer packing: %d pages of %d tokens per manager block, %d payload bytes in %d device bytes.",
+        factor,
+        spec.block_size,
+        native_bytes * factor,
+        stride,
+    )
+    return result
+
+
 def get_hybrid_sfa_hisparse_groups(
     vllm_config: VllmConfig, layer_specs: dict[str, KVCacheSpec]
 ) -> list[KVCacheGroupSpec] | None:
@@ -265,8 +378,8 @@ def get_hybrid_sfa_hisparse_groups(
     sparse_layer_entries, recurrent_buckets, draft_specs = layout.partition_layers(vllm_config, layer_specs)
 
     # The upstream layout uses regular groups to size the indexer manager block.
-    # Keep them out of this call: Ascend's component-major indexer binds one
-    # native kernel page per manager block and uses its own slot mapping.
+    # Resolve the native page first. Pack only the final device layout,
+    # once KDA and the draft groups have fixed the physical stride.
     sparse_groups = get_hisparse_kv_cache_groups(vllm_config, sparse_layer_entries)
     assert sparse_groups is not None
 
@@ -318,4 +431,5 @@ def get_hybrid_sfa_hisparse_groups(
         (make_candidate_groups(stride) for stride in sorted(candidate_strides)),
         key=lambda groups: kv_cache_planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups),
     )
-    return plan_hisparse_draft_groups(vllm_config, target_groups, draft_specs)
+    groups = plan_hisparse_draft_groups(vllm_config, target_groups, draft_specs)
+    return _pack_indexer_pages(vllm_config, groups, indexer_group)

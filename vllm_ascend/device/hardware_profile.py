@@ -158,6 +158,10 @@ class HardwareCapability(Enum):
     KDA_CONCAT_SIX_BETA_COLUMNS = auto()
     # Use the native paged KDA RecoverSSM Verify kernel for supported layouts.
     KDA_NATIVE_RECOVERSSM_VERIFY = auto()
+    # Request-indexed KDA commit with distinct physical pages per layer.
+    KDA_PER_LAYER_COMMIT = auto()
+    # arch22 resolver writes per-row counters for a stream-local reduction.
+    HISPARSE_DECODE_STATS = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -433,6 +437,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16,
     HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY,
+    HardwareCapability.KDA_PER_LAYER_COMMIT,
+    HardwareCapability.HISPARSE_DECODE_STATS,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
